@@ -58,7 +58,7 @@ cp api/.env.example api/.env
 
 | Service | Role |
 |---------|------|
-| `web` | The Next.js app, published on port 3000. Proxies `/api/v1` to the API |
+| `web` | The Next.js app, published on port 3000. Forwards `/api/v1` to the API at `API_URL` (a runtime setting) |
 | `api` | The Rust API. Runs database migrations on start |
 | `db` | PostgreSQL 16 |
 | `rustfs` | S3-compatible storage for receipt files |
