@@ -1,15 +1,12 @@
 import type { NextConfig } from "next";
 
-const API_URL = process.env.API_URL ?? "http://127.0.0.1:8080";
-
 const nextConfig: NextConfig = {
   // Self-contained server output for the Docker image.
   output: "standalone",
   // The app is fully client-driven (cookie-authenticated), so no cache components.
   cacheComponents: false,
   partialPrefetching: false,
-  // Same-origin proxy to the Rust API so session cookies are first-party.
-  // Note: rewrites are resolved at build time, so API_URL is a Docker build arg.
+  // /api/v1/* is forwarded to the Rust API by app/api/v1/[...path]/route.ts, which reads API_URL at runtime.
   // Dev only: let a phone or another computer on the local network load the dev server (hostnames/IPs, no port).
   allowedDevOrigins: ["192.168.*.*", "10.*.*.*", "172.*.*.*", "*.local", ...(process.env.DEV_ORIGINS?.split(",") ?? [])],
   async headers() {
@@ -45,9 +42,6 @@ const nextConfig: NextConfig = {
       { source: `/((?!${tokenPages}).*)`, headers: [...common, { key: "Referrer-Policy", value: "strict-origin-when-cross-origin" }] },
       ...tokenPages.split("|").map((p) => ({ source: `/${p}`, headers: [...common, { key: "Referrer-Policy", value: "no-referrer" }] })),
     ];
-  },
-  async rewrites() {
-    return [{ source: "/api/v1/:path*", destination: `${API_URL}/api/v1/:path*` }];
   },
   turbopack: {
     rules: {

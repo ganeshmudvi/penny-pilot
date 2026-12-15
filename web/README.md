@@ -15,9 +15,7 @@ Requires Node 22 or newer.
 
 ## How it talks to the API
 
-Requests to `/api/v1/*` are rewritten to the API server, so session cookies stay first-party. The target comes from the `API_URL` environment variable (default `http://127.0.0.1:8080`).
-
-Rewrites are resolved at build time, so `API_URL` must be set when running `npm run build` (in Docker it is a build argument), not just when starting the server.
+Requests to `/api/v1/*` are forwarded by a route handler (`app/api/v1/[...path]/route.ts`) to the API server, so session cookies stay first-party. The target comes from the `API_URL` environment variable (default `http://127.0.0.1:8080`). It is read on every request, so it is an ordinary runtime setting: change it and restart, with no rebuild. The same image works anywhere.
 
 `DEV_ORIGINS` (comma-separated hostnames) lets you open the dev server from a phone on your network.
 

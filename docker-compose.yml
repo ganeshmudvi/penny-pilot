@@ -71,10 +71,10 @@ services:
       TRUST_PROXY: ${TRUST_PROXY:-true}
 
   web:
-    build:
-      context: ./web
-      args:
-        API_URL: http://api:8080
+    build: ./web
+    environment:
+      # Where the web server forwards /api/v1. Read at start-up: change it and restart, no rebuild.
+      API_URL: ${API_URL:-http://api:8080}
     restart: unless-stopped
     depends_on:
       api:
