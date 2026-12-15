@@ -114,6 +114,26 @@ paths:
       responses:
         '200': { description: Updated profile, content: { application/json: { schema: { $ref: '#/components/schemas/Profile' } } } }
         '400': { $ref: '#/components/responses/Error' }
+  /me/onboarding:
+    post:
+      tags: [Auth]
+      summary: Finish first-run setup (base currency, number and date format, timezone, week start). Allowed once per account.
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [base_currency, locale, timezone, first_day_of_week]
+              properties:
+                base_currency: { type: string, example: INR }
+                locale: { type: string, example: en-IN }
+                timezone: { type: string, example: Asia/Kolkata }
+                first_day_of_week: { type: integer, minimum: 0, maximum: 6 }
+      responses:
+        '200': { description: Updated profile, content: { application/json: { schema: { $ref: '#/components/schemas/Profile' } } } }
+        '400': { $ref: '#/components/responses/Error' }
+        '409': { $ref: '#/components/responses/Error' }
   /me/identities:
     get:
       tags: [Auth]
@@ -1050,6 +1070,7 @@ components:
         date_format: { type: string }
         first_day_of_week: { type: integer }
         must_change_password: { type: boolean }
+        onboarded: { type: boolean, description: False until first-run setup is finished }
         has_password: { type: boolean }
     AuthProvider:
       type: object

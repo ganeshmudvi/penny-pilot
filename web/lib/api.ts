@@ -91,7 +91,7 @@ export type Kind = "income" | "expense" | "transfer";
 export interface Profile {
   id: string; email: string; display_name: string; is_admin: boolean;
   base_currency: string; locale: string; timezone: string; date_format: string; first_day_of_week: number;
-  must_change_password: boolean; has_password: boolean; email_verified: boolean; email_notifications: boolean; totp_enabled: boolean;
+  must_change_password: boolean; onboarded: boolean; has_password: boolean; email_verified: boolean; email_notifications: boolean; totp_enabled: boolean;
 }
 export interface AuthProvider { id: string; name: string; kind: string }
 export interface LinkedIdentity { id: string; provider: string; provider_name: string; email: string | null; created_at: string }

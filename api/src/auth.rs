@@ -240,10 +240,12 @@ pub struct Profile {
     pub email_verified: bool,
     pub email_notifications: bool,
     pub totp_enabled: bool,
+    /// False until the person has finished first-run setup (currency, formats, timezone).
+    pub onboarded: bool,
 }
 
 const PROFILE_COLS: &str =
-    "id, email, display_name, is_admin, base_currency, locale, timezone, date_format, first_day_of_week, must_change_password, (password_hash IS NOT NULL) AS has_password, email_verified, email_notifications, totp_enabled";
+    "id, email, display_name, is_admin, base_currency, locale, timezone, date_format, first_day_of_week, must_change_password, (password_hash IS NOT NULL) AS has_password, email_verified, email_notifications, totp_enabled, (onboarded_at IS NOT NULL) AS onboarded";
 
 const DEFAULT_EXPENSE: &[(&str, &[&str])] = &[
     ("Housing", &["Rent", "Utilities", "Maintenance"]),
@@ -686,6 +688,78 @@ pub fn routes() -> Router<AppState> {
         .route("/auth/logout", post(logout))
         .route("/me", get(me).patch(update_me))
         .route("/me/password", post(change_password))
+        .route("/me/onboarding", post(complete_onboarding))
+}
+
+#[derive(Deserialize)]
+struct OnboardingReq {
+    base_currency: String,
+    locale: String,
+    timezone: String,
+    first_day_of_week: i16,
+}
+
+/// Finishes first-run setup: base currency, number/date format, timezone and week start in one step.
+/// A new account has no money in it yet, so choosing the currency here needs no conversion.
+async fn complete_onboarding(
+    State(state): State<AppState>,
+    user: AuthUser,
+    Json(req): Json<OnboardingReq>,
+) -> AppResult<Json<Profile>> {
+    let timezone = canonical_timezone(&req.timezone);
+    if req.locale.len() > 35
+        || req
+            .locale
+            .chars()
+            .any(|c| !(c.is_ascii_alphanumeric() || c == '-' || c == '_'))
+    {
+        return Err(AppError::BadRequest(
+            "That number and date format isn't valid.".into(),
+        ));
+    }
+    if !(0..=6).contains(&req.first_day_of_week) {
+        return Err(AppError::BadRequest(
+            "Pick a day of the week to start on.".into(),
+        ));
+    }
+    let tz_ok: bool =
+        sqlx::query_scalar("SELECT EXISTS (SELECT 1 FROM pg_timezone_names WHERE name = $1)")
+            .bind(&timezone)
+            .fetch_one(&state.db)
+            .await?;
+    if !tz_ok {
+        return Err(AppError::BadRequest(
+            "That timezone isn't one we recognise.".into(),
+        ));
+    }
+    let cur_ok: bool = sqlx::query_scalar(
+        "SELECT EXISTS (SELECT 1 FROM currencies c JOIN exchange_rates r ON r.quote = c.code WHERE c.code = $1)",
+    )
+    .bind(&req.base_currency)
+    .fetch_one(&state.db)
+    .await?;
+    if !cur_ok {
+        return Err(AppError::BadRequest(
+            "That currency isn't available yet. Pick one from the list.".into(),
+        ));
+    }
+    let done = sqlx::query(
+        "UPDATE users SET base_currency = $2, locale = $3, timezone = $4, first_day_of_week = $5, onboarded_at = now()
+         WHERE id = $1 AND onboarded_at IS NULL",
+    )
+    .bind(user.id)
+    .bind(&req.base_currency)
+    .bind(&req.locale)
+    .bind(&timezone)
+    .bind(req.first_day_of_week)
+    .execute(&state.db)
+    .await?;
+    if done.rows_affected() == 0 {
+        return Err(AppError::Conflict(
+            "Setup is already finished. Change these under Settings instead.".into(),
+        ));
+    }
+    Ok(Json(load_profile(&state, user.id).await?))
 }
 
 #[derive(Deserialize)]

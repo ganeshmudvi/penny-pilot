@@ -9,6 +9,7 @@ Rust (Axum + SQLx) API · PostgreSQL · Next.js PWA · RustFS (S3-compatible) fo
 **Everyday tracking**
 - Accounts with balances worked out from their transactions; transfers between accounts; split a transaction across categories
 - Quick-add, search and filters, tags, categories (a sensible set is created for you), edit history, receipt attachments (photo or PDF)
+- A short first-run setup picks your base currency, number and date format, timezone and week start (prefilled from your device), then offers to add your first account
 - Multiple currencies with daily exchange rates; each account keeps its own currency and totals are shown in your base currency
 
 **Planning**

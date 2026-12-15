@@ -5,6 +5,7 @@ import { useCallback, useEffect, useId, useRef, useState } from "react";
 import { ApiError, api, errMsg, type Notification, type Profile } from "@/lib/api";
 import { setFormatPrefs } from "@/lib/format";
 import { useApi } from "@/lib/hooks";
+import { Onboarding } from "./onboarding";
 import { PasswordForm } from "./password-form";
 import { SessionContext } from "./session";
 import { TxnForm } from "./txn-form";
@@ -219,6 +220,9 @@ export function Shell({ children }: { children: React.ReactNode }) {
       </main>
     );
   }
+
+  // First-run setup: currency, formats and timezone are chosen once, before anything else is shown.
+  if (!profile.onboarded) return <Onboarding profile={profile} onDone={setProfile} />;
 
   const isActive = (href: string) => (href === "/" ? pathname === "/" : pathname.startsWith(href));
 
