@@ -75,7 +75,7 @@ function NewAccountForm({ onClose, onCreated, busy, setBusy }: { onClose: () => 
   const list = currencies.some((c) => c.code === currency) || currencies.length === 0 ? currencies : [{ code: currency, name: currency, symbol: null, minor_digits: 2 }, ...currencies];
 
   return (
-      <form onSubmit={save} noValidate className="space-y-3">
+      <form onSubmit={save} noValidate className="grid gap-4">
         <Field label="Account name">
           <Input required data-autofocus maxLength={100} data-missing="Name this account so you can tell it apart later, for example “HDFC Savings” or “SBI Card”." value={name} onChange={(e) => setName(e.target.value)} placeholder="HDFC Savings" />
         </Field>

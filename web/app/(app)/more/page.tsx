@@ -20,10 +20,10 @@ export default function MorePage() {
   return (
     <>
       <PageHeader title="More" />
-      <Card className="!p-2">
+      <Card className="!px-2 !py-0">
         <ul className="divide-y divide-border">
           {LINKS.map((l) => (
-            <li key={l.href}>
+            <li key={l.href} className="py-2">
               <Link href={l.href} className="flex min-h-14 items-center justify-between rounded-xl px-3 py-3 hover:bg-surface-2">
                 <span><span className="block font-medium">{l.label}</span><span className="text-sm text-muted">{l.hint}</span></span>
                 <span aria-hidden className="text-muted">›</span>

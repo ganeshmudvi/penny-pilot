@@ -1,9 +1,9 @@
 openapi: 3.0.3
 info:
-  title: Fin Tracker API
+  title: Penny Pilot API
   version: 0.1.0
   description: |
-    JSON API behind the Fin Tracker web app. Authentication is an HttpOnly session cookie (`sid`).
+    JSON API behind the Penny Pilot web app. Authentication is an HttpOnly session cookie (`sid`).
     State-changing requests must come from the configured web origin (CSRF guard).
     Money is always an integer in minor units (cents, paise, yen) in the account's currency.
 servers:

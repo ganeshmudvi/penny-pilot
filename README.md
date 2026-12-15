@@ -107,7 +107,8 @@ Two files, two audiences:
 | `WEB_ORIGIN`, `PUBLIC_URL`, `EXTRA_ORIGINS` | Where people reach the app; used for CSRF checks and sign-in redirect URLs |
 | `GOOGLE_*`, `GITHUB_*`, `MICROSOFT_*`, `OIDC_*`, `AUTH_PROVIDERS` | Turn on sign-in providers; blank means off. See [docs/oauth-setup.md](docs/oauth-setup.md) |
 | `SMTP_*` | Email for resets, verification, reminders and reports; blank keeps email off |
-| `ADMIN_EMAIL`, `ADMIN_PASSWORD` | A default administrator, created or promoted on every start. Blank turns it off |
+| `ADMIN_EMAIL`, `ADMIN_PASSWORD` | A default administrator, created or promoted on every start. Blank turns it off. Their timezone comes from the server's `TZ` variable |
+| `ADMIN_CURRENCY`, `ADMIN_LOCALE` | Optional, set both (for example `INR` and `en-IN`) to start that administrator fully set up. Blank means they choose on the first-run screen |
 | `MARKET_STOCK_API_KEY` | Alpha Vantage key for stock prices. Mutual funds and crypto need no key |
 | `AI_BASE_URL`, `AI_API_KEY`, `AI_MODEL` | OpenAI-compatible endpoint for opt-in AI summaries |
 | `RECEIPTS_STORAGE`, `S3_*`, `RECEIPT_QUOTA_MB` | `s3` (default in Docker) stores receipts in RustFS or any S3-compatible bucket; `db` keeps them in Postgres. Each receipt remembers where it was saved, so you can switch at any time |

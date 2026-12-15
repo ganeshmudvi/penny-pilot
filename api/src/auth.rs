@@ -876,12 +876,53 @@ pub async fn bootstrap_admin(state: &AppState) -> AppResult<()> {
         return Ok(());
     }
     let hash = hash_password(password).await?;
+    // The server's TZ variable (for example Asia/Kolkata) is the administrator's starting timezone.
+    let tz = canonical_timezone(&get("TZ"));
+    let tz_known: bool = !tz.is_empty()
+        && sqlx::query_scalar("SELECT EXISTS (SELECT 1 FROM pg_timezone_names WHERE name = $1)")
+            .bind(&tz)
+            .fetch_one(&mut *tx)
+            .await?;
+    if !tz.is_empty() && !tz_known {
+        tracing::warn!(
+            "TZ={tz} isn't a timezone name Postgres knows; the default admin starts on UTC"
+        );
+    }
+    // With both ADMIN_CURRENCY and ADMIN_LOCALE set (and valid) the administrator starts fully set up;
+    // otherwise they go through the first-run setup screen like everyone else.
+    let (cur, loc) = (get("ADMIN_CURRENCY").to_uppercase(), get("ADMIN_LOCALE"));
+    let preset = if cur.is_empty() && loc.is_empty() {
+        None
+    } else {
+        let cur_ok: bool =
+            sqlx::query_scalar("SELECT EXISTS (SELECT 1 FROM currencies WHERE code = $1)")
+                .bind(&cur)
+                .fetch_one(&mut *tx)
+                .await?;
+        let loc_ok = !loc.is_empty()
+            && loc.len() <= 35
+            && loc
+                .chars()
+                .all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_');
+        if cur_ok && loc_ok {
+            Some((cur, loc))
+        } else {
+            tracing::warn!(
+                "ADMIN_CURRENCY and ADMIN_LOCALE must both be set to a known currency code and a locale such as en-IN; the default admin will go through first-run setup instead"
+            );
+            None
+        }
+    };
     let id: Uuid = sqlx::query_scalar(
-        "INSERT INTO users (email, display_name, password_hash, is_admin, must_change_password)
-         VALUES ($1, 'Administrator', $2, TRUE, TRUE) RETURNING id",
+        "INSERT INTO users (email, display_name, password_hash, is_admin, must_change_password, timezone, base_currency, locale, onboarded_at)
+         VALUES ($1, 'Administrator', $2, TRUE, TRUE, $3, COALESCE($4, 'USD'), COALESCE($5, 'en-US'), CASE WHEN $4 IS NULL THEN NULL ELSE now() END)
+         RETURNING id",
     )
     .bind(&email)
     .bind(hash)
+    .bind(if tz_known { tz.as_str() } else { "UTC" })
+    .bind(preset.as_ref().map(|p| p.0.as_str()))
+    .bind(preset.as_ref().map(|p| p.1.as_str()))
     .fetch_one(&mut *tx)
     .await?;
     seed_categories(&mut tx, id).await?;

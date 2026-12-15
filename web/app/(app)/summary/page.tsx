@@ -66,7 +66,7 @@ function SummaryView() {
                     return (
                       <li key={c.name}>
                         <div className="mb-1 flex justify-between text-sm">
-                          <Link href={`/transactions?kind=expense&from=${data.month}-01&to=${monthEnd(`${data.month}-01`)}${c.category_id ? `&category_id=${c.category_id}` : ""}`} className="font-medium hover:underline">{c.name}</Link>
+                          <Link href={`/transactions?kind=expense&from=${data.month}-01&to=${monthEnd(`${data.month}-01`)}${c.category_id ? `&category_id=${c.category_id}` : ""}`} className="-my-3 inline-block py-3 font-medium hover:underline">{c.name}</Link>
                           <span className="tabular text-muted"><Money minor={c.total_minor} /> · {share}%</span>
                         </div>
                         <div className="h-2 overflow-hidden rounded-full bg-surface-2"><div className="h-full rounded-full bg-brand" style={{ width: `${share}%` }} /></div>

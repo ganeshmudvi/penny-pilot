@@ -100,10 +100,10 @@ export default function CategoriesPage() {
           <Card><Empty title={`No ${kind} categories yet`} hint="Add one to start grouping your transactions." /></Card>
         )}
         {parents.length > 0 && (
-          <Card className="!p-2">
+          <Card className="!px-2 !py-0">
             <ul className="divide-y divide-border">
               {parents.map((p) => (
-                <li key={p.id} className="py-1">
+                <li key={p.id} className="py-2">
                   <ul>
                     {row(p, false)}
                     {childrenOf(p.id).map((c) => row(c, true))}
