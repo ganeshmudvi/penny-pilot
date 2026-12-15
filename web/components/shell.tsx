@@ -5,6 +5,7 @@ import { useCallback, useEffect, useId, useRef, useState } from "react";
 import { ApiError, api, errMsg, type Notification, type Profile } from "@/lib/api";
 import { setFormatPrefs } from "@/lib/format";
 import { useApi } from "@/lib/hooks";
+import { LogoMark } from "./logo";
 import { Onboarding } from "./onboarding";
 import { PasswordForm } from "./password-form";
 import { SessionContext } from "./session";
@@ -126,7 +127,7 @@ function Bell() {
         className="relative grid size-11 place-items-center rounded-full text-muted hover:bg-surface-2"
       >
         <Icon name="bell" />
-        {unread > 0 && <span className="absolute right-1 top-1 grid min-w-4 place-items-center rounded-full bg-expense px-1 text-[11px] font-bold text-brand-fg dark:text-black">{unread}</span>}
+        {unread > 0 && <span className="absolute right-1 top-1 grid min-w-4 place-items-center rounded-full bg-expense px-1 text-[0.6875rem] font-bold text-brand-fg dark:text-black">{unread}</span>}
       </button>
       {open && (
         <div id={panelId} role="region" aria-label="Notifications" className="absolute right-0 z-30 mt-2 w-80 max-w-[85vw] rounded-2xl border border-border bg-surface p-2 shadow-xl">
@@ -250,7 +251,7 @@ export function Shell({ children }: { children: React.ReactNode }) {
               <Icon name="sidebar" />
             </button>
             <span aria-hidden={collapsed} className={cx("ml-1 truncate whitespace-nowrap text-lg font-bold tracking-tight transition-opacity duration-150", collapsed && "opacity-0")}>
-              Fin Tracker
+              Penny Pilot
             </span>
           </div>
 
@@ -281,7 +282,7 @@ export function Shell({ children }: { children: React.ReactNode }) {
 
         <div className="flex min-w-0 flex-col">
           <header className="sticky top-0 z-20 flex h-[61px] items-center justify-between border-b border-border bg-bg px-4">
-            <span className="font-bold tracking-tight lg:hidden">Fin Tracker</span>
+            <span className="flex items-center gap-2 font-bold tracking-tight lg:hidden"><LogoMark className="size-8" />Penny Pilot</span>
             <span className="hidden lg:block" />
             <div className="flex items-center gap-1">
               {profile.is_admin && <Link href="/admin" className="hidden min-h-10 items-center rounded-full bg-surface-2 px-3 text-sm font-medium hover:bg-border sm:inline-flex">Admin</Link>}
@@ -313,7 +314,7 @@ export function Shell({ children }: { children: React.ReactNode }) {
 
 function MobileTab({ n, active }: { n: { href: string; label: string; icon: string }; active: boolean }) {
   return (
-    <Link href={n.href} aria-current={active ? "page" : undefined} className={cx("flex min-h-14 flex-col items-center justify-center gap-0.5 text-[11px]", active ? "text-brand" : "text-muted")}>
+    <Link href={n.href} aria-current={active ? "page" : undefined} className={cx("flex min-h-14 flex-col items-center justify-center gap-0.5 text-[0.6875rem]", active ? "text-brand" : "text-muted")}>
       <Icon name={n.icon} />
       {n.label}
     </Link>

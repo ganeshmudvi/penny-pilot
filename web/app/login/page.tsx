@@ -7,6 +7,7 @@ import { authErrorMessage } from "@/lib/auth-errors";
 import { useApi } from "@/lib/hooks";
 import { checkForm } from "@/lib/validate";
 import { Button, ErrorNote, Field, Input, Modal } from "@/components/ui";
+import { LogoLockup } from "@/components/logo";
 
 export default function LoginPage() {
   return (
@@ -93,10 +94,9 @@ function LoginForm() {
 
   return (
     <main className="mx-auto grid min-h-dvh w-full max-w-sm content-center gap-6 px-5 py-10">
-      <div>
-        <h1 className="text-3xl font-bold tracking-tight">Fin Tracker</h1>
+      <LogoLockup>
         <p className="mt-1 text-muted">Know where your money goes.</p>
-      </div>
+      </LogoLockup>
       {showPassword && <form onSubmit={submit} noValidate className="space-y-4 rounded-2xl border border-border bg-surface p-5">
         <h2 className="text-lg font-semibold">{mode === "login" ? "Sign in" : "Create your account"}</h2>
         {mode === "register" && (
@@ -132,7 +132,7 @@ function LoginForm() {
       </form>}
       <Modal open={needCode} onClose={() => { setNeedCode(false); setPassword(""); }} title="Two-factor sign-in">
         <form onSubmit={submitCode} noValidate className="space-y-4">
-          <p className="text-sm text-muted">Open your authenticator app and type the 6-digit code for Fin Tracker. A recovery code works too.</p>
+          <p className="text-sm text-muted">Open your authenticator app and type the 6-digit code for Penny Pilot. A recovery code works too.</p>
           <Field label="Authentication code">
             <Input required data-autofocus inputMode="text" autoComplete="one-time-code" data-missing="Enter the 6-digit code from your authenticator app." value={code} onChange={(e) => setCode(e.target.value)} />
           </Field>
@@ -148,13 +148,32 @@ function LoginForm() {
       {providers.data && providers.data.length > 0 && (
         <div className="space-y-3">
           <p className="flex items-center gap-3 text-xs text-muted before:h-px before:flex-1 before:bg-border after:h-px after:flex-1 after:bg-border">or continue with</p>
-          {providers.data.map((p) => (
-            // A real navigation (not fetch): the provider's pages and the redirect back need the full browser.
-            <a key={p.id} href={`/api/v1/auth/oauth/${p.id}/start`} className="flex min-h-11 w-full items-center justify-center rounded-xl border border-border bg-surface px-4 text-sm font-medium hover:bg-surface-2">
-              <ProviderIcon kind={p.kind} />
-              <span className="ml-2">Continue with {p.name}</span>
-            </a>
-          ))}
+          {providers.data.length <= 2 ? (
+            // One or two providers: wide, easy-to-read buttons.
+            providers.data.map((p) => (
+              // A real navigation (not fetch): the provider's pages and the redirect back need the full browser.
+              <a key={p.id} href={`/api/v1/auth/oauth/${p.id}/start`} className="flex min-h-11 w-full items-center justify-center rounded-xl border border-border bg-surface px-4 text-sm font-medium hover:bg-surface-2">
+                <ProviderIcon kind={p.kind} />
+                <span className="ml-2">Continue with {p.name}</span>
+              </a>
+            ))
+          ) : (
+            // Three or more: compact tiles, at most three to a row, with a short name under each icon.
+            <div className="flex flex-wrap justify-center gap-3">
+              {providers.data.map((p) => (
+                <a
+                  key={p.id}
+                  href={`/api/v1/auth/oauth/${p.id}/start`}
+                  aria-label={`Continue with ${p.name}`}
+                  title={`Continue with ${p.name}`}
+                  className="flex min-h-16 w-[calc((100%-1.5rem)/3)] flex-col items-center justify-center gap-1.5 rounded-xl border border-border bg-surface px-2 py-2.5 hover:bg-surface-2"
+                >
+                  <ProviderIcon kind={p.kind} />
+                  <span className="w-full truncate text-center text-xs font-medium">{p.name}</span>
+                </a>
+              ))}
+            </div>
+          )}
         </div>
       )}
       {showPassword && (canRegister || mode === "register") && <button className="min-h-11 w-full text-sm text-brand" onClick={() => { setMode(mode === "login" ? "register" : "login"); setError(null); }}>

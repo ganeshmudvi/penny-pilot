@@ -258,7 +258,7 @@ async fn main() {
         dummy_hash: Arc::new(auth::make_dummy_hash().await),
         http: reqwest::Client::builder()
             .timeout(Duration::from_secs(20))
-            .user_agent("fin-tracker")
+            .user_agent("penny-pilot")
             .build()
             .expect("http client"),
     };

@@ -4,6 +4,7 @@ import { usePathname, useRouter } from "next/navigation";
 import { useEffect, useState } from "react";
 import { ApiError, api, errMsg, type Profile } from "@/lib/api";
 import { Button, ErrorNote, cx, Loading } from "@/components/ui";
+import { LogoMark } from "@/components/logo";
 
 const TABS = [
   { href: "/admin", label: "Overview" },
@@ -44,7 +45,7 @@ export default function AdminLayout({ children }: { children: React.ReactNode })
       <header className="sticky top-0 z-20 border-b border-border bg-bg">
         <div className="mx-auto flex h-[61px] max-w-5xl items-center justify-between gap-3 px-4">
           <div className="flex items-center gap-2">
-            <span className="font-bold tracking-tight">Fin Tracker</span>
+            <span className="flex items-center gap-2 font-bold tracking-tight"><LogoMark className="size-8" />Penny Pilot</span>
             <span className="rounded-full bg-brand/10 px-2 py-0.5 text-xs font-semibold text-brand">Admin</span>
           </div>
           <Link href="/" className="inline-flex min-h-11 items-center rounded-xl bg-surface-2 px-4 text-sm font-medium hover:bg-border sm:min-h-10">Back to app</Link>

@@ -46,7 +46,7 @@ impl MailConfig {
             username: env("SMTP_USERNAME"),
             password: env("SMTP_PASSWORD"),
             security,
-            from: env("SMTP_FROM").unwrap_or_else(|| "Fin Tracker <noreply@localhost>".into()),
+            from: env("SMTP_FROM").unwrap_or_else(|| "Penny Pilot <noreply@localhost>".into()),
         };
         cfg.from
             .parse::<Mailbox>()

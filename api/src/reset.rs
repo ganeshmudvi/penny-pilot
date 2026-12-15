@@ -69,12 +69,12 @@ async fn forgot(
         state.config.public_url.trim_end_matches('/')
     );
     let body = format!(
-        "Hi {name},\n\nSomeone (hopefully you) asked to reset the password on your Fin Tracker account.\n\nChoose a new password here (the link works for {VALID_MINUTES} minutes, once):\n{link}\n\nIf this wasn't you, ignore this email. Your password stays as it is.\n"
+        "Hi {name},\n\nSomeone (hopefully you) asked to reset the password on your Penny Pilot account.\n\nChoose a new password here (the link works for {VALID_MINUTES} minutes, once):\n{link}\n\nIf this wasn't you, ignore this email. Your password stays as it is.\n"
     );
     // Sent in the background so the response time doesn't reveal whether the account exists.
     tokio::spawn(async move {
         if let Err(e) = mail
-            .send(&email, "Reset your Fin Tracker password", body)
+            .send(&email, "Reset your Penny Pilot password", body)
             .await
         {
             tracing::error!("password reset email failed: {e}");
@@ -164,8 +164,8 @@ async fn test_email(
         .await?;
     mail.send(
         &email,
-        "Fin Tracker test email",
-        "If you can read this, email from Fin Tracker works.\n".into(),
+        "Penny Pilot test email",
+        "If you can read this, email from Penny Pilot works.\n".into(),
     )
     .await
     .map_err(|e| {

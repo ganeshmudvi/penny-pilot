@@ -4,6 +4,7 @@ import { useEffect, useMemo, useState } from "react";
 import { api, errMsg, type CurrenciesResp, type Profile } from "@/lib/api";
 import { LOCALES, formatMoney, parseAmount, setFormatPrefs, suggestedLocale } from "@/lib/format";
 import { checkForm } from "@/lib/validate";
+import { LogoMark } from "./logo";
 import { SessionContext } from "./session";
 import { AmountInput, Button, ErrorNote, Field, Input, Select } from "./ui";
 
@@ -96,8 +97,11 @@ export function Onboarding({ profile, onDone }: { profile: Profile; onDone: (p: 
         setCurrencies(r.items);
         const c = guessCurrency(r.items.map((i) => i.code));
         const l = guessLocale(c);
+        // A timezone already set on the account (the default admin gets the server's TZ) beats the device's guess.
         let tz = profile.timezone;
-        try { tz = TZ_ALIASES[Intl.DateTimeFormat().resolvedOptions().timeZone] ?? Intl.DateTimeFormat().resolvedOptions().timeZone; } catch { /* keep default */ }
+        if (tz === "UTC") {
+          try { tz = TZ_ALIASES[Intl.DateTimeFormat().resolvedOptions().timeZone] ?? Intl.DateTimeFormat().resolvedOptions().timeZone; } catch { /* keep default */ }
+        }
         setCurrency(c); setLocale(l); setTimezone(tz); setWeek(guessWeekStart(l));
       })
       .catch(() => live && setLoadFailed(true));
@@ -163,6 +167,7 @@ export function Onboarding({ profile, onDone }: { profile: Profile; onDone: (p: 
     <SessionContext.Provider value={{ profile: saved ?? profile, setProfile: () => {}, refreshKey: 0, bump: () => {} }}>
     <main className="mx-auto grid min-h-dvh w-full max-w-md content-center gap-5 px-5 py-10 pb-[max(2.5rem,env(safe-area-inset-bottom))]">
       <div>
+        <LogoMark className="mb-4 size-12" />
         <p className="text-xs font-medium uppercase tracking-wide text-muted">Step {step === "settings" ? 1 : 2} of 2</p>
         <h1 className="mt-1 text-2xl font-bold tracking-tight">{step === "settings" ? `Welcome, ${profile.display_name}` : "Add your first account"}</h1>
         <p className="mt-1 text-sm text-muted">

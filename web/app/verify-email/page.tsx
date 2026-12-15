@@ -3,6 +3,7 @@ import Link from "next/link";
 import { useSearchParams } from "next/navigation";
 import { Suspense, useEffect, useRef, useState } from "react";
 import { api } from "@/lib/api";
+import { LogoLockup } from "@/components/logo";
 
 export default function VerifyPage() {
   return (
@@ -27,12 +28,12 @@ function Verify() {
 
   return (
     <main className="mx-auto grid min-h-dvh w-full max-w-sm content-center gap-6 px-5 py-10">
-      <h1 className="text-3xl font-bold tracking-tight">Fin Tracker</h1>
+      <LogoLockup />
       <div className="space-y-3 rounded-2xl border border-border bg-surface p-5 text-sm">
         {state === "working" && <p className="text-muted">Confirming your email…</p>}
         {state === "ok" && <><p className="font-semibold">Email confirmed</p><p className="text-muted">Reminders and password resets can now reach you.</p></>}
         {state !== "working" && state !== "ok" && <p role="alert" className="text-expense">{state}</p>}
-        <Link href="/" className="inline-flex min-h-11 w-full items-center justify-center rounded-xl bg-brand px-4 font-medium text-brand-fg">Open Fin Tracker</Link>
+        <Link href="/" className="inline-flex min-h-11 w-full items-center justify-center rounded-xl bg-brand px-4 font-medium text-brand-fg">Open Penny Pilot</Link>
       </div>
     </main>
   );

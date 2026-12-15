@@ -4,6 +4,7 @@ import { useState } from "react";
 import { api } from "@/lib/api";
 import { checkForm } from "@/lib/validate";
 import { Button, ErrorNote, Field, Input } from "@/components/ui";
+import { LogoLockup } from "@/components/logo";
 
 export default function ForgotPage() {
   const [email, setEmail] = useState("");
@@ -28,10 +29,9 @@ export default function ForgotPage() {
 
   return (
     <main className="mx-auto grid min-h-dvh w-full max-w-sm content-center gap-6 px-5 py-10">
-      <div>
-        <h1 className="text-3xl font-bold tracking-tight">Fin Tracker</h1>
+      <LogoLockup>
         <p className="mt-1 text-muted">Forgot your password? It happens to the best of us.</p>
-      </div>
+      </LogoLockup>
       {sent ? (
         <div className="space-y-3 rounded-2xl border border-border bg-surface p-5 text-sm">
           <p className="font-semibold">Check your inbox</p>

@@ -166,7 +166,7 @@ async fn setup(State(state): State<AppState>, user: AuthUser) -> AppResult<Json<
         .execute(&state.db)
         .await?;
     let uri = format!(
-        "otpauth://totp/Fin%20Tracker:{}?secret={secret}&issuer=Fin%20Tracker&algorithm=SHA1&digits=6&period=30",
+        "otpauth://totp/Penny%20Pilot:{}?secret={secret}&issuer=Penny%20Pilot&algorithm=SHA1&digits=6&period=30",
         email.replace('@', "%40").replace('+', "%2B")
     );
     Ok(Json(Setup {
@@ -274,11 +274,11 @@ async fn send_disable_link(state: &AppState, user_id: Uuid) -> AppResult<()> {
         state.config.public_url.trim_end_matches('/')
     );
     let body = format!(
-        "Hi {name},\n\nSomeone who knows your password asked to turn off two-factor sign-in on your Fin Tracker account. If that was you, open this link:\n{link}\n\nIt works once, for {LINK_HOURS} hour. If it wasn't you, ignore this email, nothing changes, and consider changing your password.\n"
+        "Hi {name},\n\nSomeone who knows your password asked to turn off two-factor sign-in on your Penny Pilot account. If that was you, open this link:\n{link}\n\nIt works once, for {LINK_HOURS} hour. If it wasn't you, ignore this email, nothing changes, and consider changing your password.\n"
     );
     tokio::spawn(async move {
         if let Err(e) = mail
-            .send(&email, "Turn off two-factor on Fin Tracker", body)
+            .send(&email, "Turn off two-factor on Penny Pilot", body)
             .await
         {
             tracing::error!("2fa disable email failed: {e}");
