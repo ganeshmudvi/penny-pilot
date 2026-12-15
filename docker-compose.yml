@@ -1,0 +1,93 @@
+name: penny-pilot
+
+# First: cp .env.example .env and set the passwords (compose reads the root .env; the app's own settings live in api/.env).
+# Dev (db and object storage published on localhost for `cargo run`):
+#   docker compose -f docker-compose.yml -f docker-compose.dev.yml up -d db rustfs
+# Full stack (db, rustfs, api, web): docker compose up -d --build
+#
+# Networks: `private` is internal (no outside access): db, rustfs and api talk here and nothing else can reach them.
+# `edge` is the exposed side: only web (published on 3000) and api sit on it. web never touches db or storage.
+services:
+  db:
+    image: postgres:16
+    environment:
+      POSTGRES_USER: fin
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:?Set POSTGRES_PASSWORD in .env (copy .env.example)}
+      POSTGRES_DB: fintracker
+    networks: [private]
+    restart: unless-stopped
+    volumes:
+      - pgdata:/var/lib/postgresql/data
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U fin -d fintracker"]
+      interval: 5s
+      timeout: 3s
+      retries: 10
+
+  # S3-compatible object storage for receipts (used when RECEIPTS_STORAGE=s3).
+  rustfs:
+    # Pinned by digest so a pull can't change the store holding your receipts. Bump deliberately.
+    image: rustfs/rustfs@sha256:69bd3c4d8d79b74723bfd68c9fbd9085155d4d4b44a5a136d87502f3075cc68c
+    restart: unless-stopped
+    environment:
+      RUSTFS_ACCESS_KEY: ${S3_ACCESS_KEY:?Set S3_ACCESS_KEY in .env (copy .env.example)}
+      RUSTFS_SECRET_KEY: ${S3_SECRET_KEY:?Set S3_SECRET_KEY in .env (copy .env.example)}
+      RUSTFS_VOLUMES: /data
+    networks: [private]
+    healthcheck:
+      test: ["CMD-SHELL", "curl -fsS http://localhost:9000/health || exit 1"]
+      interval: 10s
+      timeout: 3s
+      retries: 10
+    volumes:
+      - rustfsdata:/data
+
+  api:
+    build: ./api
+    restart: unless-stopped
+    depends_on:
+      db:
+        condition: service_healthy
+      rustfs:
+        condition: service_healthy
+    networks: [private, edge]
+    # Everything else (sign-in providers, SMTP, admin, AI, market keys) comes from api/.env; entries below win.
+    env_file:
+      - path: ./api/.env
+        required: false
+    environment:
+      RECEIPTS_STORAGE: ${RECEIPTS_STORAGE:-s3}
+      S3_ENDPOINT: http://rustfs:9000
+      S3_BUCKET: ${S3_BUCKET:-fin-receipts}
+      S3_ACCESS_KEY: ${S3_ACCESS_KEY}
+      S3_SECRET_KEY: ${S3_SECRET_KEY}
+      DATABASE_URL: postgres://fin:${POSTGRES_PASSWORD}@db:5432/fintracker
+      WEB_ORIGIN: ${WEB_ORIGIN:-http://localhost:3000}
+      # Set COOKIE_SECURE=true in .env when serving the web app over HTTPS.
+      COOKIE_SECURE: ${COOKIE_SECURE:-false}
+      # Lets a phone on the same Wi-Fi use http://<your-ip>:3000. Set to false for anything public.
+      ALLOW_PRIVATE_ORIGINS: ${ALLOW_PRIVATE_ORIGINS:-true}
+      # Behind web (and usually a reverse proxy), so forwarded client IPs can be trusted.
+      TRUST_PROXY: ${TRUST_PROXY:-true}
+
+  web:
+    build:
+      context: ./web
+      args:
+        API_URL: http://api:8080
+    restart: unless-stopped
+    depends_on:
+      api:
+        condition: service_healthy
+    networks: [edge]
+    ports:
+      - "3000:3000"
+
+networks:
+  private:
+    internal: true
+  edge: {}
+
+volumes:
+  pgdata:
+  rustfsdata:

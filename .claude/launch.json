@@ -1,0 +1,7 @@
+{
+  "version": "0.0.1",
+  "configurations": [
+    { "name": "api", "runtimeExecutable": "sh", "runtimeArgs": ["-c", "cd api && cargo run"], "port": 8080 },
+    { "name": "web", "runtimeExecutable": "sh", "runtimeArgs": ["-c", "cd web && npm run dev"], "port": 3000 }
+  ]
+}

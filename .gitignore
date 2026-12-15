@@ -1,0 +1,26 @@
+target/
+node_modules/
+.next/
+.env
+.DS_Store
+
+# Real bank/card statements contain personal data
+docs/statements/
+.env.*
+!.env.example
+*.log
+*.sql
+*.dump
+*.bak
+backups/
+*.pem
+*.key
+.claude/settings.local.json
+.idea/
+.vscode/
+*.tsbuildinfo
+coverage/
+
+# Planning documents, not part of the project
+docs/requirements/
+!api/migrations/*.sql

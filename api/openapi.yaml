@@ -1,0 +1,1096 @@
+openapi: 3.0.3
+info:
+  title: Fin Tracker API
+  version: 0.1.0
+  description: |
+    JSON API behind the Fin Tracker web app. Authentication is an HttpOnly session cookie (`sid`).
+    State-changing requests must come from the configured web origin (CSRF guard).
+    Money is always an integer in minor units (cents, paise, yen) in the account's currency.
+servers:
+  - url: /api/v1
+security:
+  - cookieAuth: []
+tags:
+  - { name: Auth }
+  - { name: Accounts }
+  - { name: Transactions }
+  - { name: Categories }
+  - { name: Budgets }
+  - { name: Reports }
+  - { name: Planning }
+  - { name: Import }
+  - { name: Recurring }
+  - { name: Subscriptions }
+  - { name: Currency }
+  - { name: System }
+paths:
+  /health:
+    get:
+      tags: [System]
+      security: []
+      summary: Liveness and database check
+      responses:
+        '200': { description: Healthy }
+  /openapi.yaml:
+    get:
+      tags: [System]
+      security: []
+      summary: This document
+      responses:
+        '200': { description: OpenAPI 3 YAML }
+  /auth/register:
+    post:
+      tags: [Auth]
+      security: []
+      summary: Create a local account and sign in (the first account becomes admin)
+      requestBody: { required: true, content: { application/json: { schema: { $ref: '#/components/schemas/RegisterRequest' } } } }
+      responses:
+        '200': { description: Signed in, content: { application/json: { schema: { $ref: '#/components/schemas/Profile' } } } }
+        '400': { $ref: '#/components/responses/Error' }
+        '409': { $ref: '#/components/responses/Error' }
+  /auth/login:
+    post:
+      tags: [Auth]
+      security: []
+      summary: Sign in with email and password (5 failures lock the account for 15 minutes)
+      requestBody: { required: true, content: { application/json: { schema: { $ref: '#/components/schemas/LoginRequest' } } } }
+      responses:
+        '200': { description: Signed in, content: { application/json: { schema: { $ref: '#/components/schemas/Profile' } } } }
+        '401': { $ref: '#/components/responses/Error' }
+        '429': { $ref: '#/components/responses/Error' }
+  /auth/logout:
+    post:
+      tags: [Auth]
+      summary: End the current session
+      responses:
+        '200': { description: Signed out }
+  /auth/providers:
+    get:
+      tags: [Auth]
+      security: []
+      summary: Configured external sign-in providers (OIDC, Google, Microsoft, GitHub)
+      responses:
+        '200': { description: Providers, content: { application/json: { schema: { type: array, items: { $ref: '#/components/schemas/AuthProvider' } } } } }
+  /auth/oauth/{id}/start:
+    get:
+      tags: [Auth]
+      security: []
+      summary: Begin an Authorization Code + PKCE sign-in (browser navigation; redirects to the provider)
+      parameters:
+        - { name: id, in: path, required: true, schema: { type: string } }
+        - { name: link, in: query, required: false, schema: { type: string, enum: ['1'] }, description: Link the provider to the signed-in account instead of signing in }
+      responses:
+        '303': { description: Redirect to the provider, or to /login?error=... on failure }
+  /auth/oauth/{id}/callback:
+    get:
+      tags: [Auth]
+      security: []
+      summary: Provider redirect target; validates state, PKCE, ID token (signature, issuer, audience, nonce) and signs in
+      parameters:
+        - { name: id, in: path, required: true, schema: { type: string } }
+        - { name: code, in: query, schema: { type: string } }
+        - { name: state, in: query, schema: { type: string } }
+      responses:
+        '303': { description: Redirect to / on success, /settings?linked=... after linking, /login?error=... on failure }
+  /me:
+    get:
+      tags: [Auth]
+      summary: Current profile
+      responses:
+        '200': { description: Profile, content: { application/json: { schema: { $ref: '#/components/schemas/Profile' } } } }
+        '401': { $ref: '#/components/responses/Error' }
+    patch:
+      tags: [Auth]
+      summary: Update name, timezone, locale, date format, first day of week
+      requestBody: { required: true, content: { application/json: { schema: { type: object } } } }
+      responses:
+        '200': { description: Updated profile, content: { application/json: { schema: { $ref: '#/components/schemas/Profile' } } } }
+        '400': { $ref: '#/components/responses/Error' }
+  /me/password:
+    post:
+      tags: [Auth]
+      summary: Change the password, or set a first one for provider-only accounts. Signs out other sessions.
+      requestBody: { required: true, content: { application/json: { schema: { $ref: '#/components/schemas/PasswordRequest' } } } }
+      responses:
+        '200': { description: Updated profile, content: { application/json: { schema: { $ref: '#/components/schemas/Profile' } } } }
+        '400': { $ref: '#/components/responses/Error' }
+  /me/identities:
+    get:
+      tags: [Auth]
+      summary: External identities linked to this account
+      responses:
+        '200': { description: Identities, content: { application/json: { schema: { type: array, items: { $ref: '#/components/schemas/LinkedIdentity' } } } } }
+  /me/identities/{id}:
+    delete:
+      tags: [Auth]
+      summary: Unlink an identity (refused when it is the only way to sign in)
+      parameters: [{ $ref: '#/components/parameters/Id' }]
+      responses:
+        '204': { description: Unlinked }
+        '400': { $ref: '#/components/responses/Error' }
+        '404': { $ref: '#/components/responses/Error' }
+  /me/base-currency/preview:
+    post:
+      tags: [Currency]
+      summary: Preview what changing the base currency would do, per account, with the exact rate used
+      requestBody: { required: true, content: { application/json: { schema: { type: object, required: [currency], properties: { currency: { type: string, example: INR } } } } } }
+      responses:
+        '200': { description: Preview }
+  /me/base-currency:
+    post:
+      tags: [Currency]
+      summary: Change the base currency (keep accounts, convert at today's rate, or just relabel)
+      requestBody: { required: true, content: { application/json: { schema: { type: object, required: [currency, mode], properties: { currency: { type: string }, mode: { type: string, enum: [keep, convert, relabel] } } } } } }
+      responses:
+        '200': { description: Applied }
+        '400': { $ref: '#/components/responses/Error' }
+  /fx/currencies:
+    get:
+      tags: [Currency]
+      summary: Supported currencies with the latest stored rate (Frankfurter, refreshed daily)
+      responses:
+        '200': { description: Currencies }
+  /accounts:
+    get:
+      tags: [Accounts]
+      summary: Accounts with derived balances (credit cards include the limit)
+      responses:
+        '200': { description: Accounts, content: { application/json: { schema: { type: array, items: { $ref: '#/components/schemas/Account' } } } } }
+    post:
+      tags: [Accounts]
+      summary: Create an account (credit cards require credit_limit_minor)
+      requestBody: { required: true, content: { application/json: { schema: { $ref: '#/components/schemas/NewAccount' } } } }
+      responses:
+        '200': { description: Created, content: { application/json: { schema: { $ref: '#/components/schemas/Account' } } } }
+        '400': { $ref: '#/components/responses/Error' }
+  /accounts/{id}:
+    patch:
+      tags: [Accounts]
+      summary: Rename, archive, change the opening balance or limit, or fix the currency (relabel or convert)
+      parameters: [{ $ref: '#/components/parameters/Id' }]
+      requestBody: { required: true, content: { application/json: { schema: { type: object, properties: { name: { type: string }, archived: { type: boolean }, opening_balance_minor: { type: integer, format: int64 }, credit_limit_minor: { type: integer, format: int64 }, currency: { type: string }, currency_mode: { type: string, enum: [relabel, convert] } } } } } }
+      responses:
+        '200': { description: Updated, content: { application/json: { schema: { $ref: '#/components/schemas/Account' } } } }
+        '404': { $ref: '#/components/responses/Error' }
+  /categories:
+    get:
+      tags: [Categories]
+      summary: Categories (two levels)
+      responses:
+        '200': { description: Categories }
+    post:
+      tags: [Categories]
+      summary: Create a category
+      requestBody: { required: true, content: { application/json: { schema: { type: object, required: [name, kind], properties: { name: { type: string }, kind: { type: string, enum: [income, expense] }, parent_id: { type: string, format: uuid, nullable: true } } } } } }
+      responses:
+        '200': { description: Created }
+  /categories/{id}:
+    patch:
+      tags: [Categories]
+      summary: Rename a category
+      parameters: [{ $ref: '#/components/parameters/Id' }]
+      requestBody: { required: true, content: { application/json: { schema: { type: object } } } }
+      responses:
+        '200': { description: Updated }
+    delete:
+      tags: [Categories]
+      summary: Delete a category (transactions become uncategorized and its budget is removed). Refused with 409 while it has subcategories or is used in split transactions.
+      parameters: [{ $ref: '#/components/parameters/Id' }]
+      responses:
+        '200': { description: Deleted }
+        '409': { $ref: '#/components/responses/Error' }
+  /tags:
+    get:
+      tags: [Transactions]
+      summary: Tags in use
+      responses:
+        '200': { description: Tags }
+  /transactions:
+    get:
+      tags: [Transactions]
+      summary: Search and filter transactions (keyset pagination)
+      parameters:
+        - { name: q, in: query, schema: { type: string } }
+        - { name: account_id, in: query, schema: { type: string, format: uuid } }
+        - { name: category_id, in: query, schema: { type: string, format: uuid } }
+        - { name: kind, in: query, schema: { type: string, enum: [income, expense, transfer] } }
+        - { name: from, in: query, schema: { type: string, format: date } }
+        - { name: to, in: query, schema: { type: string, format: date } }
+        - { name: tag, in: query, schema: { type: string }, description: Only transactions carrying this tag }
+        - { name: min_amount, in: query, schema: { type: integer, format: int64 }, description: Smallest amount, in minor units }
+        - { name: max_amount, in: query, schema: { type: integer, format: int64 }, description: Largest amount, in minor units }
+        - { name: limit, in: query, schema: { type: integer } }
+        - { name: cursor, in: query, schema: { type: string } }
+      responses:
+        '200': { description: Page of transactions }
+    post:
+      tags: [Transactions]
+      summary: Create a transaction (transfers create a linked pair). Send an Idempotency-Key header to make retries safe.
+      parameters:
+        - { name: Idempotency-Key, in: header, schema: { type: string } }
+      requestBody: { required: true, content: { application/json: { schema: { $ref: '#/components/schemas/NewTransaction' } } } }
+      responses:
+        '200': { description: Created }
+        '400': { $ref: '#/components/responses/Error' }
+  /transactions/{id}:
+    put:
+      tags: [Transactions]
+      summary: Replace a transaction (previous version is kept in its history)
+      parameters: [{ $ref: '#/components/parameters/Id' }]
+      requestBody: { required: true, content: { application/json: { schema: { $ref: '#/components/schemas/NewTransaction' } } } }
+      responses:
+        '200': { description: Updated }
+    delete:
+      tags: [Transactions]
+      summary: Soft-delete a transaction
+      parameters: [{ $ref: '#/components/parameters/Id' }]
+      responses:
+        '200': { description: Deleted }
+  /transactions/{id}/history:
+    get:
+      tags: [Transactions]
+      summary: Edit history of a transaction
+      parameters: [{ $ref: '#/components/parameters/Id' }]
+      responses:
+        '200': { description: History }
+  /budgets:
+    get:
+      tags: [Budgets]
+      summary: Budgets measured over their own period (week, month, quarter or year) containing the chosen month's reference day, with spent converted into the base currency and any rolled-over amount in carried_minor
+      parameters:
+        - { name: month, in: query, schema: { type: string, pattern: '^\d{4}-\d{2}$' }, description: 'YYYY-MM (1970 to 2100); defaults to the current month' }
+      responses:
+        '200': { description: Budgets }
+    put:
+      tags: [Budgets]
+      summary: Create or update a budget (overall or per category)
+      requestBody: { required: true, content: { application/json: { schema: { type: object, required: [amount_minor], properties: { category_id: { type: string, format: uuid, nullable: true }, amount_minor: { type: integer, format: int64 }, period: { type: string, enum: [weekly, monthly, quarterly, yearly] }, rollover: { type: boolean, description: Carry unused budget into the next period } } } } } }
+      responses:
+        '200': { description: Saved }
+  /budgets/{id}:
+    delete:
+      tags: [Budgets]
+      summary: Remove a budget
+      parameters: [{ $ref: '#/components/parameters/Id' }]
+      responses:
+        '200': { description: Removed }
+  /reports/dashboard:
+    get:
+      tags: [Reports]
+      summary: Net balance, income vs expense, category split and series for a period
+      parameters:
+        - { name: from, in: query, schema: { type: string, format: date } }
+        - { name: to, in: query, schema: { type: string, format: date } }
+      responses:
+        '200': { description: 'Dashboard data. unconverted_count is how many accounts and transactions were left out of the totals because no exchange rate is stored for their currency.' }
+  /recurring:
+    get:
+      tags: [Recurring]
+      summary: Recurring rules
+      responses:
+        '200': { description: Rules }
+    post:
+      tags: [Recurring]
+      summary: Create a recurring rule (income, expense or transfer)
+      requestBody: { required: true, content: { application/json: { schema: { type: object } } } }
+      responses:
+        '200': { description: Created }
+  /recurring/{id}:
+    patch:
+      tags: [Recurring]
+      summary: Edit a rule, or pause/resume it. scope=future (default) applies to later occurrences, scope=all also rewrites transactions already posted.
+      parameters: [{ $ref: '#/components/parameters/Id' }]
+      requestBody: { required: true, content: { application/json: { schema: { type: object, properties: { scope: { type: string, enum: [future, all] }, status: { type: string, enum: [active, paused, ended] }, amount_minor: { type: integer, format: int64 }, mode: { type: string, enum: [auto_post, confirm] }, payee: { type: string, nullable: true, description: 'Omit to keep, null or empty to clear' }, note: { type: string, nullable: true, description: 'Omit to keep, null or empty to clear' }, end_on: { type: string, format: date, nullable: true, description: 'Omit to keep, null to clear' }, variable: { type: boolean, description: The amount is an estimate; always confirmed before posting } } } } } }
+      responses:
+        '200': { description: Updated }
+        '400': { $ref: '#/components/responses/Error' }
+    delete:
+      tags: [Recurring]
+      summary: End a rule (past transactions are kept)
+      parameters: [{ $ref: '#/components/parameters/Id' }]
+      responses:
+        '200': { description: Ended }
+  /recurring/{id}/occurrences:
+    post:
+      tags: [Recurring]
+      summary: Change or skip a single upcoming date of a rule ("this occurrence only")
+      parameters: [{ $ref: '#/components/parameters/Id' }]
+      requestBody: { required: true, content: { application/json: { schema: { type: object, required: [due_on], properties: { due_on: { type: string, format: date }, amount_minor: { type: integer, format: int64 }, skip: { type: boolean } } } } } }
+      responses:
+        '204': { description: Saved }
+        '400': { $ref: '#/components/responses/Error' }
+        '409': { $ref: '#/components/responses/Error' }
+  /recurring/pending:
+    get:
+      tags: [Recurring]
+      summary: Occurrences waiting for confirmation (due date reached)
+      responses:
+        '200': { description: Pending occurrences }
+  /recurring/upcoming:
+    get:
+      tags: [Recurring]
+      summary: Expected income and bills for the next days (1 to 366, default 30) with running projected balances
+      parameters:
+        - { name: days, in: query, schema: { type: integer, minimum: 1, maximum: 366, default: 30 } }
+      responses:
+        '200': { description: Timeline }
+  /recurring/occurrences/{id}/confirm:
+    post:
+      tags: [Recurring]
+      summary: Post a pending occurrence, optionally with the actual amount
+      parameters: [{ $ref: '#/components/parameters/Id' }]
+      requestBody: { content: { application/json: { schema: { type: object, properties: { amount_minor: { type: integer, format: int64 } } } } } }
+      responses:
+        '200': { description: Posted }
+  /recurring/occurrences/{id}/skip:
+    post:
+      tags: [Recurring]
+      summary: Skip a pending occurrence
+      parameters: [{ $ref: '#/components/parameters/Id' }]
+      responses:
+        '200': { description: Skipped }
+  /subscriptions:
+    get:
+      tags: [Subscriptions]
+      summary: Subscriptions with monthly and yearly totals
+      responses:
+        '200': { description: Subscriptions }
+    post:
+      tags: [Subscriptions]
+      summary: Create a subscription (a recurring expense with service metadata)
+      requestBody: { required: true, content: { application/json: { schema: { type: object } } } }
+      responses:
+        '200': { description: Created }
+  /subscriptions/{id}/cancel:
+    post:
+      tags: [Subscriptions]
+      summary: Mark a subscription cancelled (history is kept)
+      parameters: [{ $ref: '#/components/parameters/Id' }]
+      responses:
+        '200': { description: Cancelled }
+  /notifications:
+    get:
+      tags: [Subscriptions]
+      summary: In-app notifications (renewal and trial reminders)
+      responses:
+        '200': { description: Notifications }
+  /notifications/read-all:
+    post:
+      tags: [Subscriptions]
+      summary: Mark all notifications read
+      responses:
+        '200': { description: Done }
+  /notifications/{id}/read:
+    post:
+      tags: [Subscriptions]
+      summary: Mark one notification read
+      parameters: [{ $ref: '#/components/parameters/Id' }]
+      responses:
+        '200': { description: Done }
+  /networth:
+    get:
+      tags: [Planning]
+      summary: Net worth in the base currency (accounts plus manually valued holdings), breakdown by class, 12-month trend
+      responses:
+        '200': { description: Net worth }
+  /holdings:
+    get:
+      tags: [Planning]
+      summary: Manually valued assets and liabilities with their latest value
+      responses:
+        '200': { description: Holdings }
+    post:
+      tags: [Planning]
+      summary: Add a holding (property, vehicle, gold, fixed_deposit, retirement, investment, loan, other) with an opening value
+      requestBody: { required: true, content: { application/json: { schema: { type: object, required: [name, class, value_minor], properties: { name: { type: string }, class: { type: string }, is_liability: { type: boolean }, currency: { type: string }, value_minor: { type: integer, format: int64 }, as_of: { type: string, format: date } } } } } }
+      responses:
+        '201': { description: Created }
+        '400': { $ref: '#/components/responses/Error' }
+  /holdings/{id}:
+    patch:
+      tags: [Planning]
+      summary: Rename or archive a holding
+      parameters: [{ $ref: '#/components/parameters/Id' }]
+      requestBody: { required: true, content: { application/json: { schema: { type: object } } } }
+      responses:
+        '200': { description: Updated }
+    delete:
+      tags: [Planning]
+      summary: Delete a holding and its value history
+      parameters: [{ $ref: '#/components/parameters/Id' }]
+      responses:
+        '204': { description: Deleted }
+  /holdings/{id}/values:
+    get:
+      tags: [Planning]
+      summary: Valuation history
+      parameters: [{ $ref: '#/components/parameters/Id' }]
+      responses:
+        '200': { description: Values }
+    post:
+      tags: [Planning]
+      summary: Record a new valuation (same date replaces)
+      parameters: [{ $ref: '#/components/parameters/Id' }]
+      requestBody: { required: true, content: { application/json: { schema: { type: object, required: [value_minor], properties: { value_minor: { type: integer, format: int64 }, as_of: { type: string, format: date } } } } } }
+      responses:
+        '200': { description: Updated holding }
+  /market/status:
+    get:
+      tags: [Planning]
+      summary: Which price providers are available (stocks need a server key)
+      responses:
+        '200': { description: Status }
+  /holdings/tracking:
+    get:
+      tags: [Planning]
+      summary: Price tracking settings for the user's holdings
+      responses:
+        '200': { description: Tracking rows }
+  /holdings/refresh-prices:
+    post:
+      tags: [Planning]
+      summary: Refresh the value of every tracked holding from its price provider (informational)
+      responses:
+        '200': { description: Counts }
+  /holdings/{id}/tracking:
+    put:
+      tags: [Planning]
+      summary: Track a holding by fund code (mf), CoinGecko id (crypto) or ticker (stock) and unit count
+      parameters: [{ $ref: '#/components/parameters/Id' }]
+      requestBody: { required: true, content: { application/json: { schema: { type: object, required: [kind, symbol, units], properties: { kind: { type: string, enum: [mf, crypto, stock] }, symbol: { type: string }, units: { type: string } } } } } }
+      responses:
+        '200': { description: Saved }
+        '400': { $ref: '#/components/responses/Error' }
+    delete:
+      tags: [Planning]
+      summary: Stop tracking prices for a holding
+      parameters: [{ $ref: '#/components/parameters/Id' }]
+      responses:
+        '204': { description: Removed }
+  /holdings/{id}/refresh-price:
+    post:
+      tags: [Planning]
+      summary: Fetch the latest price now and record today's value
+      parameters: [{ $ref: '#/components/parameters/Id' }]
+      responses:
+        '200': { description: Tracking row }
+        '400': { $ref: '#/components/responses/Error' }
+  /envelopes:
+    get:
+      tags: [Planning]
+      summary: Envelope budgeting overview (income to assign this month, each envelope's allocated, spent and remaining)
+      responses:
+        '200': { description: Overview }
+    post:
+      tags: [Planning]
+      summary: Create an envelope, optionally linked to a category whose spending draws it down
+      requestBody: { required: true, content: { application/json: { schema: { type: object, required: [name], properties: { name: { type: string }, category_id: { type: string, format: uuid } } } } } }
+      responses:
+        '201': { description: Created }
+        '400': { $ref: '#/components/responses/Error' }
+  /envelopes/transfer:
+    post:
+      tags: [Planning]
+      summary: Move unspent money from one envelope to another
+      requestBody: { required: true, content: { application/json: { schema: { type: object, required: [from, to, amount_minor], properties: { from: { type: string, format: uuid }, to: { type: string, format: uuid }, amount_minor: { type: integer, format: int64 } } } } } }
+      responses:
+        '200': { description: Overview }
+        '400': { $ref: '#/components/responses/Error' }
+  /envelopes/{id}:
+    patch:
+      tags: [Planning]
+      summary: Rename or archive an envelope
+      parameters: [{ $ref: '#/components/parameters/Id' }]
+      requestBody: { required: true, content: { application/json: { schema: { type: object } } } }
+      responses:
+        '200': { description: Updated }
+    delete:
+      tags: [Planning]
+      summary: Delete an envelope and its history
+      parameters: [{ $ref: '#/components/parameters/Id' }]
+      responses:
+        '204': { description: Deleted }
+  /envelopes/{id}/allocate:
+    post:
+      tags: [Planning]
+      summary: Move money into an envelope (negative takes unspent money back)
+      parameters: [{ $ref: '#/components/parameters/Id' }]
+      requestBody: { required: true, content: { application/json: { schema: { type: object, required: [amount_minor], properties: { amount_minor: { type: integer, format: int64 }, made_on: { type: string, format: date }, note: { type: string } } } } } }
+      responses:
+        '200': { description: Updated }
+        '400': { $ref: '#/components/responses/Error' }
+  /insights/anomalies:
+    get:
+      tags: [Planning]
+      summary: Flags worth a look - possible duplicate charges, payees charging much more than usual, repeating charges that aren't tracked
+      responses:
+        '200': { description: Anomalies }
+  /reports/custom/run:
+    post:
+      tags: [Planning]
+      summary: Run a custom report (dimension category/account/tag/payee/month, filters, date range)
+      requestBody: { required: true, content: { application/json: { schema: { type: object, required: [spec] } } } }
+      responses:
+        '200': { description: Report rows in the base currency }
+        '400': { $ref: '#/components/responses/Error' }
+  /reports/custom/export:
+    post:
+      tags: [Planning]
+      summary: Download a custom report as csv, xlsx or pdf
+      requestBody: { required: true, content: { application/json: { schema: { type: object, required: [spec, format], properties: { format: { type: string, enum: [csv, xlsx, pdf] }, title: { type: string } } } } } }
+      responses:
+        '200': { description: File }
+        '400': { $ref: '#/components/responses/Error' }
+  /reports/saved:
+    get:
+      tags: [Planning]
+      summary: Saved custom reports
+      responses:
+        '200': { description: Reports }
+    post:
+      tags: [Planning]
+      summary: Save a custom report, optionally emailed weekly or monthly
+      requestBody: { required: true, content: { application/json: { schema: { type: object, required: [name, spec] } } } }
+      responses:
+        '201': { description: Created }
+        '400': { $ref: '#/components/responses/Error' }
+  /reports/saved/{id}:
+    put:
+      tags: [Planning]
+      summary: Replace a saved report
+      parameters: [{ $ref: '#/components/parameters/Id' }]
+      requestBody: { required: true, content: { application/json: { schema: { type: object, required: [name, spec] } } } }
+      responses:
+        '200': { description: Updated }
+    delete:
+      tags: [Planning]
+      summary: Delete a saved report
+      parameters: [{ $ref: '#/components/parameters/Id' }]
+      responses:
+        '204': { description: Deleted }
+  /ai/status:
+    get:
+      tags: [Planning]
+      summary: Whether AI summaries are available on this server, whether you opted in, and what is shared
+      responses:
+        '200': { description: Status }
+  /ai/consent:
+    post:
+      tags: [Planning]
+      summary: Opt in or out of AI summaries (off by default)
+      requestBody: { required: true, content: { application/json: { schema: { type: object, required: [enabled], properties: { enabled: { type: boolean } } } } } }
+      responses:
+        '200': { description: Saved }
+  /ai/ask:
+    post:
+      tags: [Planning]
+      summary: Ask for a summary or ask a question about your recent totals (sends aggregates only to the configured AI service)
+      requestBody: { required: true, content: { application/json: { schema: { type: object, properties: { question: { type: string } } } } } }
+      responses:
+        '200': { description: Answer }
+        '400': { $ref: '#/components/responses/Error' }
+  /transactions/{id}/receipts:
+    get:
+      tags: [Transactions]
+      summary: Receipts attached to a transaction
+      parameters: [{ $ref: '#/components/parameters/Id' }]
+      responses:
+        '200': { description: Receipts }
+    post:
+      tags: [Transactions]
+      summary: Attach a receipt (raw JPEG, PNG, WebP or PDF body, up to 6 MB; ?name= sets the file name)
+      parameters: [{ $ref: '#/components/parameters/Id' }]
+      requestBody: { required: true, content: { application/octet-stream: { schema: { type: string, format: binary } } } }
+      responses:
+        '201': { description: Attached }
+        '400': { $ref: '#/components/responses/Error' }
+  /receipts/{id}:
+    get:
+      tags: [Transactions]
+      summary: Download a receipt
+      parameters: [{ $ref: '#/components/parameters/Id' }]
+      responses:
+        '200': { description: File }
+    delete:
+      tags: [Transactions]
+      summary: Remove a receipt
+      parameters: [{ $ref: '#/components/parameters/Id' }]
+      responses:
+        '204': { description: Removed }
+  /goals:
+    get:
+      tags: [Planning]
+      summary: Savings goals with progress, suggested monthly amount, projected completion and status
+      responses:
+        '200': { description: Goals }
+    post:
+      tags: [Planning]
+      summary: Create a goal; link an account to track its balance, or leave unlinked for manual contributions
+      requestBody: { required: true, content: { application/json: { schema: { type: object, required: [name, target_minor], properties: { name: { type: string }, target_minor: { type: integer, format: int64 }, target_date: { type: string, format: date }, account_id: { type: string, format: uuid }, currency: { type: string }, kind: { type: string, enum: [goal, sinking] } } } } } }
+      responses:
+        '201': { description: Created }
+        '400': { $ref: '#/components/responses/Error' }
+  /goals/{id}:
+    patch:
+      tags: [Planning]
+      summary: Edit or archive a goal
+      parameters: [{ $ref: '#/components/parameters/Id' }]
+      requestBody: { required: true, content: { application/json: { schema: { type: object } } } }
+      responses:
+        '200': { description: Updated }
+    delete:
+      tags: [Planning]
+      summary: Delete a goal
+      parameters: [{ $ref: '#/components/parameters/Id' }]
+      responses:
+        '204': { description: Deleted }
+  /goals/{id}/contributions:
+    post:
+      tags: [Planning]
+      summary: Add (or with a negative amount, withdraw) a contribution to an unlinked goal. Milestones at 25/50/75/100% create notifications.
+      parameters: [{ $ref: '#/components/parameters/Id' }]
+      requestBody: { required: true, content: { application/json: { schema: { type: object, required: [amount_minor], properties: { amount_minor: { type: integer, format: int64 }, made_on: { type: string, format: date }, note: { type: string } } } } } }
+      responses:
+        '200': { description: Updated goal }
+        '400': { $ref: '#/components/responses/Error' }
+  /forecast/what-if:
+    post:
+      tags: [Planning]
+      summary: Compare the forecast with and without a scenario (one-off income or expense, skipped or re-priced recurring items)
+      requestBody: { required: true, content: { application/json: { schema: { type: object, properties: { days: { type: integer }, min_balance_minor: { type: integer, format: int64 }, one_offs: { type: array, items: { type: object } }, skip: { type: array, items: { type: object } }, change: { type: array, items: { type: object } } } } } } }
+      responses:
+        '200': { description: Baseline, scenario and differences }
+        '400': { $ref: '#/components/responses/Error' }
+  /forecast:
+    get:
+      tags: [Planning]
+      summary: Day-by-day projected spendable balance (bank, cash, wallet, savings) for 7 to 90 days, with first low-balance day and safe-to-spend
+      parameters:
+        - { name: days, in: query, schema: { type: integer, minimum: 7, maximum: 90, default: 30 } }
+        - { name: min_balance_minor, in: query, schema: { type: integer, format: int64, default: 0 }, description: Flag the first day the expected balance falls below this (base currency) }
+      responses:
+        '200': { description: Forecast }
+        '400': { $ref: '#/components/responses/Error' }
+  /insights:
+    get:
+      tags: [Reports]
+      summary: Rule-based insights (category up/down vs 3-month average, large charges, budget pace, subscription changes), each with a link to the transactions behind it
+      responses:
+        '200': { description: Insights }
+  /insights/compare:
+    get:
+      tags: [Reports]
+      summary: Month versus previous month or same month last year, totals and per-category deltas
+      parameters:
+        - { name: month, in: query, schema: { type: string, example: 2026-12 } }
+        - { name: against, in: query, schema: { type: string, enum: [prev, year] } }
+      responses:
+        '200': { description: Comparison }
+        '400': { $ref: '#/components/responses/Error' }
+  /imports/preview:
+    post:
+      tags: [Import]
+      summary: Detect delimiter, header, columns and date format of a CSV, Excel, fixed-width text or PDF statement (sent base64-encoded; PDFs may carry a one-time password) and return a sample plus the suggested or saved mapping
+      requestBody: { required: true, content: { application/json: { schema: { type: object, required: [content_b64], properties: { content_b64: { type: string }, filename: { type: string }, account_id: { type: string, format: uuid }, password: { type: string } } } } } }
+      responses:
+        '200': { description: Preview with mapping, ambiguity flag and whether this exact file was imported before }
+        '400': { $ref: '#/components/responses/Error' }
+  /imports:
+    get:
+      tags: [Import]
+      summary: Import history
+      responses:
+        '200': { description: Batches }
+    post:
+      tags: [Import]
+      summary: Parse the file with a mapping and stage the rows (duplicates flagged, categories suggested). Nothing is posted until commit.
+      requestBody: { required: true, content: { application/json: { schema: { type: object, required: [content_b64, account_id, mapping], properties: { content_b64: { type: string }, filename: { type: string }, account_id: { type: string, format: uuid }, mapping: { type: object }, remember: { type: boolean }, password: { type: string, description: 'Only for password-protected PDF statements; used once in memory, never stored' } } } } } }
+      responses:
+        '201': { description: Staged batch with rows and summary }
+        '400': { $ref: '#/components/responses/Error' }
+  /imports/{id}:
+    get:
+      tags: [Import]
+      summary: Batch with its staged rows and summary
+      parameters: [{ $ref: '#/components/parameters/Id' }]
+      responses:
+        '200': { description: Batch detail }
+    patch:
+      tags: [Import]
+      summary: Bulk edit staged rows (category, skip, payee); save_rule remembers the payee-to-category choice
+      parameters: [{ $ref: '#/components/parameters/Id' }]
+      requestBody: { required: true, content: { application/json: { schema: { type: object } } } }
+      responses:
+        '200': { description: Updated batch detail }
+    delete:
+      tags: [Import]
+      summary: Discard a staged (or undone) batch
+      parameters: [{ $ref: '#/components/parameters/Id' }]
+      responses:
+        '204': { description: Discarded }
+  /imports/{id}/commit:
+    post:
+      tags: [Import]
+      summary: Create transactions from every non-skipped row, atomically
+      parameters: [{ $ref: '#/components/parameters/Id' }]
+      responses:
+        '200': { description: Counts added, skipped and uncategorized }
+        '409': { $ref: '#/components/responses/Error' }
+  /imports/{id}/undo:
+    post:
+      tags: [Import]
+      summary: Remove every transaction the batch created
+      parameters: [{ $ref: '#/components/parameters/Id' }]
+      responses:
+        '200': { description: Number removed }
+        '409': { $ref: '#/components/responses/Error' }
+  /auth/config:
+    get:
+      tags: [Auth]
+      security: []
+      summary: Whether sign-up and password sign-in are currently enabled (the login page uses this)
+      responses:
+        '200': { description: Flags }
+  /auth/forgot:
+    post:
+      tags: [Auth]
+      security: []
+      summary: Email a password reset link. Always answers 200 so it can't be used to find out who has an account.
+      requestBody: { required: true, content: { application/json: { schema: { type: object, required: [email], properties: { email: { type: string } } } } } }
+      responses:
+        '200': { description: Accepted }
+  /auth/reset:
+    post:
+      tags: [Auth]
+      security: []
+      summary: Set a new password using the emailed token (valid one hour, single use). Signs out every session.
+      requestBody: { required: true, content: { application/json: { schema: { type: object, required: [token, new_password], properties: { token: { type: string }, new_password: { type: string } } } } } }
+      responses:
+        '200': { description: Password changed }
+        '400': { $ref: '#/components/responses/Error' }
+  /auth/verify-email:
+    post:
+      tags: [Auth]
+      security: []
+      summary: Confirm an email address with the emailed token (valid 48 hours, single use)
+      requestBody: { required: true, content: { application/json: { schema: { type: object, required: [token], properties: { token: { type: string } } } } } }
+      responses:
+        '200': { description: Verified }
+        '400': { $ref: '#/components/responses/Error' }
+  /me/verify-email:
+    post:
+      tags: [Auth]
+      summary: Send the confirmation email again (3 per hour)
+      responses:
+        '200': { description: Sent }
+        '400': { $ref: '#/components/responses/Error' }
+        '429': { $ref: '#/components/responses/Error' }
+  /me/2fa/setup:
+    post:
+      tags: [Auth]
+      summary: Begin authenticator-app setup (password accounts with a verified email only). Returns the secret and an otpauth:// link for the QR code.
+      responses:
+        '200': { description: Secret }
+        '400': { $ref: '#/components/responses/Error' }
+        '409': { $ref: '#/components/responses/Error' }
+  /me/2fa/enable:
+    post:
+      tags: [Auth]
+      summary: Confirm setup with a code; turns two-factor on and returns ten one-time recovery codes (shown once)
+      requestBody: { required: true, content: { application/json: { schema: { type: object, required: [code], properties: { code: { type: string } } } } } }
+      responses:
+        '200': { description: Enabled }
+        '400': { $ref: '#/components/responses/Error' }
+  /me/2fa/disable:
+    post:
+      tags: [Auth]
+      summary: Ask for a one-hour emailed link that turns two-factor off (needs the password, not a code)
+      requestBody: { required: true, content: { application/json: { schema: { type: object, required: [password], properties: { password: { type: string } } } } } }
+      responses:
+        '200': { description: Link sent }
+        '400': { $ref: '#/components/responses/Error' }
+  /auth/2fa/lost:
+    post:
+      tags: [Auth]
+      summary: Signed-out request for the turn-off link (email and password); the answer is identical whatever happens
+      requestBody: { required: true, content: { application/json: { schema: { type: object, required: [email, password], properties: { email: { type: string }, password: { type: string } } } } } }
+      responses:
+        '200': { description: Acknowledged }
+  /auth/2fa/disable-confirm:
+    post:
+      tags: [Auth]
+      summary: Redeem the emailed link and turn two-factor off
+      requestBody: { required: true, content: { application/json: { schema: { type: object, required: [token], properties: { token: { type: string } } } } } }
+      responses:
+        '200': { description: Disabled }
+        '400': { $ref: '#/components/responses/Error' }
+  /admin/overview:
+    get:
+      tags: [System]
+      summary: System health and usage counts (administrators only)
+      responses:
+        '200': { description: Overview }
+        '403': { $ref: '#/components/responses/Error' }
+  /admin/users:
+    get:
+      tags: [System]
+      summary: List people (search with q; limit and offset for paging)
+      parameters:
+        - { name: q, in: query, schema: { type: string } }
+        - { name: limit, in: query, schema: { type: integer } }
+        - { name: offset, in: query, schema: { type: integer } }
+      responses:
+        '200': { description: Users }
+        '403': { $ref: '#/components/responses/Error' }
+    post:
+      tags: [System]
+      summary: Create an account with a one-time temporary password the person must change at first sign-in
+      requestBody: { required: true, content: { application/json: { schema: { type: object, required: [email, display_name], properties: { email: { type: string }, display_name: { type: string }, is_admin: { type: boolean } } } } } }
+      responses:
+        '200': { description: Created, with the temporary password }
+        '400': { $ref: '#/components/responses/Error' }
+        '409': { $ref: '#/components/responses/Error' }
+  /admin/users/{id}:
+    patch:
+      tags: [System]
+      summary: Make or remove an administrator, or turn an account off or on. Never leaves the server without an active administrator.
+      parameters: [{ name: id, in: path, required: true, schema: { type: string, format: uuid } }]
+      requestBody: { required: true, content: { application/json: { schema: { type: object, properties: { is_admin: { type: boolean }, disabled: { type: boolean } } } } } }
+      responses:
+        '200': { description: Updated }
+        '400': { $ref: '#/components/responses/Error' }
+    delete:
+      tags: [System]
+      summary: Permanently delete a person and their data (confirm by typing their email)
+      parameters: [{ name: id, in: path, required: true, schema: { type: string, format: uuid } }]
+      requestBody: { required: true, content: { application/json: { schema: { type: object, required: [confirm_email], properties: { confirm_email: { type: string } } } } } }
+      responses:
+        '200': { description: Deleted }
+        '400': { $ref: '#/components/responses/Error' }
+  /admin/users/{id}/reset-password:
+    post:
+      tags: [System]
+      summary: Issue a new one-time temporary password and sign the person out everywhere
+      parameters: [{ name: id, in: path, required: true, schema: { type: string, format: uuid } }]
+      responses:
+        '200': { description: Temporary password }
+  /admin/users/{id}/reset-2fa:
+    post:
+      tags: [System]
+      summary: Turn off a person's two-factor sign-in (lost phone and recovery codes)
+      parameters: [{ name: id, in: path, required: true, schema: { type: string, format: uuid } }]
+      responses:
+        '200': { description: Updated }
+  /admin/users/{id}/sign-out:
+    post:
+      tags: [System]
+      summary: Sign a person out of every device
+      parameters: [{ name: id, in: path, required: true, schema: { type: string, format: uuid } }]
+      responses:
+        '200': { description: Done }
+  /admin/audit:
+    get:
+      tags: [System]
+      summary: Sign-in and administrator activity (kind=admin|failed; before=id for paging)
+      parameters:
+        - { name: kind, in: query, schema: { type: string } }
+        - { name: limit, in: query, schema: { type: integer } }
+        - { name: before, in: query, schema: { type: integer } }
+      responses:
+        '200': { description: Events }
+  /recurring/suggestions:
+    get:
+      tags: [Recurring]
+      summary: Repeating charges found in manual transactions (same payee, steady amount and rhythm) that could become recurring items
+      responses:
+        '200': { description: Suggestions }
+  /recurring/suggestions/dismiss:
+    post:
+      tags: [Recurring]
+      summary: Stop suggesting a payee
+      requestBody: { required: true, content: { application/json: { schema: { type: object, required: [key], properties: { key: { type: string } } } } } }
+      responses:
+        '200': { description: Dismissed }
+  /subscriptions/{id}/price-history:
+    get:
+      tags: [Recurring]
+      summary: Every time this subscription's charge changed (newest first)
+      parameters: [{ $ref: '#/components/parameters/Id' }]
+      responses:
+        '200': { description: Price changes }
+  /reports/monthly-summary:
+    get:
+      tags: [Reports]
+      summary: Month in review (income, spending, savings rate, top categories, largest expenses, budgets). Also emailed after each month ends.
+      parameters: [{ name: month, in: query, schema: { type: string, example: '2026-11' } }]
+      responses:
+        '200': { description: Summary }
+        '400': { $ref: '#/components/responses/Error' }
+  /auth/token:
+    post:
+      tags: [Auth]
+      security: []
+      summary: Sign in from a mobile or API client. Returns a 15-minute access token and a 60-day rotating refresh token (or two_factor_required, then repeat with code). Send the access token as `Authorization: Bearer ...`.
+      requestBody: { required: true, content: { application/json: { schema: { type: object, required: [email, password], properties: { email: { type: string }, password: { type: string }, code: { type: string }, device_name: { type: string } } } } } }
+      responses:
+        '200': { description: Tokens and profile }
+        '401': { $ref: '#/components/responses/Error' }
+  /auth/token/refresh:
+    post:
+      tags: [Auth]
+      security: []
+      summary: Exchange a refresh token for a new pair. The old refresh token stops working; presenting it again signs that device out.
+      requestBody: { required: true, content: { application/json: { schema: { type: object, required: [refresh_token], properties: { refresh_token: { type: string } } } } } }
+      responses:
+        '200': { description: New tokens }
+        '401': { $ref: '#/components/responses/Error' }
+  /auth/token/revoke:
+    post:
+      tags: [Auth]
+      security: []
+      summary: Sign a device out by its refresh token
+      requestBody: { required: true, content: { application/json: { schema: { type: object, required: [refresh_token], properties: { refresh_token: { type: string } } } } } }
+      responses:
+        '200': { description: Revoked }
+  /me/devices:
+    get:
+      tags: [Auth]
+      summary: Devices signed in with tokens
+      responses:
+        '200': { description: Devices }
+  /me/devices/{id}:
+    delete:
+      tags: [Auth]
+      summary: Sign one device out
+      parameters: [{ $ref: '#/components/parameters/Id' }]
+      responses:
+        '200': { description: Signed out }
+  /admin/test-email:
+    post:
+      tags: [System]
+      summary: Send a test email to the administrator's own address (administrators only)
+      responses:
+        '200': { description: Sent }
+        '400': { $ref: '#/components/responses/Error' }
+        '403': { $ref: '#/components/responses/Error' }
+  /admin/settings:
+    get:
+      tags: [System]
+      summary: Instance settings (administrators only)
+      responses:
+        '200': { description: Settings }
+        '403': { $ref: '#/components/responses/Error' }
+    patch:
+      tags: [System]
+      summary: Turn sign-up or password sign-in on or off. Password sign-in cannot be turned off without a configured provider; administrators always keep it.
+      requestBody: { required: true, content: { application/json: { schema: { type: object, properties: { signup_enabled: { type: boolean }, local_login_enabled: { type: boolean } } } } } }
+      responses:
+        '200': { description: Updated settings }
+        '400': { $ref: '#/components/responses/Error' }
+        '403': { $ref: '#/components/responses/Error' }
+  /me/export:
+    get:
+      tags: [Auth]
+      summary: Download everything stored about you as JSON
+      responses:
+        '200': { description: JSON attachment }
+  /me/account:
+    delete:
+      tags: [Auth]
+      summary: Permanently delete your account and all its data (needs your password if you have one, and confirm=DELETE)
+      requestBody: { required: true, content: { application/json: { schema: { type: object, required: [confirm], properties: { confirm: { type: string, example: DELETE }, password: { type: string } } } } } }
+      responses:
+        '204': { description: Deleted }
+        '400': { $ref: '#/components/responses/Error' }
+  /transactions/export.csv:
+    get:
+      tags: [Transactions]
+      summary: All transactions as CSV (signed amounts, formulas neutralised), optionally limited by from/to
+      parameters:
+        - { name: from, in: query, schema: { type: string, format: date } }
+        - { name: to, in: query, schema: { type: string, format: date } }
+      responses:
+        '200': { description: CSV attachment }
+components:
+  securitySchemes:
+    cookieAuth: { type: apiKey, in: cookie, name: sid }
+  parameters:
+    Id: { name: id, in: path, required: true, schema: { type: string, format: uuid } }
+  responses:
+    Error:
+      description: Error
+      content: { application/json: { schema: { $ref: '#/components/schemas/Error' } } }
+  schemas:
+    Error:
+      type: object
+      properties:
+        error: { type: object, properties: { code: { type: string, example: bad_request }, message: { type: string } } }
+    RegisterRequest:
+      type: object
+      required: [email, password, display_name]
+      properties: { email: { type: string, format: email }, password: { type: string, minLength: 8, maxLength: 256 }, display_name: { type: string } }
+    LoginRequest:
+      type: object
+      required: [email, password]
+      properties: { email: { type: string }, password: { type: string } }
+    PasswordRequest:
+      type: object
+      required: [new_password]
+      properties: { current_password: { type: string, description: Required when a password already exists }, new_password: { type: string, minLength: 8 } }
+    Profile:
+      type: object
+      properties:
+        id: { type: string, format: uuid }
+        email: { type: string }
+        display_name: { type: string }
+        is_admin: { type: boolean }
+        base_currency: { type: string }
+        locale: { type: string }
+        timezone: { type: string }
+        date_format: { type: string }
+        first_day_of_week: { type: integer }
+        must_change_password: { type: boolean }
+        has_password: { type: boolean }
+    AuthProvider:
+      type: object
+      properties: { id: { type: string }, name: { type: string }, kind: { type: string, enum: [oidc, google, microsoft, github] } }
+    LinkedIdentity:
+      type: object
+      properties: { id: { type: string, format: uuid }, provider: { type: string }, provider_name: { type: string }, email: { type: string, nullable: true }, created_at: { type: string, format: date-time } }
+    Account:
+      type: object
+      properties:
+        id: { type: string, format: uuid }
+        name: { type: string }
+        type: { type: string, enum: [cash, bank, credit_card, wallet, savings] }
+        currency: { type: string }
+        opening_balance_minor: { type: integer, format: int64 }
+        balance_minor: { type: integer, format: int64 }
+        archived: { type: boolean }
+        credit_limit_minor: { type: integer, format: int64, nullable: true, description: Credit cards only. Available credit = limit + balance. }
+    NewAccount:
+      type: object
+      required: [name, type]
+      properties:
+        name: { type: string }
+        type: { type: string, enum: [cash, bank, credit_card, wallet, savings] }
+        currency: { type: string, description: Defaults to the base currency }
+        opening_balance_minor: { type: integer, format: int64 }
+        credit_limit_minor: { type: integer, format: int64, description: Required for credit cards, forbidden for other types }
+    NewTransaction:
+      type: object
+      required: [kind, amount_minor, account_id, occurred_on]
+      properties:
+        kind: { type: string, enum: [income, expense, transfer] }
+        amount_minor: { type: integer, format: int64, minimum: 1 }
+        account_id: { type: string, format: uuid }
+        to_account_id: { type: string, format: uuid, nullable: true }
+        category_id: { type: string, format: uuid, nullable: true }
+        occurred_on: { type: string, format: date }
+        payee: { type: string, nullable: true }
+        note: { type: string, nullable: true }
+        tags: { type: array, items: { type: string } }
+        splits:
+          type: array
+          description: Divide an income or expense across 2 to 10 categories. The parts must add up to amount_minor. Empty or omitted means one category.
+          items: { type: object, required: [category_id, amount_minor], properties: { category_id: { type: string, format: uuid }, amount_minor: { type: integer, format: int64, minimum: 1 } } }
