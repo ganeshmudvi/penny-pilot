@@ -4,6 +4,7 @@ import { api, errMsg, type Account, type Category, type ImportBatch, type Import
 import { useApi } from "@/lib/hooks";
 import { fmtDate } from "@/lib/format";
 import { checkForm } from "@/lib/validate";
+import { NewAccountModal } from "@/components/new-account-modal";
 import { useSession } from "@/components/session";
 import { Button, Card, CardTitle, ConfirmModal, Empty, ErrorNote, Field, Input, Loading, Modal, Money, PageHeader, Select, cx } from "@/components/ui";
 
@@ -42,6 +43,7 @@ export default function ImportPage() {
   const history = useApi<ImportBatch[]>("/imports");
   const [step, setStep] = useState<Step>("pick");
   const [accountId, setAccountId] = useState("");
+  const [newAcct, setNewAcct] = useState(false);
   const [file, setFile] = useState<{ name: string; b64: string; password?: string } | null>(null);
   const [shown, setShown] = useState(100);
   const [onlyTodo, setOnlyTodo] = useState(false);
@@ -71,7 +73,7 @@ export default function ImportPage() {
     const password = typed || upPw || undefined;
     if (!f) return;
     setError(null);
-    if (!accountId) return setError("Pick the account this statement belongs to first. That way the right currency and duplicates are used.");
+    if (!accountId) return setError("Pick the account this statement belongs to first, or choose “Create a new account” from the list. That way the right currency and duplicates are used.");
     if (f.size > 20 * 1024 * 1024) return setError("That file is over 20 MB. Download a shorter date range and try again.");
     setBusy(true);
     try {
@@ -175,9 +177,10 @@ export default function ImportPage() {
         <Card>
           <p className="mb-3 text-sm text-muted">Upload the statement your bank or card issuer offers: CSV, Excel, text or PDF. PDFs work best when they’re the text kind (not a scan), and you can correct anything we misread in the review step. You review everything before a single transaction is added, and you can undo the whole import afterwards. The file itself is never stored.</p>
           <Field label="Which account is this statement for?">
-            <Select value={accountId} onChange={(e) => setAccountId(e.target.value)}>
+            <Select value={accountId} onChange={(e) => (e.target.value === "__new__" ? setNewAcct(true) : setAccountId(e.target.value))}>
               <option value="">Choose an account</option>
               {accts.map((a) => <option key={a.id} value={a.id}>{a.name} ({a.currency})</option>)}
+              <option value="__new__">+ Create a new account…</option>
             </Select>
           </Field>
           <Field label="PDF password (optional)">
@@ -333,6 +336,11 @@ export default function ImportPage() {
           ))}
         </ul>
       </Card>
+      <NewAccountModal
+        open={newAcct}
+        onClose={() => setNewAcct(false)}
+        onCreated={(a) => { setAccountId(a.id); setNewAcct(false); setError(null); bump(); }}
+      />
       <Modal open={pwFile !== null} onClose={() => { setPwFile(null); setPw(""); setPwError(null); }} title="This PDF is password-protected">
         <form onSubmit={(e) => { const problem = checkForm(e); setPwError(problem); if (!problem) pickFile(pwFile ?? undefined, pw); }} noValidate className="space-y-3">
           <p className="text-sm text-muted">{pwFile?.name}. The password is used once to open the file and is never stored.</p>
