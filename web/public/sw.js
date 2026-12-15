@@ -1,7 +1,7 @@
 // Minimal service worker: caches the app shell's static assets only.
 // API responses (financial data) are never cached.
 // Bump the version to retire everything an older worker cached.
-const VERSION = "v2";
+const VERSION = "v3";
 const CACHE = `fin-shell-${VERSION}`;
 self.addEventListener("install", (e) => {
   e.waitUntil(caches.open(CACHE).then((c) => c.addAll(["/icon.svg"])).then(() => self.skipWaiting()));

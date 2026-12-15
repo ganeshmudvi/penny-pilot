@@ -54,11 +54,11 @@ pub(crate) async fn send_verification(state: &AppState, user_id: Uuid) -> AppRes
         state.config.public_url.trim_end_matches('/')
     );
     let body = format!(
-        "Hi {name},\n\nConfirm this is your email address so Fin Tracker can send you reminders and password resets:\n{link}\n\nThe link works for {VALID_HOURS} hours. If you didn't create an account, ignore this email.\n"
+        "Hi {name},\n\nConfirm this is your email address so Penny Pilot can send you reminders and password resets:\n{link}\n\nThe link works for {VALID_HOURS} hours. If you didn't create an account, ignore this email.\n"
     );
     tokio::spawn(async move {
         if let Err(e) = mail
-            .send(&email, "Confirm your Fin Tracker email", body)
+            .send(&email, "Confirm your Penny Pilot email", body)
             .await
         {
             tracing::error!("verification email failed: {e}");
@@ -144,12 +144,12 @@ pub async fn send_pending_digests(state: &AppState) -> AppResult<()> {
             .collect::<Vec<_>>()
             .join("\n");
         let body = format!(
-            "Hi {name},\n\n{list}\n\nOpen Fin Tracker: {base}\n\nYou can turn these emails off in Settings.\n"
+            "Hi {name},\n\n{list}\n\nOpen Penny Pilot: {base}\n\nYou can turn these emails off in Settings.\n"
         );
         let subject = if msgs.len() == 1 {
             msgs[0].clone()
         } else {
-            format!("{} updates from Fin Tracker", msgs.len())
+            format!("{} updates from Penny Pilot", msgs.len())
         };
         match mail
             .send(&email, &subject.chars().take(120).collect::<String>(), body)

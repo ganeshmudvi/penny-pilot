@@ -31,11 +31,11 @@ export default function People() {
       <Input type="search" aria-label="Search people" placeholder="Search by name or email" value={q} onChange={(e) => setQ(e.target.value)} className="mb-3" />
       {list.error && <ErrorNote message={list.error} />}
       {!list.data ? <Loading /> : (
-        <Card className="!p-2">
+        <Card className="!px-2 !py-0">
           {list.data.items.length === 0 ? <p className="p-4 text-sm text-muted">No one matches that.</p> : (
             <ul className="divide-y divide-border">
               {list.data.items.map((u) => (
-                <li key={u.id}>
+                <li key={u.id} className="py-2">
                   <button className="flex min-h-14 w-full items-center justify-between gap-3 rounded-xl px-3 py-2.5 text-left hover:bg-surface-2" onClick={() => setSel(u)}>
                     <span className="min-w-0">
                       <span className="block truncate font-medium">{u.display_name}</span>

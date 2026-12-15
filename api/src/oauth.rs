@@ -610,7 +610,7 @@ async fn github_identity(
             .http
             .get(format!("{}{}", api.trim_end_matches('/'), path))
             .bearer_auth(access)
-            .header("User-Agent", "fin-tracker")
+            .header("User-Agent", "penny-pilot")
             .header("Accept", "application/vnd.github+json")
     };
     let user: GithubUser = get("/user")

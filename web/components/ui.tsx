@@ -54,9 +54,9 @@ export function Field({ label, hint, children, group }: { label: string; hint?: 
   const Wrapper = group ? "div" : "label";
   return (
     <Wrapper className="block" {...(group ? { role: "group", "aria-label": label } : {})}>
-      <span className="mb-1 block text-xs font-medium text-muted">{label}</span>
+      <span className="mb-1.5 block text-xs font-medium text-muted">{label}</span>
       <FieldLabelContext.Provider value={label}>{children}</FieldLabelContext.Provider>
-      {hint && <span className="mt-1 block text-xs text-muted">{hint}</span>}
+      {hint && <span className="mt-1.5 block text-xs text-muted">{hint}</span>}
     </Wrapper>
   );
 }

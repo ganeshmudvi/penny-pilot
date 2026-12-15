@@ -191,7 +191,7 @@ async fn export_data(State(state): State<AppState>, user: AuthUser) -> AppResult
             (header::CONTENT_TYPE, "application/json".to_string()),
             (
                 header::CONTENT_DISPOSITION,
-                "attachment; filename=\"fin-tracker-export.json\"".to_string(),
+                "attachment; filename=\"penny-pilot-export.json\"".to_string(),
             ),
         ],
         body,

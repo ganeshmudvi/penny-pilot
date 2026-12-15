@@ -9,6 +9,7 @@ Rust (Axum + SQLx) API · PostgreSQL · Next.js PWA · RustFS (S3-compatible) fo
 **Everyday tracking**
 - Accounts with balances worked out from their transactions; transfers between accounts; split a transaction across categories
 - Quick-add, search and filters, tags, categories (a sensible set is created for you), edit history, receipt attachments (photo or PDF)
+- A short first-run setup picks your base currency, number and date format, timezone and week start (prefilled from your device), then offers to add your first account
 - Multiple currencies with daily exchange rates; each account keeps its own currency and totals are shown in your base currency
 
 **Planning**
@@ -106,7 +107,8 @@ Two files, two audiences:
 | `WEB_ORIGIN`, `PUBLIC_URL`, `EXTRA_ORIGINS` | Where people reach the app; used for CSRF checks and sign-in redirect URLs |
 | `GOOGLE_*`, `GITHUB_*`, `MICROSOFT_*`, `OIDC_*`, `AUTH_PROVIDERS` | Turn on sign-in providers; blank means off. See [docs/oauth-setup.md](docs/oauth-setup.md) |
 | `SMTP_*` | Email for resets, verification, reminders and reports; blank keeps email off |
-| `ADMIN_EMAIL`, `ADMIN_PASSWORD` | A default administrator, created or promoted on every start. Blank turns it off |
+| `ADMIN_EMAIL`, `ADMIN_PASSWORD` | A default administrator, created or promoted on every start. Blank turns it off. Their timezone comes from the server's `TZ` variable |
+| `ADMIN_CURRENCY`, `ADMIN_LOCALE` | Optional, set both (for example `INR` and `en-IN`) to start that administrator fully set up. Blank means they choose on the first-run screen |
 | `MARKET_STOCK_API_KEY` | Alpha Vantage key for stock prices. Mutual funds and crypto need no key |
 | `AI_BASE_URL`, `AI_API_KEY`, `AI_MODEL` | OpenAI-compatible endpoint for opt-in AI summaries |
 | `RECEIPTS_STORAGE`, `S3_*`, `RECEIPT_QUOTA_MB` | `s3` (default in Docker) stores receipts in RustFS or any S3-compatible bucket; `db` keeps them in Postgres. Each receipt remembers where it was saved, so you can switch at any time |

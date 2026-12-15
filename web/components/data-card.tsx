@@ -81,7 +81,7 @@ export function DataCard({ profile }: { profile: Profile }) {
         <CardTitle>Your data</CardTitle>
         <p className="mb-3 text-sm text-muted">Take everything with you at any time. Exports include only your own data.</p>
         <div className="flex flex-wrap gap-2">
-          <button type="button" className={LINK} onClick={() => exportFile("/me/export", "fin-tracker-export.json")}>Everything (JSON)</button>
+          <button type="button" className={LINK} onClick={() => exportFile("/me/export", "penny-pilot-export.json")}>Everything (JSON)</button>
           <button type="button" className={LINK} onClick={() => exportFile("/transactions/export.csv", "transactions.csv")}>Transactions (CSV)</button>
         </div>
         <ErrorNote message={exportError} />

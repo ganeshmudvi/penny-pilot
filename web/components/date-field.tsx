@@ -233,7 +233,7 @@ export function DateField({
             </div>
           ) : (
             <>
-              <div className="grid grid-cols-7 text-center text-[11px] font-medium uppercase tracking-wide text-muted" aria-hidden>
+              <div className="grid grid-cols-7 text-center text-[0.6875rem] font-medium uppercase tracking-wide text-muted" aria-hidden>
                 {weekdays.map((w, i) => <span key={i} className="py-1">{w}</span>)}
               </div>
               <div role="grid" aria-label={monthTitle} onKeyDown={onDayKey} className="grid grid-cols-7 gap-y-0.5">

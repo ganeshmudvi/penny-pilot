@@ -681,7 +681,7 @@ pub async fn send_scheduled(state: &AppState) -> AppResult<()> {
         }
         match run_spec(state, uid, &spec).await {
             Ok(r) => {
-                let body = format!("{}\n\nSent by Fin Tracker. Change or stop this email under Insights, Reports.\n", text_lines(&r, &name).join("\n"));
+                let body = format!("{}\n\nSent by Penny Pilot. Change or stop this email under Insights, Reports.\n", text_lines(&r, &name).join("\n"));
                 match mail
                     .send(&email, &format!("Your report: {name}"), body)
                     .await
@@ -732,7 +732,7 @@ struct AiStatus {
     disclosure: &'static str,
 }
 
-const DISCLOSURE: &str = "When you ask for a summary, Fin Tracker sends totals for the last few months (income, spending, top categories, budget status) to the configured AI service. It never sends names, payees, notes, account numbers or individual transactions. Answers can be wrong, so check anything important.";
+const DISCLOSURE: &str = "When you ask for a summary, Penny Pilot sends totals for the last few months (income, spending, top categories, budget status) to the configured AI service. It never sends names, payees, notes, account numbers or individual transactions. Answers can be wrong, so check anything important.";
 
 async fn ai_status(State(s): State<AppState>, user: AuthUser) -> AppResult<Json<AiStatus>> {
     let enabled: bool = sqlx::query_scalar("SELECT ai_enabled FROM users WHERE id = $1")

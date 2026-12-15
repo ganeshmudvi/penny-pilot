@@ -5,11 +5,11 @@ import "./globals.css";
 const geistSans = Geist({ variable: "--font-geist-sans", subsets: ["latin"] });
 
 export const metadata: Metadata = {
-  title: "Fin Tracker",
+  title: "Penny Pilot",
   description: "Personal and household finance tracker",
-  applicationName: "Fin Tracker",
+  applicationName: "Penny Pilot",
   icons: { icon: [{ url: "/icon-192.png", sizes: "192x192", type: "image/png" }, { url: "/icon.svg", type: "image/svg+xml" }], apple: [{ url: "/apple-touch-icon.png", sizes: "180x180" }] },
-  appleWebApp: { capable: true, title: "Fin Tracker", statusBarStyle: "default" },
+  appleWebApp: { capable: true, title: "Penny Pilot", statusBarStyle: "default" },
 };
 
 export const viewport: Viewport = {
