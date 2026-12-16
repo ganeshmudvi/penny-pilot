@@ -13,6 +13,7 @@ const TYPES = [
   { value: "cash", label: "Cash" },
   { value: "wallet", label: "Wallet" },
   { value: "savings", label: "Savings" },
+  { value: "investment", label: "Investment (what you put in)" },
 ];
 
 /** Create an account without leaving the page you're on (used by statement import). */
@@ -84,13 +85,14 @@ function NewAccountForm({ onClose, onCreated, busy, setBusy }: { onClose: () => 
             {TYPES.map((t) => <option key={t.value} value={t.value}>{t.label}</option>)}
           </Select>
         </Field>
+        {type === "investment" && <p className="-mt-2 text-xs text-muted">Tracks only what you put in, such as SIP or RD instalments. It never earns interest or changes in value, so the balance is your total contribution. Move money here as a transfer, not an expense.</p>}
         <Field label="Currency" hint="Use the currency this statement is in.">
           <Select value={currency} onChange={(e) => setCurrency(e.target.value)}>
             {list.length === 0 && <option value={currency}>{currency}</option>}
             {list.map((c) => <option key={c.code} value={c.code}>{c.code} · {c.name}</option>)}
           </Select>
         </Field>
-        <Field label={isCard ? "Amount owed today" : "Balance before the statement starts"} hint={isCard ? "What you owed on the card before the first transaction. Leave blank for zero." : "Check the statement’s opening balance. Leave blank for zero."}>
+        <Field label={isCard ? "Amount owed today" : type === "investment" ? "Already invested" : "Balance before the statement starts"} hint={isCard ? "What you owed on the card before the first transaction. Leave blank for zero." : type === "investment" ? "Total you have put in before the first transaction you add. Leave blank for zero." : "Check the statement’s opening balance. Leave blank for zero."}>
           <AmountInput currency={currency} value={opening} onChange={(e) => setOpening(e.target.value)} placeholder="0.00" />
         </Field>
         {isCard && (

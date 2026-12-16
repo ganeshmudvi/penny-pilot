@@ -12,6 +12,7 @@ mod fx;
 mod guard;
 mod imports;
 mod insights;
+mod investments;
 mod mailer;
 mod market;
 mod oauth;
@@ -335,6 +336,7 @@ async fn main() {
         .merge(txns::routes())
         .merge(reports::routes())
         .merge(recurring::routes())
+        .merge(investments::routes())
         .merge(fx::routes())
         .merge(oauth::routes())
         .merge(planning::routes())
@@ -423,6 +425,7 @@ mod tests {
             include_str!("receipts.rs"),
             include_str!("planning.rs"),
             include_str!("recurring.rs"),
+            include_str!("investments.rs"),
             include_str!("reports.rs"),
             include_str!("txns.rs"),
         ];

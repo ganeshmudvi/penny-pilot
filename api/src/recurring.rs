@@ -198,6 +198,130 @@ async fn post_occurrence(
     Ok(txn_id)
 }
 
+/// A transfer's due occurrence when the money already left the source account as an ordinary expense (typically an
+/// imported SIP debit): that entry becomes the "out" half and the "in" half is added, rather than a second debit.
+async fn adopt_existing_transfer(
+    conn: &mut PgConnection,
+    rule: &Rule,
+    occ_id: Uuid,
+    due: NaiveDate,
+    amount: i64,
+) -> AppResult<bool> {
+    let Some(to) = rule.to_account_id else {
+        return Ok(false);
+    };
+    let window: i32 = match (rule.frequency.as_str(), rule.interval_n) {
+        ("daily", _) => 0,
+        ("weekly", 1) => 2,
+        _ => 3,
+    };
+    let found: Option<(Uuid, String, Option<String>, NaiveDate)> = sqlx::query_as(
+        "SELECT t.id, t.currency, t.payee, t.occurred_on FROM transactions t
+         WHERE t.user_id = $1 AND t.account_id = $2 AND t.kind = 'expense' AND t.amount_minor = $3
+           AND t.deleted_at IS NULL AND t.recurring_rule_id IS NULL
+           AND t.occurred_on BETWEEN $4::date - $5::int AND $4::date + $5::int
+           AND NOT EXISTS (SELECT 1 FROM recurring_occurrences o WHERE o.transaction_id = t.id)
+         ORDER BY abs(t.occurred_on - $4::date), t.created_at LIMIT 1 FOR UPDATE OF t",
+    )
+    .bind(rule.user_id)
+    .bind(rule.account_id)
+    .bind(amount)
+    .bind(due)
+    .bind(window)
+    .fetch_optional(&mut *conn)
+    .await?;
+    let Some((tid, currency, payee, on)) = found else {
+        return Ok(false);
+    };
+    let pair = Uuid::new_v4();
+    sqlx::query(
+        "UPDATE transactions SET kind = 'transfer', category_id = NULL, transfer_pair_id = $2, transfer_dir = 'out',
+                recurring_rule_id = $3, updated_at = now() WHERE id = $1",
+    )
+    .bind(tid)
+    .bind(pair)
+    .bind(rule.id)
+    .execute(&mut *conn)
+    .await?;
+    sqlx::query(
+        "INSERT INTO transactions (user_id, account_id, kind, amount_minor, currency, occurred_on, payee, transfer_pair_id, transfer_dir, recurring_rule_id)
+         VALUES ($1,$2,'transfer',$3,$4,$5,$6,$7,'in',$8)",
+    )
+    .bind(rule.user_id)
+    .bind(to)
+    .bind(amount)
+    .bind(currency)
+    .bind(on)
+    .bind(payee)
+    .bind(pair)
+    .bind(rule.id)
+    .execute(&mut *conn)
+    .await?;
+    sqlx::query(
+        "UPDATE recurring_occurrences SET status = 'posted', transaction_id = $2 WHERE id = $1",
+    )
+    .bind(occ_id)
+    .bind(tid)
+    .execute(&mut *conn)
+    .await?;
+    Ok(true)
+}
+
+/// A charge the user already has (typically imported from a statement) that matches a due occurrence: same account,
+/// kind and amount, dated within a few days. It is adopted as that occurrence instead of posting a duplicate.
+async fn adopt_existing(
+    conn: &mut PgConnection,
+    rule: &Rule,
+    occ_id: Uuid,
+    due: NaiveDate,
+    amount: i64,
+) -> AppResult<bool> {
+    if rule.kind == "transfer" {
+        return adopt_existing_transfer(conn, rule, occ_id, due, amount).await;
+    }
+    // Narrow windows for frequent rules, so one payment can't be mistaken for a neighbouring occurrence.
+    let window: i32 = match (rule.frequency.as_str(), rule.interval_n) {
+        ("daily", _) => 0,
+        ("weekly", 1) => 2,
+        _ => 3,
+    };
+    let found: Option<Uuid> = sqlx::query_scalar(
+        "SELECT t.id FROM transactions t
+         WHERE t.user_id = $1 AND t.account_id = $2 AND t.kind = $3 AND t.amount_minor = $4
+           AND t.deleted_at IS NULL AND t.recurring_rule_id IS NULL
+           AND t.occurred_on BETWEEN $5::date - $6::int AND $5::date + $6::int
+           AND NOT EXISTS (SELECT 1 FROM recurring_occurrences o WHERE o.transaction_id = t.id)
+         ORDER BY abs(t.occurred_on - $5::date), t.created_at LIMIT 1 FOR UPDATE OF t",
+    )
+    .bind(rule.user_id)
+    .bind(rule.account_id)
+    .bind(&rule.kind)
+    .bind(amount)
+    .bind(due)
+    .bind(window)
+    .fetch_optional(&mut *conn)
+    .await?;
+    let Some(tid) = found else {
+        return Ok(false);
+    };
+    sqlx::query(
+        "UPDATE transactions SET recurring_rule_id = $2, category_id = COALESCE(category_id, $3), updated_at = now() WHERE id = $1",
+    )
+    .bind(tid)
+    .bind(rule.id)
+    .bind(rule.category_id)
+    .execute(&mut *conn)
+    .await?;
+    sqlx::query(
+        "UPDATE recurring_occurrences SET status = 'posted', transaction_id = $2 WHERE id = $1",
+    )
+    .bind(occ_id)
+    .bind(tid)
+    .execute(&mut *conn)
+    .await?;
+    Ok(true)
+}
+
 /// Generates every due occurrence for every active rule. Safe to run concurrently or repeatedly:
 /// rows are claimed with SKIP LOCKED and (rule_id, due_on) is unique. Catches up after downtime.
 pub async fn run_due(pool: &PgPool) -> AppResult<usize> {
@@ -259,7 +383,13 @@ pub async fn run_due(pool: &PgPool) -> AppResult<usize> {
                     }
                 }
             };
-            if let Some(occ_id) = occ {
+            let adopted = match occ {
+                Some(occ_id) => {
+                    adopt_existing(&mut tx, &rule, occ_id, due_on, amount_for_post).await?
+                }
+                None => false,
+            };
+            if let (Some(occ_id), false) = (occ, adopted) {
                 generated_total += 1;
                 if rule.mode == "auto_post" {
                     // Savepoint: if posting fails (e.g. invalid account), leave it pending for review.
@@ -325,7 +455,7 @@ pub async fn run_reminders(pool: &PgPool) -> AppResult<()> {
 // ---------- Rules API ----------
 
 #[derive(Deserialize, Clone)]
-struct SubscriptionInput {
+pub(crate) struct SubscriptionInput {
     service_name: String,
     trial_ends_on: Option<NaiveDate>,
     cancel_url: Option<String>,
@@ -334,28 +464,32 @@ struct SubscriptionInput {
 }
 
 #[derive(Deserialize, Clone)]
-struct NewRule {
-    kind: String,
-    amount_minor: i64,
-    account_id: Uuid,
-    to_account_id: Option<Uuid>,
-    category_id: Option<Uuid>,
-    payee: Option<String>,
-    note: Option<String>,
-    frequency: String,
-    interval_n: Option<i32>,
-    day_of_month: Option<i32>,
+pub(crate) struct NewRule {
+    pub(crate) kind: String,
+    pub(crate) amount_minor: i64,
+    pub(crate) account_id: Uuid,
+    pub(crate) to_account_id: Option<Uuid>,
+    pub(crate) category_id: Option<Uuid>,
+    pub(crate) payee: Option<String>,
+    pub(crate) note: Option<String>,
+    pub(crate) frequency: String,
+    pub(crate) interval_n: Option<i32>,
+    pub(crate) day_of_month: Option<i32>,
     #[serde(default)]
-    last_day_of_month: bool,
-    start_on: NaiveDate,
-    end_on: Option<NaiveDate>,
-    max_occurrences: Option<i32>,
-    mode: Option<String>,
-    variable: Option<bool>,
-    subscription: Option<SubscriptionInput>,
+    pub(crate) last_day_of_month: bool,
+    pub(crate) start_on: NaiveDate,
+    pub(crate) end_on: Option<NaiveDate>,
+    pub(crate) max_occurrences: Option<i32>,
+    pub(crate) mode: Option<String>,
+    pub(crate) variable: Option<bool>,
+    pub(crate) subscription: Option<SubscriptionInput>,
 }
 
-async fn insert_rule(state: &AppState, user_id: Uuid, mut req: NewRule) -> AppResult<Uuid> {
+pub(crate) async fn insert_rule(
+    state: &AppState,
+    user_id: Uuid,
+    mut req: NewRule,
+) -> AppResult<Uuid> {
     if let Some(sub) = &req.subscription {
         req.kind = "expense".into();
         // Generated transactions carry the service name as payee unless one was given.
@@ -1187,6 +1321,72 @@ async fn create_subscription(
     Ok(Json(load_rule(&state, user.id, id).await?))
 }
 
+#[derive(Deserialize)]
+struct SubscriptionPatch {
+    service_name: String,
+    /// Always the full value: null clears the trial date.
+    trial_ends_on: Option<NaiveDate>,
+    cancel_url: Option<String>,
+    notes: Option<String>,
+    remind_days_before: Option<i32>,
+}
+
+/// Edits the subscription's own details. The price, schedule and account belong to its recurring item (PATCH /recurring/{rule_id}).
+async fn update_subscription(
+    State(state): State<AppState>,
+    user: AuthUser,
+    Path(id): Path<Uuid>,
+    Json(req): Json<SubscriptionPatch>,
+) -> AppResult<Json<serde_json::Value>> {
+    let name = req.service_name.trim();
+    if name.is_empty() || name.chars().count() > 120 {
+        return Err(AppError::BadRequest(
+            "give the service a name of up to 120 characters".into(),
+        ));
+    }
+    let cancel_url = req
+        .cancel_url
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
+    if let Some(u) = cancel_url {
+        let low = u.to_lowercase();
+        if u.len() > 500 || !(low.starts_with("https://") || low.starts_with("http://")) {
+            return Err(AppError::BadRequest(
+                "the cancel link must be a web address starting with https://".into(),
+            ));
+        }
+    }
+    if req.notes.as_deref().is_some_and(|n| n.len() > 2000) {
+        return Err(AppError::BadRequest(
+            "notes are too long (max 2000 characters)".into(),
+        ));
+    }
+    let notes = req
+        .notes
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
+    let n = sqlx::query(
+        "UPDATE subscriptions SET service_name = $3, trial_ends_on = $4, cancel_url = $5, notes = $6, remind_days_before = $7
+         WHERE id = $1 AND user_id = $2 AND cancelled_at IS NULL",
+    )
+    .bind(id)
+    .bind(user.id)
+    .bind(name)
+    .bind(req.trial_ends_on)
+    .bind(cancel_url)
+    .bind(notes)
+    .bind(req.remind_days_before.unwrap_or(3).clamp(0, 60))
+    .execute(&state.db)
+    .await?
+    .rows_affected();
+    if n == 0 {
+        return Err(AppError::NotFound);
+    }
+    Ok(Json(serde_json::json!({ "ok": true })))
+}
+
 async fn cancel_subscription(
     State(state): State<AppState>,
     user: AuthUser,
@@ -1277,6 +1477,10 @@ pub fn routes() -> Router<AppState> {
             "/subscriptions",
             get(list_subscriptions).post(create_subscription),
         )
+        .route(
+            "/subscriptions/{id}",
+            axum::routing::patch(update_subscription),
+        )
         .route("/subscriptions/{id}/cancel", post(cancel_subscription))
         .route("/subscriptions/{id}/price-history", get(price_history))
         .route("/recurring/suggestions", get(suggestions))
@@ -1288,6 +1492,70 @@ pub fn routes() -> Router<AppState> {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn payee_key_ignores_bank_decoration() {
+        assert_eq!(
+            payee_key("UPI-NETFLIX-402938@okaxis"),
+            payee_key("NETFLIX.COM 77123")
+        );
+        assert_eq!(payee_key("Spotify India"), "spotify");
+        assert_eq!(payee_key("12345"), "12345");
+    }
+
+    fn ds(s: &str) -> NaiveDate {
+        NaiveDate::parse_from_str(s, "%Y-%m-%d").unwrap()
+    }
+
+    fn hist(day: &str, amt: i64) -> Hist {
+        Hist {
+            payee: "x".into(),
+            occurred_on: NaiveDate::parse_from_str(day, "%Y-%m-%d").unwrap(),
+            amount_minor: amt,
+            currency: "INR".into(),
+            account_id: Uuid::nil(),
+            account_name: "Bank".into(),
+            category_id: None,
+            category_name: None,
+        }
+    }
+
+    #[test]
+    fn two_months_on_the_same_day_is_enough_but_drift_and_weekly_are_not() {
+        let two = [hist("2026-10-05", 64900), hist("2026-11-05", 64900)];
+        let sg = judge(&two, "k".into(), "x".into(), ds("2026-11-20")).unwrap();
+        assert_eq!(sg.next_on, ds("2026-12-05"));
+        // Always ahead of today, even when a month was never imported.
+        assert!(
+            judge(&two, "k".into(), "x".into(), ds("2027-01-20"))
+                .unwrap()
+                .next_on
+                > ds("2027-01-20")
+        );
+        let drifting = [
+            hist("2026-08-02", 64900),
+            hist("2026-09-12", 64900),
+            hist("2026-10-20", 64900),
+            hist("2026-11-30", 64900),
+        ];
+        assert!(judge(&drifting, "k".into(), "x".into(), ds("2026-12-01")).is_none());
+        let one = [hist("2026-11-05", 64900)];
+        assert!(judge(&one, "k".into(), "x".into(), ds("2026-12-01")).is_none());
+        let close = [hist("2026-11-05", 64900), hist("2026-11-15", 64900)];
+        assert!(judge(&close, "k".into(), "x".into(), ds("2026-12-01")).is_none());
+        let weekly = [
+            hist("2026-11-02", 5000),
+            hist("2026-11-09", 5000),
+            hist("2026-11-16", 5000),
+        ];
+        assert!(judge(&weekly, "k".into(), "x".into(), ds("2026-12-01")).is_none());
+        let month_end = [
+            hist("2026-09-30", 19900),
+            hist("2026-11-01", 19900),
+            hist("2026-11-30", 19900),
+        ];
+        assert!(judge(&month_end, "k".into(), "x".into(), ds("2026-12-01")).is_some());
+    }
+
     #[test]
     fn first_run_snaps_to_anchor() {
         use super::*;
@@ -1419,9 +1687,8 @@ fn median(v: &mut [i64]) -> i64 {
     v[v.len() / 2]
 }
 
-#[derive(FromRow)]
+#[derive(FromRow, Clone)]
 struct Hist {
-    key: String,
     payee: String,
     occurred_on: NaiveDate,
     amount_minor: i64,
@@ -1432,89 +1699,165 @@ struct Hist {
     category_name: Option<String>,
 }
 
+/// Words that appear in many bank descriptions and say nothing about who was paid.
+const NOISE: &[&str] = &[
+    "upi", "neft", "imps", "rtgs", "pos", "ach", "ecs", "nach", "debit", "credit", "payment",
+    "bbps", "txn", "transfer", "via", "for", "the", "ref", "card", "online", "bank", "pvt", "ltd",
+    "limited", "india",
+];
+
+/// A payee reduced to its first meaningful word, so "UPI-NETFLIX-402938@okaxis" and "NETFLIX.COM 77123" group together.
+fn payee_key(p: &str) -> String {
+    let lower = p.to_lowercase();
+    let words: Vec<&str> = lower
+        .split(|c: char| !c.is_alphabetic())
+        .filter(|w| w.chars().count() >= 3 && !NOISE.contains(w))
+        .take(1)
+        .collect();
+    if words.is_empty() {
+        lower.trim().to_string()
+    } else {
+        words.join(" ")
+    }
+}
+
+fn title_case(s: &str) -> String {
+    s.split(' ')
+        .map(|w| {
+            let mut c = w.chars();
+            c.next()
+                .map(|f| f.to_uppercase().collect::<String>() + c.as_str())
+                .unwrap_or_default()
+        })
+        .collect::<Vec<_>>()
+        .join(" ")
+}
+
+/// Judges whether charges of one amount on one account look like a subscription: at least two charges, a monthly,
+/// quarterly or yearly gap between them, and the same day of the month each time. Only amount and date count;
+/// payee text is never used, because banks write it differently every time.
+fn judge(g: &[Hist], key: String, label: String, today: NaiveDate) -> Option<Suggestion> {
+    // One charge per day is enough to judge a rhythm.
+    let mut days: Vec<NaiveDate> = g.iter().map(|h| h.occurred_on).collect();
+    days.sort_unstable();
+    days.dedup();
+    if days.len() < 2 {
+        return None;
+    }
+    let gaps: Vec<i64> = days.windows(2).map(|w| (w[1] - w[0]).num_days()).collect();
+    let mid = median(&mut gaps.clone());
+    let (freq, interval, typical) = rhythm(mid)?;
+    // Weekly and fortnightly repeats of one amount are habits (a daily coffee, a weekly shop), not subscriptions.
+    if freq == "weekly" {
+        return None;
+    }
+    let tol = (typical as f64 * 0.15).ceil() as i64;
+    let steady = gaps
+        .iter()
+        .filter(|x| (**x - mid).abs() <= tol.max(3))
+        .count();
+    if steady * 4 < gaps.len() * 3 {
+        return None;
+    }
+    // The same date each time. Month ends wrap (the 30th, then the 1st).
+    let ds: Vec<i64> = days.iter().map(|d| d.day() as i64).collect();
+    let (lo, hi) = (ds.iter().min()?, ds.iter().max()?);
+    if hi - lo > 3 && !(*lo <= 3 && *hi >= 28) {
+        return None;
+    }
+    let amt = g[0].amount_minor;
+    let last = g.iter().max_by_key(|h| h.occurred_on)?;
+    // The next charge still to come: a missed month is not invented (the statement may simply not be imported yet).
+    let anchor = last.occurred_on.day();
+    let mut next_on = next_date(freq, interval, anchor, false, last.occurred_on);
+    let mut guard = 0;
+    while next_on <= today && guard < 500 {
+        next_on = next_date(freq, interval, anchor, false, next_on);
+        guard += 1;
+    }
+    Some(Suggestion {
+        key,
+        payee: label,
+        frequency: freq,
+        interval_n: interval,
+        amount_minor: amt,
+        currency: last.currency.clone(),
+        account_id: last.account_id,
+        account_name: last.account_name.clone(),
+        category_id: last.category_id,
+        category_name: last.category_name.clone(),
+        occurrences: days.len(),
+        last_on: last.occurred_on,
+        next_on,
+        yearly_cost_minor: (amt as f64 * (365.0 / typical as f64)).round() as i64,
+    })
+}
+
 pub(crate) async fn suggestions(
     State(state): State<AppState>,
     user: AuthUser,
 ) -> AppResult<Json<Vec<Suggestion>>> {
     let rows = sqlx::query_as::<_, Hist>(
-        "SELECT lower(btrim(t.payee)) AS key, btrim(t.payee) AS payee, t.occurred_on, t.amount_minor, t.currency,
+        "SELECT btrim(t.payee) AS payee, t.occurred_on, t.amount_minor, t.currency,
                 t.account_id, a.name AS account_name, t.category_id, c.name AS category_name
          FROM transactions t JOIN accounts a ON a.id = t.account_id LEFT JOIN categories c ON c.id = t.category_id
          WHERE t.user_id = $1 AND t.kind = 'expense' AND t.deleted_at IS NULL AND t.recurring_rule_id IS NULL
            AND t.payee IS NOT NULL AND btrim(t.payee) <> '' AND NOT a.archived
            AND t.occurred_on >= CURRENT_DATE - 420
-           AND lower(btrim(t.payee)) NOT IN (SELECT payee_key FROM dismissed_suggestions WHERE user_id = $1)
-           AND lower(btrim(t.payee)) NOT IN (
-               SELECT lower(btrim(COALESCE(s.service_name, r.payee, ''))) FROM recurring_rules r
-               LEFT JOIN subscriptions s ON s.rule_id = r.id WHERE r.user_id = $1 AND r.status <> 'ended')
-         ORDER BY 1, t.occurred_on",
+         ORDER BY t.occurred_on",
     )
     .bind(user.id)
     .fetch_all(&state.db)
     .await?;
+    let dismissed: std::collections::HashSet<String> =
+        sqlx::query_scalar("SELECT payee_key FROM dismissed_suggestions WHERE user_id = $1")
+            .bind(user.id)
+            .fetch_all(&state.db)
+            .await?
+            .into_iter()
+            .collect();
+    // What is already tracked: by name, and by account and amount.
+    let tracked: Vec<(Uuid, i64, String)> = sqlx::query_as(
+        "SELECT r.account_id, r.amount_minor, lower(btrim(COALESCE(s.service_name, r.payee, '')))
+         FROM recurring_rules r LEFT JOIN subscriptions s ON s.rule_id = r.id WHERE r.user_id = $1 AND r.status <> 'ended'",
+    )
+    .bind(user.id)
+    .fetch_all(&state.db)
+    .await?;
+    // Already tracked: an active recurring item or subscription on the same account for the same amount.
+    let is_tracked = |s: &Suggestion| {
+        tracked
+            .iter()
+            .any(|(acct, amt, _)| *acct == s.account_id && *amt == s.amount_minor)
+    };
+
+    let today = chrono::Utc::now().date_naive();
     let mut out: Vec<Suggestion> = vec![];
-    let mut i = 0;
-    while i < rows.len() {
-        let mut j = i;
-        while j < rows.len() && rows[j].key == rows[i].key {
-            j += 1;
-        }
-        let g = &rows[i..j];
-        i = j;
-        // One charge per day per payee is enough to judge a rhythm.
-        let mut days: Vec<NaiveDate> = g.iter().map(|h| h.occurred_on).collect();
-        days.dedup();
-        if days.len() < 3 {
+    // One group per account and exact amount. A subscription on a credit card is found the same way as one on a bank account.
+    let mut by_amount: HashMap<(Uuid, i64), Vec<Hist>> = HashMap::new();
+    for r in rows {
+        by_amount
+            .entry((r.account_id, r.amount_minor))
+            .or_default()
+            .push(r);
+    }
+    for ((acct, amount), g) in &by_amount {
+        let key = format!("amt:{acct}:{amount}");
+        if dismissed.contains(&key) {
             continue;
         }
-        let mut gaps: Vec<i64> = days.windows(2).map(|w| (w[1] - w[0]).num_days()).collect();
-        let mid = median(&mut gaps.clone());
-        let Some((freq, interval, typical)) = rhythm(mid) else {
-            continue;
+        // The name is only a starting point for the user to edit: the bank's own text when it never changes, otherwise generic.
+        let keys: std::collections::HashSet<String> =
+            g.iter().map(|h| payee_key(&h.payee)).collect();
+        let label = match keys.iter().next() {
+            Some(k) if keys.len() == 1 => title_case(k),
+            _ => "Repeated charge".to_string(),
         };
-        let tol = (typical as f64 * 0.15).ceil() as i64;
-        let steady = gaps
-            .iter()
-            .filter(|x| (**x - mid).abs() <= tol.max(3))
-            .count();
-        if steady * 4 < gaps.len() * 3 {
-            continue;
+        if let Some(sg) = judge(g, key, label, today) {
+            if !is_tracked(&sg) {
+                out.push(sg);
+            }
         }
-        let mut amounts: Vec<i64> = g.iter().map(|h| h.amount_minor).collect();
-        let amt = median(&mut amounts);
-        let close = g
-            .iter()
-            .filter(|h| (h.amount_minor - amt).abs() as f64 <= amt as f64 * 0.15)
-            .count();
-        if close * 4 < g.len() * 3 {
-            continue;
-        }
-        gaps.clear();
-        let last = g.last().expect("non-empty group");
-        let next_on = next_date(
-            freq,
-            interval,
-            last.occurred_on.day(),
-            false,
-            last.occurred_on,
-        );
-        let per_year = 365.0 / (typical as f64);
-        out.push(Suggestion {
-            key: last.key.clone(),
-            payee: last.payee.clone(),
-            frequency: freq,
-            interval_n: interval,
-            amount_minor: amt,
-            currency: last.currency.clone(),
-            account_id: last.account_id,
-            account_name: last.account_name.clone(),
-            category_id: last.category_id,
-            category_name: last.category_name.clone(),
-            occurrences: days.len(),
-            last_on: last.occurred_on,
-            next_on,
-            yearly_cost_minor: (amt as f64 * per_year).round() as i64,
-        });
     }
     out.sort_by_key(|s| std::cmp::Reverse(s.yearly_cost_minor));
     out.truncate(20);

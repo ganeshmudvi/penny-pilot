@@ -5,6 +5,7 @@ const LINKS = [
   { href: "/recurring", label: "Upcoming & recurring", hint: "Bills, income and what's due next" },
   { href: "/subscriptions", label: "Subscriptions", hint: "Monthly and yearly cost, renewals" },
   { href: "/accounts", label: "Accounts", hint: "Balances and account setup" },
+  { href: "/investments", label: "Investments", hint: "SIPs, RDs, FDs and what you have put into each" },
   { href: "/networth", label: "Net worth", hint: "Assets, liabilities and the trend" },
   { href: "/goals", label: "Goals", hint: "Savings targets, sinking funds and progress" },
   { href: "/envelopes", label: "Envelopes", hint: "Give income a job, spend from the envelope" },
