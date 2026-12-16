@@ -13,7 +13,14 @@ use crate::{
     AppState,
 };
 
-pub const ACCOUNT_TYPES: &[&str] = &["cash", "bank", "credit_card", "wallet", "savings"];
+pub const ACCOUNT_TYPES: &[&str] = &[
+    "cash",
+    "bank",
+    "credit_card",
+    "wallet",
+    "savings",
+    "investment",
+];
 
 /// SQL expression for the signed effect of a transaction row `t` on its account balance.
 pub const SIGNED_AMOUNT: &str = "CASE t.kind WHEN 'income' THEN t.amount_minor WHEN 'expense' THEN -t.amount_minor \

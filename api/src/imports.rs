@@ -1020,6 +1020,10 @@ struct RowOut {
     category_source: Option<String>,
     flag: String,
     skip: bool,
+    /// Another of the user's accounts this row moves money to or from, instead of being income or spending.
+    transfer_account_id: Option<Uuid>,
+    /// The row reads like a card payment, so the screen offers to mark it as a transfer.
+    looks_like_transfer: bool,
 }
 
 #[derive(Serialize)]
@@ -1054,7 +1058,10 @@ fn summarize(rows: &[RowOut]) -> Summary {
             .iter()
             .filter(|r| r.flag == "possible_duplicate")
             .count(),
-        uncategorized: keep.iter().filter(|r| r.category_id.is_none()).count(),
+        uncategorized: keep
+            .iter()
+            .filter(|r| r.category_id.is_none() && r.transfer_account_id.is_none())
+            .count(),
         money_in_minor: keep
             .iter()
             .filter(|r| r.amount_minor > 0)
@@ -1080,8 +1087,17 @@ async fn load_detail(
         .fetch_one(&state.db)
         .await?;
     let rows = sqlx::query_as::<_, RowOut>(
-        "SELECT id, idx, occurred_on, amount_minor, description, payee, reference, category_id, category_source, flag, skip
-         FROM import_rows WHERE batch_id = $1 ORDER BY idx",
+        "SELECT r.id, r.idx, r.occurred_on, r.amount_minor, r.description, r.payee, r.reference, r.category_id, r.category_source, r.flag, r.skip,
+                r.transfer_account_id,
+                (r.transfer_account_id IS NULL AND (
+                    (r.amount_minor > 0 AND a.type = 'credit_card'
+                     AND r.description ~* '(payment|bbps|autopay|auto debit|thank you|neft|imps|upi)')
+                 OR (r.amount_minor < 0 AND a.type <> 'credit_card'
+                     AND r.description ~* '(\\msip\\M|mutual fund|\\mrd\\M|recurring deposit|\\mnach\\M|\\mfd\\M|fixed deposit)'))) AS looks_like_transfer
+         FROM import_rows r
+         JOIN import_batches b ON b.id = r.batch_id
+         JOIN accounts a ON a.id = b.account_id
+         WHERE r.batch_id = $1 ORDER BY r.idx",
     )
     .bind(id)
     .fetch_all(&state.db)
@@ -1370,6 +1386,10 @@ struct RowPatch {
     payee: Option<String>,
     /// Remember "payee contains X means this category" for future imports.
     save_rule: Option<bool>,
+    /// Record the rows as transfers with this account (clears their category).
+    transfer_account_id: Option<Uuid>,
+    /// Turn transfer rows back into ordinary income or spending.
+    clear_transfer: Option<bool>,
 }
 
 async fn patch_rows(
@@ -1399,6 +1419,23 @@ async fn patch_rows(
             return Err(AppError::BadRequest("that category doesn't exist".into()));
         }
     }
+    if let Some(to) = p.transfer_account_id {
+        let ok: bool = sqlx::query_scalar(
+            "SELECT EXISTS(SELECT 1 FROM accounts a JOIN import_batches b ON b.id = $3
+                WHERE a.id = $1 AND a.user_id = $2 AND NOT a.archived AND a.id <> b.account_id
+                  AND a.currency = (SELECT currency FROM accounts WHERE id = b.account_id))",
+        )
+        .bind(to)
+        .bind(user.id)
+        .bind(id)
+        .fetch_one(&state.db)
+        .await?;
+        if !ok {
+            return Err(AppError::BadRequest(
+                "Pick a different account in the same currency. Transfers between currencies aren't supported yet".into(),
+            ));
+        }
+    }
     let payee = p
         .payee
         .as_deref()
@@ -1410,14 +1447,15 @@ async fn patch_rows(
     // Category must match the direction of each row (expense categories only on money out).
     sqlx::query(
         "UPDATE import_rows r SET
-            category_id = CASE WHEN $4 THEN NULL WHEN $3::uuid IS NOT NULL THEN
+            category_id = CASE WHEN $4 OR $7::uuid IS NOT NULL THEN NULL WHEN $3::uuid IS NOT NULL THEN
                  COALESCE((SELECT c.id FROM categories c WHERE c.id = $3 AND c.kind = CASE WHEN r.amount_minor > 0 THEN 'income' ELSE 'expense' END), r.category_id)
                  ELSE r.category_id END,
-            category_source = CASE WHEN $4 THEN NULL WHEN $3::uuid IS NOT NULL THEN
+            category_source = CASE WHEN $4 OR $7::uuid IS NOT NULL THEN NULL WHEN $3::uuid IS NOT NULL THEN
                  CASE WHEN EXISTS (SELECT 1 FROM categories c WHERE c.id = $3 AND c.kind = CASE WHEN r.amount_minor > 0 THEN 'income' ELSE 'expense' END)
                       THEN 'manual' ELSE r.category_source END
                  ELSE r.category_source END,
-            skip = COALESCE($5, r.skip), payee = COALESCE($6, r.payee)
+            skip = COALESCE($5, r.skip), payee = COALESCE($6, r.payee),
+            transfer_account_id = CASE WHEN $8 THEN NULL WHEN $7::uuid IS NOT NULL THEN $7 WHEN $3::uuid IS NOT NULL THEN NULL ELSE r.transfer_account_id END
          WHERE r.batch_id = $1 AND ($2::uuid[] IS NULL OR r.id = ANY($2))",
     )
     .bind(id)
@@ -1426,6 +1464,8 @@ async fn patch_rows(
     .bind(p.clear_category.unwrap_or(false))
     .bind(p.skip)
     .bind(&payee)
+    .bind(p.transfer_account_id)
+    .bind(p.clear_transfer.unwrap_or(false))
     .execute(&mut *tx)
     .await?;
     if let (Some(cat), true, Some(rows)) =
@@ -1469,6 +1509,129 @@ struct CommitResult {
     uncategorized: i64,
 }
 
+/// Rows marked as transfers become a pair of linked entries (this account and the other one). When the other account
+/// already holds the matching entry (say the bank statement was imported first), that entry becomes the second half
+/// rather than a duplicate being added; undo turns it back.
+async fn commit_transfers(
+    tx: &mut sqlx::Transaction<'_, sqlx::Postgres>,
+    uid: Uuid,
+    batch: Uuid,
+    account_id: Uuid,
+    currency: &str,
+) -> AppResult<i64> {
+    #[derive(FromRow)]
+    struct T {
+        id: Uuid,
+        amount_minor: i64,
+        occurred_on: NaiveDate,
+        payee: String,
+        description: String,
+        reference: Option<String>,
+        transfer_account_id: Uuid,
+    }
+    let rows = sqlx::query_as::<_, T>(
+        "SELECT id, amount_minor, occurred_on, payee, description, reference, transfer_account_id
+         FROM import_rows WHERE batch_id = $1 AND NOT skip AND transfer_account_id IS NOT NULL ORDER BY idx",
+    )
+    .bind(batch)
+    .fetch_all(&mut **tx)
+    .await?;
+    let mut n = 0;
+    for r in rows {
+        let ok: bool = sqlx::query_scalar(
+            "SELECT EXISTS(SELECT 1 FROM accounts WHERE id = $1 AND user_id = $2 AND NOT archived AND currency = $3 AND id <> $4)",
+        )
+        .bind(r.transfer_account_id)
+        .bind(uid)
+        .bind(currency)
+        .bind(account_id)
+        .fetch_one(&mut **tx)
+        .await?;
+        if !ok {
+            return Err(AppError::BadRequest(
+                "A transfer row points at an account that is archived or in another currency. Pick the account again.".into(),
+            ));
+        }
+        let pair = Uuid::new_v4();
+        let money_in = r.amount_minor > 0;
+        let (here, there, was) = if money_in {
+            ("in", "out", "expense")
+        } else {
+            ("out", "in", "income")
+        };
+        let note = (r.description != r.payee).then(|| r.description.clone());
+        let amount = r.amount_minor.abs();
+        sqlx::query(
+            "INSERT INTO transactions (user_id, account_id, kind, amount_minor, currency, occurred_on, payee, note,
+                transfer_pair_id, transfer_dir, import_batch_id, import_ref)
+             VALUES ($1,$2,'transfer',$3,$4,$5,$6,$7,$8,$9,$10,$11)",
+        )
+        .bind(uid)
+        .bind(account_id)
+        .bind(amount)
+        .bind(currency)
+        .bind(r.occurred_on)
+        .bind(&r.payee)
+        .bind(&note)
+        .bind(pair)
+        .bind(here)
+        .bind(batch)
+        .bind(&r.reference)
+        .execute(&mut **tx)
+        .await?;
+        // The matching entry on the other account, if it is already there and not part of a transfer.
+        let existing: Option<(Uuid, Option<Uuid>)> = sqlx::query_as(
+            "SELECT id, category_id FROM transactions
+             WHERE user_id = $1 AND account_id = $2 AND deleted_at IS NULL AND kind = $3 AND amount_minor = $4
+               AND occurred_on = $5 AND transfer_pair_id IS NULL
+             ORDER BY created_at LIMIT 1 FOR UPDATE",
+        )
+        .bind(uid)
+        .bind(r.transfer_account_id)
+        .bind(was)
+        .bind(amount)
+        .bind(r.occurred_on)
+        .fetch_optional(&mut **tx)
+        .await?;
+        if let Some((tid, prev_cat)) = existing {
+            sqlx::query(
+                "UPDATE transactions SET kind = 'transfer', category_id = NULL, transfer_pair_id = $2, transfer_dir = $3, updated_at = now() WHERE id = $1",
+            )
+            .bind(tid)
+            .bind(pair)
+            .bind(there)
+            .execute(&mut **tx)
+            .await?;
+            sqlx::query("UPDATE import_rows SET linked_txn_id = $2, linked_prev_category_id = $3 WHERE id = $1")
+                .bind(r.id)
+                .bind(tid)
+                .bind(prev_cat)
+                .execute(&mut **tx)
+                .await?;
+        } else {
+            sqlx::query(
+                "INSERT INTO transactions (user_id, account_id, kind, amount_minor, currency, occurred_on, payee, note,
+                    transfer_pair_id, transfer_dir, import_batch_id)
+                 VALUES ($1,$2,'transfer',$3,$4,$5,$6,$7,$8,$9,$10)",
+            )
+            .bind(uid)
+            .bind(r.transfer_account_id)
+            .bind(amount)
+            .bind(currency)
+            .bind(r.occurred_on)
+            .bind(&r.payee)
+            .bind(&note)
+            .bind(pair)
+            .bind(there)
+            .bind(batch)
+            .execute(&mut **tx)
+            .await?;
+        }
+        n += 1;
+    }
+    Ok(n)
+}
+
 async fn commit(
     State(state): State<AppState>,
     user: AuthUser,
@@ -1507,18 +1670,19 @@ async fn commit(
             SELECT 1 FROM transactions t JOIN import_batches b0 ON b0.id = $1
             WHERE t.account_id = $2 AND t.deleted_at IS NULL AND t.import_batch_id IS NOT NULL AND t.import_batch_id <> $1
               AND t.created_at > b0.created_at AND t.occurred_on = r.occurred_on
-              AND (CASE t.kind WHEN 'income' THEN t.amount_minor ELSE -t.amount_minor END) = r.amount_minor)",
+              AND (CASE t.kind WHEN 'income' THEN t.amount_minor WHEN 'expense' THEN -t.amount_minor
+                       ELSE CASE t.transfer_dir WHEN 'in' THEN t.amount_minor ELSE -t.amount_minor END END) = r.amount_minor)",
     )
     .bind(id)
     .bind(account_id)
     .execute(&mut *tx)
     .await?;
-    let added: i64 = sqlx::query_scalar(
+    let mut added: i64 = sqlx::query_scalar(
         "WITH ins AS (
             INSERT INTO transactions (user_id, account_id, category_id, kind, amount_minor, currency, occurred_on, payee, note, import_batch_id, import_ref)
             SELECT $1, $2, r.category_id, CASE WHEN r.amount_minor > 0 THEN 'income' ELSE 'expense' END, abs(r.amount_minor), $4, r.occurred_on, r.payee,
                    CASE WHEN r.description <> r.payee THEN r.description END, $3, r.reference
-            FROM import_rows r WHERE r.batch_id = $3 AND NOT r.skip ORDER BY r.idx
+            FROM import_rows r WHERE r.batch_id = $3 AND NOT r.skip AND r.transfer_account_id IS NULL ORDER BY r.idx
             RETURNING 1)
          SELECT COUNT(*) FROM ins",
     )
@@ -1528,7 +1692,8 @@ async fn commit(
     .bind(&currency)
     .fetch_one(&mut *tx)
     .await?;
-    let (skipped, uncat): (i64, i64) = sqlx::query_as("SELECT COUNT(*) FILTER (WHERE skip), COUNT(*) FILTER (WHERE NOT skip AND category_id IS NULL) FROM import_rows WHERE batch_id = $1")
+    added += commit_transfers(&mut tx, user.id, id, account_id, &currency).await?;
+    let (skipped, uncat): (i64, i64) = sqlx::query_as("SELECT COUNT(*) FILTER (WHERE skip), COUNT(*) FILTER (WHERE NOT skip AND category_id IS NULL AND transfer_account_id IS NULL) FROM import_rows WHERE batch_id = $1")
         .bind(id)
         .fetch_one(&mut *tx)
         .await?;
@@ -1574,6 +1739,16 @@ async fn undo(
         .execute(&mut *tx)
         .await?
         .rows_affected();
+    // Entries that were turned into the other half of a transfer go back to being income or spending.
+    sqlx::query(
+        "UPDATE transactions t SET kind = CASE t.transfer_dir WHEN 'in' THEN 'income' ELSE 'expense' END,
+                category_id = r.linked_prev_category_id, transfer_pair_id = NULL, transfer_dir = NULL, updated_at = now()
+         FROM import_rows r
+         WHERE r.batch_id = $1 AND r.linked_txn_id = t.id AND t.kind = 'transfer' AND t.deleted_at IS NULL",
+    )
+    .bind(id)
+    .execute(&mut *tx)
+    .await?;
     sqlx::query("UPDATE import_batches SET status = 'undone', undone_at = now() WHERE id = $1")
         .bind(id)
         .execute(&mut *tx)

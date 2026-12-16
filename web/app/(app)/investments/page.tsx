@@ -1,0 +1,90 @@
+"use client";
+import { useState } from "react";
+import { api, type Account, type InvestmentPlan, type InvestmentsResp } from "@/lib/api";
+import { useApi } from "@/lib/hooks";
+import { fmtDate } from "@/lib/format";
+import { useSession } from "@/components/session";
+import { Button, Card, ConfirmModal, Empty, ErrorNote, Loading, Modal, Money, PageHeader } from "@/components/ui";
+import { EditPlanForm, KIND_LABEL, NewPlanForm } from "@/components/investment-forms";
+
+const EVERY: Record<string, string> = { monthly: "every month", weekly: "every week", yearly: "every year" };
+
+export default function InvestmentsPage() {
+  const { bump, profile } = useSession();
+  const { data, error, loading } = useApi<InvestmentsResp>("/investments");
+  const accounts = useApi<Account[]>("/accounts");
+  const [adding, setAdding] = useState(false);
+  const [editing, setEditing] = useState<InvestmentPlan | null>(null);
+  const [stopping, setStopping] = useState<InvestmentPlan | null>(null);
+
+  const active = (data?.items ?? []).filter((p) => p.status !== "closed");
+  const closed = (data?.items ?? []).filter((p) => p.status === "closed");
+
+  return (
+    <>
+      <PageHeader title="Investments" action={<Button onClick={() => setAdding(true)}>+ Plan</Button>} />
+      <ErrorNote message={error} />
+      {loading && !data && <Loading />}
+      {data && (
+        <>
+          <div className="mb-4 grid gap-4 sm:grid-cols-2">
+            <Card><p className="text-sm text-muted">Put in so far</p><p className="mt-1 text-3xl font-semibold"><Money minor={data.invested_total_minor} currency={profile.base_currency} /></p></Card>
+            <Card><p className="text-sm text-muted">Going in each month</p><p className="mt-1 text-3xl font-semibold"><Money minor={data.monthly_total_minor} currency={profile.base_currency} /></p></Card>
+          </div>
+          <p className="mb-4 text-xs text-muted">These totals are what you have put in. They don’t include interest or growth, and money you invest is never counted as spending.</p>
+          {active.length === 0 ? (
+            <Card><Empty title="No plans yet" hint="Add each SIP, RD or FD as its own plan. Every plan keeps its own total, and the money you put in is tracked as a transfer, not an expense." action={<Button variant="soft" onClick={() => setAdding(true)}>Add your first plan</Button>} /></Card>
+          ) : (
+            <Card>
+              <h2 className="mb-3 text-sm font-semibold text-muted">Plans ({active.length})</h2>
+              <ul className="divide-y divide-border">
+                {active.map((p) => (
+                  <li key={p.id} className="flex flex-wrap items-center gap-x-3 gap-y-2 py-3">
+                    <div className="min-w-0 flex-1 basis-56">
+                      <p className="truncate font-medium">{p.name}<span className="ml-2 rounded-full bg-brand/10 px-2 py-0.5 text-xs text-brand">{KIND_LABEL[p.kind]}</span>{p.status === "ended" && <span className="ml-2 rounded-full bg-surface-2 px-2 py-0.5 text-xs text-muted">{p.kind === "fd" ? "deposited" : "complete"}</span>}</p>
+                      <p className="text-xs text-muted">
+                        {p.instalment_minor != null && p.status === "active" && p.kind !== "fd" && <><Money minor={p.instalment_minor} currency={p.currency} /> {p.frequency ? EVERY[p.frequency] : ""}{p.from_account_name ? ` from ${p.from_account_name}` : ""}</>}
+                        {p.next_instalment_on && <> · next {fmtDate(p.next_instalment_on, { month: "short", day: "numeric", year: "numeric" })}</>}
+                        {p.maturity_on && <>{p.status === "active" || p.next_instalment_on ? " · " : ""}matures {fmtDate(p.maturity_on, { month: "short", day: "numeric", year: "numeric" })}</>}
+                        {p.kind === "fd" && p.status === "ended" && p.from_account_name && <>from {p.from_account_name}</>}
+                      </p>
+                    </div>
+                    <div className="text-right">
+                      <Money minor={p.invested_minor} currency={p.currency} className="font-semibold" />
+                      <p className="text-xs text-muted">put in</p>
+                    </div>
+                    <Button variant="soft" onClick={() => setEditing(p)}>Edit</Button>
+                    {p.status === "active" && <Button variant="ghost" onClick={() => setStopping(p)}>Stop</Button>}
+                  </li>
+                ))}
+              </ul>
+            </Card>
+          )}
+          {closed.length > 0 && (
+            <Card className="mt-4">
+              <h2 className="mb-2 text-sm font-semibold text-muted">Stopped</h2>
+              <ul className="divide-y divide-border text-sm">
+                {closed.map((p) => <li key={p.id} className="flex justify-between py-2 text-muted"><span>{p.name}</span><span><Money minor={p.invested_minor} currency={p.currency} /> put in</span></li>)}
+              </ul>
+            </Card>
+          )}
+        </>
+      )}
+      <Modal open={adding} onClose={() => setAdding(false)} title="New investment plan">
+        {adding && <NewPlanForm accounts={accounts.data ?? []} onSaved={() => { setAdding(false); bump(); }} />}
+      </Modal>
+      <Modal open={editing !== null} onClose={() => setEditing(null)} title="Edit plan">
+        {editing && <EditPlanForm key={editing.id} plan={editing} onSaved={() => { setEditing(null); bump(); }} />}
+      </Modal>
+      <ConfirmModal
+        open={stopping !== null}
+        onClose={() => setStopping(null)}
+        title="Stop this plan?"
+        message={<>{stopping?.name} will stop creating new instalments. What you have put in so far stays in your history and totals.</>}
+        confirmLabel="Stop plan"
+        danger
+        onConfirm={async () => { if (stopping) { await api(`/investments/${stopping.id}/stop`, { method: "POST", body: {} }); bump(); } }}
+      />
+    </>
+  );
+}

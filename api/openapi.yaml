@@ -19,6 +19,7 @@ tags:
   - { name: Reports }
   - { name: Planning }
   - { name: Import }
+  - { name: Investments }
   - { name: Recurring }
   - { name: Subscriptions }
   - { name: Currency }
@@ -369,6 +370,36 @@ paths:
       parameters: [{ $ref: '#/components/parameters/Id' }]
       responses:
         '200': { description: Skipped }
+  /investments:
+    get:
+      tags: [Investments]
+      summary: SIP, RD, FD and similar plans with what has been put in, the next instalment and totals in the base currency
+      responses:
+        '200': { description: Plans and totals }
+    post:
+      tags: [Investments]
+      summary: Create a plan. This also creates its investment account and, for a repeating plan, the recurring transfer from from_account_id. An FD is a single deposit. Instalments already due post now and match entries you imported
+      requestBody: { required: true, content: { application/json: { schema: { type: object } } } }
+      responses:
+        '200': { description: The plan }
+        '400': { description: Invalid plan }
+  /investments/{id}:
+    patch:
+      tags: [Investments]
+      summary: Edit a plan's name, notes, maturity date and the instalment for payments still to come. Active plans only
+      parameters: [{ $ref: '#/components/parameters/Id' }]
+      requestBody: { required: true, content: { application/json: { schema: { type: object } } } }
+      responses:
+        '200': { description: The plan }
+        '404': { description: Not found, or already stopped }
+  /investments/{id}/stop:
+    post:
+      tags: [Investments]
+      summary: Stop a plan. No more instalments are created; what was put in stays in its account and history
+      parameters: [{ $ref: '#/components/parameters/Id' }]
+      responses:
+        '200': { description: Stopped }
+        '404': { description: Not found, or already stopped }
   /subscriptions:
     get:
       tags: [Subscriptions]
@@ -381,6 +412,15 @@ paths:
       requestBody: { required: true, content: { application/json: { schema: { type: object } } } }
       responses:
         '200': { description: Created }
+  /subscriptions/{id}:
+    patch:
+      tags: [Subscriptions]
+      summary: Edit a subscription's name, trial end, cancel link, notes and reminder days (price and schedule are edited on its recurring item). Active subscriptions only
+      parameters: [{ $ref: '#/components/parameters/Id' }]
+      requestBody: { required: true, content: { application/json: { schema: { type: object } } } }
+      responses:
+        '200': { description: Saved }
+        '404': { description: Not found, or already cancelled }
   /subscriptions/{id}/cancel:
     post:
       tags: [Subscriptions]
@@ -737,7 +777,7 @@ paths:
         '200': { description: Batch detail }
     patch:
       tags: [Import]
-      summary: Bulk edit staged rows (category, skip, payee); save_rule remembers the payee-to-category choice
+      summary: Bulk edit staged rows (category, skip, payee, transfer_account_id / clear_transfer); save_rule remembers the payee-to-category choice. A row with transfer_account_id is committed as a transfer between the import account and that account (same currency), and takes no category
       parameters: [{ $ref: '#/components/parameters/Id' }]
       requestBody: { required: true, content: { application/json: { schema: { type: object } } } }
       responses:

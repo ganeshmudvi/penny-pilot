@@ -4,6 +4,7 @@ import { api, errMsg, type Account, type Category, type ImportBatch, type Import
 import { useApi } from "@/lib/hooks";
 import { fmtDate } from "@/lib/format";
 import { checkForm } from "@/lib/validate";
+import { SubscriptionSuggestions } from "@/components/subscription-suggestions";
 import { NewAccountModal } from "@/components/new-account-modal";
 import { useSession } from "@/components/session";
 import { Button, Card, CardTitle, ConfirmModal, Empty, ErrorNote, Field, Input, Loading, Modal, Money, PageHeader, Select, cx } from "@/components/ui";
@@ -47,6 +48,7 @@ export default function ImportPage() {
   const [file, setFile] = useState<{ name: string; b64: string; password?: string } | null>(null);
   const [shown, setShown] = useState(100);
   const [onlyTodo, setOnlyTodo] = useState(false);
+  const [pickRow, setPickRow] = useState<string | null>(null);
   const [pwFile, setPwFile] = useState<File | null>(null);
   const [pw, setPw] = useState("");
   const [upPw, setUpPw] = useState("");
@@ -162,8 +164,9 @@ export default function ImportPage() {
 
   const cols = preview ? (preview.rows[mapping?.header_row ?? 0] ?? []) : [];
   const rows = detail?.rows ?? [];
-  const filtered = onlyTodo ? rows.filter((r) => !r.skip && !r.category_id) : rows;
+  const filtered = onlyTodo ? rows.filter((r) => !r.skip && !r.category_id && !r.transfer_account_id) : rows;
   const visible = filtered.slice(0, shown);
+  const others = accts.filter((a) => a.id !== accountId && a.currency === detail?.batch.currency);
   const set = <K extends keyof ImportMapping>(k: K, v: ImportMapping[K]) => mapping && setMapping({ ...mapping, [k]: v });
   const allSelected = rows.length > 0 && rows.every((r) => selected.has(r.id));
   const toggle = (id: string) => setSelected((s) => { const n = new Set(s); if (n.has(id)) n.delete(id); else n.add(id); return n; });
@@ -252,7 +255,7 @@ export default function ImportPage() {
             <Field label="Decimal mark"><Select value={mapping.decimal} onChange={(e) => set("decimal", e.target.value as ImportMapping["decimal"])}><option value=".">Dot (1,234.56)</option><option value=",">Comma (1.234,56)</option></Select></Field>
           </div>
           {amountMode === "single" && (
-            <label className="mt-1 inline-flex min-h-11 items-center gap-2 text-sm sm:min-h-8"><input type="checkbox" className="size-5" checked={mapping.invert} onChange={(e) => set("invert", e.target.checked)} /> Purchases are shown as positive numbers (common on card statements)</label>
+            <label className="mt-1 inline-flex min-h-11 items-center gap-2 text-sm sm:min-h-8"><input type="checkbox" className="size-5" checked={mapping.invert} onChange={(e) => set("invert", e.target.checked)} /> My statement lists spending as positive numbers (typical for credit cards)</label>
           )}
           <label className="inline-flex min-h-11 items-center gap-2 text-sm sm:min-h-8"><input type="checkbox" className="size-5" checked={remember} onChange={(e) => setRemember(e.target.checked)} /> Remember these columns for {acct?.name ?? "this account"}</label>
           <div className="mt-4 flex gap-2"><Button disabled={busy} onClick={stage}>{busy ? "Reading…" : "Continue to review"}</Button><Button variant="ghost" onClick={reset}>Back</Button></div>
@@ -294,11 +297,30 @@ export default function ImportPage() {
                     </div>
                     <Money minor={Math.abs(r.amount_minor)} currency={detail.batch.currency} sign={r.amount_minor > 0 ? "income" : "expense"} className="text-sm font-semibold" />
                     <div className="w-40 shrink-0">
-                      <Select aria-label={`Category for ${r.payee}`} value={r.category_id ?? ""} onChange={(e) => patch({ ids: [r.id], category_id: e.target.value || undefined, clear_category: !e.target.value })} className={cx(!r.category_id && !r.skip && "border-warn")}>
-                        <option value="">{r.category_id ? "—" : "Pick a category"}</option>
-                        {cats.map((c) => <option key={c.id} value={c.id}>{c.name}</option>)}
-                      </Select>
-                      {r.category_source && r.category_source !== "manual" && <span className="text-[0.6875rem] text-muted">suggested ({r.category_source === "keyword" ? "keyword" : r.category_source === "rule" ? "your rule" : "past entries"})</span>}
+                      {r.transfer_account_id ? (
+                        <Select aria-label={`Transfer account for ${r.payee}`} value={r.transfer_account_id} onChange={(e) => (e.target.value ? patch({ ids: [r.id], transfer_account_id: e.target.value }) : patch({ ids: [r.id], clear_transfer: true }))}>
+                          <option value="">Not a transfer</option>
+                          {others.map((a) => <option key={a.id} value={a.id}>{r.amount_minor > 0 ? "From" : "To"} {a.name}</option>)}
+                        </Select>
+                      ) : (
+                        <>
+                          <Select aria-label={`Category for ${r.payee}`} value={r.category_id ?? ""} onChange={(e) => patch({ ids: [r.id], category_id: e.target.value || undefined, clear_category: !e.target.value })} className={cx(!r.category_id && !r.skip && "border-warn")}>
+                            <option value="">{r.category_id ? "—" : "Pick a category"}</option>
+                            {cats.map((c) => <option key={c.id} value={c.id}>{c.name}</option>)}
+                          </Select>
+                          {r.category_source && r.category_source !== "manual" && <span className="text-[0.6875rem] text-muted">suggested ({r.category_source === "keyword" ? "keyword" : r.category_source === "rule" ? "your rule" : "past entries"})</span>}
+                          {others.length > 0 && pickRow === r.id ? (
+                            <Select aria-label={`Transfer account for ${r.payee}`} value="" onChange={(e) => { if (e.target.value) patch({ ids: [r.id], transfer_account_id: e.target.value }); setPickRow(null); }} className="mt-1.5">
+                              <option value="">Choose the other account</option>
+                              {others.map((a) => <option key={a.id} value={a.id}>{a.name}</option>)}
+                            </Select>
+                          ) : others.length > 0 && (
+                            <button type="button" className={cx("inline-flex min-h-11 items-center text-xs sm:min-h-8", r.looks_like_transfer ? "font-medium text-brand" : "text-muted underline")} onClick={() => { const pool = r.looks_like_transfer && r.amount_minor < 0 && others.some((a) => a.type === "investment") ? others.filter((a) => a.type === "investment") : others; if (pool.length === 1) patch({ ids: [r.id], transfer_account_id: pool[0].id }); else setPickRow(r.id); }}>
+                              {r.looks_like_transfer ? "Looks like a transfer: mark it" : "Mark as transfer"}
+                            </button>
+                          )}
+                        </>
+                      )}
                     </div>
                     <label className="inline-flex min-h-11 items-center gap-2 px-1 text-xs text-muted sm:min-h-8"><input type="checkbox" className="size-5" checked={r.skip} onChange={(e) => patch({ ids: [r.id], skip: e.target.checked })} /> Skip</label>
                   </li>
@@ -322,6 +344,7 @@ export default function ImportPage() {
           <div className="mt-4 flex gap-2"><Button onClick={reset}>Import another</Button>{detail && <Button variant="ghost" onClick={() => setUndoing({ id: detail.batch.id, name: detail.batch.filename })}>Undo this import</Button>}</div>
         </Card>
       )}
+      {step === "done" && result && <div className="mt-4"><SubscriptionSuggestions /></div>}
 
       <Card className="mt-6">
         <CardTitle>Import history</CardTitle>

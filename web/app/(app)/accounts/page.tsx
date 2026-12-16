@@ -13,6 +13,7 @@ const TYPES = [
   { value: "cash", label: "Cash" },
   { value: "wallet", label: "Wallet" },
   { value: "savings", label: "Savings" },
+  { value: "investment", label: "Investment (what you put in)" },
 ];
 const label = (t: string) => TYPES.find((x) => x.value === t)?.label ?? t;
 

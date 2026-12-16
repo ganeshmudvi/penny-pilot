@@ -151,6 +151,13 @@ export interface Subscription {
   last_change_old_minor: number | null; last_change_new_minor: number | null; last_change_on: string | null;
 }
 export interface SubsResp { items: Subscription[]; monthly_total_minor: number; yearly_total_minor: number; saved_yearly_total_minor: number }
+export interface InvestmentPlan {
+  id: string; kind: "sip" | "rd" | "fd" | "other"; name: string; notes: string | null; account_id: string; rule_id: string | null;
+  currency: string; invested_minor: number; instalment_minor: number | null; frequency: string | null; interval_n: number | null;
+  next_instalment_on: string | null; from_account_name: string | null; maturity_on: string | null;
+  status: "active" | "ended" | "closed"; monthly_equivalent_minor: number;
+}
+export interface InvestmentsResp { items: InvestmentPlan[]; invested_total_minor: number; monthly_total_minor: number }
 export interface Suggestion {
   key: string; payee: string; frequency: "weekly" | "monthly" | "yearly"; interval_n: number; amount_minor: number; currency: string;
   account_id: string; account_name: string; category_id: string | null; category_name: string | null;
@@ -221,6 +228,7 @@ export interface ImportRow {
   id: string; idx: number; occurred_on: string; amount_minor: number; description: string; payee: string;
   reference: string | null; category_id: string | null; category_source: string | null;
   flag: "new" | "duplicate" | "possible_duplicate"; skip: boolean;
+  transfer_account_id: string | null; looks_like_transfer: boolean;
 }
 export interface ImportDetail {
   batch: ImportBatch; rows: ImportRow[]; rejected: string[];
