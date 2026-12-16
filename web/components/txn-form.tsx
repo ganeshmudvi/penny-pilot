@@ -31,7 +31,7 @@ export function categoryOptions(cats: Category[], kind: "income" | "expense") {
   }));
 }
 
-export function TxnForm({ initial, onSaved }: { initial?: Txn; onSaved: () => void }) {
+export function TxnForm({ initial, onSaved, onOffer }: { initial?: Txn; onSaved: () => void; onOffer?: (open: boolean) => void }) {
   const accounts = useApi<Account[]>("/accounts");
   const categories = useApi<Category[]>("/categories");
   if (!accounts.data || !categories.data) {
@@ -45,7 +45,7 @@ export function TxnForm({ initial, onSaved }: { initial?: Txn; onSaved: () => vo
       </p>
     );
   }
-  return <Inner accounts={active} categories={categories.data} initial={initial} onSaved={onSaved} />;
+  return <Inner accounts={active} categories={categories.data} initial={initial} onSaved={onSaved} onOffer={onOffer} />;
 }
 
 /** For credit cards: how much of the limit is left, live as the amount is typed. */
@@ -66,7 +66,7 @@ function CreditLeft({ account, kind, amount }: { account: Account; kind: Kind; a
   );
 }
 
-function Inner({ accounts, categories, initial, onSaved }: { accounts: Account[]; categories: Category[]; initial?: Txn; onSaved: () => void }) {
+function Inner({ accounts, categories, initial, onSaved, onOffer }: { accounts: Account[]; categories: Category[]; initial?: Txn; onSaved: () => void; onOffer?: (open: boolean) => void }) {
   const editing = !!initial;
   const lastAccount = typeof window !== "undefined" ? localStorage.getItem(LS_ACCOUNT) : null;
   const { profile, bump } = useSession();
@@ -97,6 +97,8 @@ function Inner({ accounts, categories, initial, onSaved }: { accounts: Account[]
   const [error, setError] = useState<string | null>(null);
   const [busy, setBusy] = useState(false);
   const [receiptWarn, setReceiptWarn] = useState<string | null>(null);
+  // Other uncategorized entries to the same payee: offered the same category right after saving.
+  const [offer, setOffer] = useState<{ id: string; payee: string; count: number; categoryId: string } | null>(null);
   const idemKey = useRef(uuid());
 
   const catKind = kind === "income" ? "income" : "expense";
@@ -153,9 +155,11 @@ function Inner({ accounts, categories, initial, onSaved }: { accounts: Account[]
         tags: tags.split(",").map((t) => t.trim()).filter(Boolean),
         splits,
       };
+      let savedId = initial?.id;
       if (editing) await api(`/transactions/${initial!.id}`, { method: "PUT", body });
       else {
         const made = await api<{ id?: string } | null>("/transactions", { method: "POST", body, headers: { "Idempotency-Key": idemKey.current } });
+        savedId = made?.id;
         if (made?.id && files.length) {
           try { for (const f of files) await uploadReceipt(made.id, f); }
           catch (e) {
@@ -170,12 +174,52 @@ function Inner({ accounts, categories, initial, onSaved }: { accounts: Account[]
       if (categoryId && !parts) {
         localStorage.setItem(LS_RECENT, JSON.stringify([categoryId, ...recentIds().filter((i) => i !== categoryId)].slice(0, 8)));
       }
+      if (savedId && categoryId && !parts && kind !== "transfer" && payee.trim()) {
+        // The offer is a nicety: if looking it up fails, the transaction is saved all the same.
+        const sim = await api<{ payee: string | null; count: number }>(`/transactions/${savedId}/similar`).catch(() => null);
+        if (sim && sim.count > 0) {
+          onOffer?.(true);
+          setOffer({ id: savedId, payee: sim.payee ?? payee.trim(), count: sim.count, categoryId });
+          return;
+        }
+      }
       onSaved();
     } catch (err) {
       setError(err instanceof Error ? err.message : "Could not save");
     } finally {
       setBusy(false);
     }
+  }
+
+  if (offer) {
+    const catName = categories.find((c) => c.id === offer.categoryId)?.name ?? "this category";
+    const many = offer.count === 1 ? "1 other transaction" : `${offer.count} other transactions`;
+    return (
+      <div className="space-y-4">
+        <p className="text-sm">Saved. You have {many} to <span className="font-semibold">{offer.payee}</span> with no category. Mark {offer.count === 1 ? "it" : "them"} as <span className="font-semibold">{catName}</span> too?</p>
+        <ErrorNote message={error} />
+        <div className="flex flex-col gap-2 sm:flex-row">
+          <Button
+            className="w-full"
+            disabled={busy}
+            onClick={async () => {
+              setBusy(true);
+              try {
+                await api(`/transactions/${offer.id}/apply-category`, { method: "POST", body: { category_id: offer.categoryId } });
+                onSaved();
+              } catch (err) {
+                setError(err instanceof Error ? err.message : "Could not update those transactions. Your change was saved; you can categorize them one by one.");
+              } finally {
+                setBusy(false);
+              }
+            }}
+          >
+            {busy ? "Updating…" : offer.count === 1 ? "Yes, mark it" : `Yes, mark all ${offer.count}`}
+          </Button>
+          <Button variant="soft" className="w-full" disabled={busy} onClick={onSaved}>No, just this one</Button>
+        </div>
+      </div>
+    );
   }
 
   if (receiptWarn) {

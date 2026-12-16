@@ -1,6 +1,6 @@
 use axum::{
     extract::{Path, Query, State},
-    routing::{get, put},
+    routing::{get, post, put},
     Json, Router,
 };
 use chrono::NaiveDate;
@@ -541,12 +541,122 @@ async fn update(
     .fetch_one(&mut *tx)
     .await?;
     let (cur_kind, pair, dir) = cur;
-    if (cur_kind == "transfer") != (req.kind == "transfer") {
-        return Err(AppError::BadRequest(
-            "cannot convert between transfer and income/expense; delete and re-create".into(),
-        ));
-    }
     let currency = account_currency(&mut tx, user.id, req.account_id, true).await?;
+
+    // A plain entry becomes a transfer: this row becomes the outgoing leg (the one the list shows and edits) and the
+    // receiving leg is created.
+    if cur_kind != "transfer" && req.kind == "transfer" {
+        let to = req
+            .to_account_id
+            .ok_or_else(|| AppError::BadRequest("transfer needs a destination account".into()))?;
+        if to == req.account_id {
+            return Err(AppError::BadRequest(
+                "source and destination must differ".into(),
+            ));
+        }
+        if req.category_id.is_some() {
+            return Err(AppError::BadRequest(
+                "transfers cannot have a category".into(),
+            ));
+        }
+        if account_currency(&mut tx, user.id, to, true).await? != currency {
+            return Err(AppError::BadRequest(
+                "Transfers between accounts in different currencies aren't supported yet. Record it as an expense on one account and income on the other".into(),
+            ));
+        }
+        let pair = Uuid::new_v4();
+        sqlx::query(
+            "UPDATE transactions SET account_id = $3, category_id = NULL, kind = 'transfer', amount_minor = $4, currency = $5,
+                occurred_on = $6, payee = $7, note = $8, transfer_pair_id = $9, transfer_dir = $10, updated_at = now()
+             WHERE id = $1 AND user_id = $2",
+        )
+        .bind(id)
+        .bind(user.id)
+        .bind(req.account_id)
+        .bind(req.amount_minor)
+        .bind(&currency)
+        .bind(req.occurred_on)
+        .bind(&payee)
+        .bind(&note)
+        .bind(pair)
+        .bind("out")
+        .execute(&mut *tx)
+        .await?;
+        sqlx::query("DELETE FROM transaction_splits WHERE transaction_id = $1")
+            .bind(id)
+            .execute(&mut *tx)
+            .await?;
+        let other: Uuid = sqlx::query_scalar(
+            "INSERT INTO transactions (user_id, account_id, kind, amount_minor, currency, occurred_on, payee, note, transfer_pair_id, transfer_dir)
+             VALUES ($1,$2,'transfer',$3,$4,$5,$6,$7,$8,$9) RETURNING id",
+        )
+        .bind(user.id)
+        .bind(to)
+        .bind(req.amount_minor)
+        .bind(&currency)
+        .bind(req.occurred_on)
+        .bind(&payee)
+        .bind(&note)
+        .bind(pair)
+        .bind("in")
+        .fetch_one(&mut *tx)
+        .await?;
+        record_history(&mut tx, id, "update").await?;
+        record_history(&mut tx, other, "create").await?;
+        set_tags(&mut tx, user.id, id, &tags).await?;
+        let row = fetch_one(&mut tx, user.id, id).await?;
+        tx.commit().await?;
+        crate::alerts::budget_alerts(&state, user.id).await;
+        return Ok(Json(row));
+    }
+
+    // A transfer becomes a plain entry: this leg turns into the income or expense and the other leg is removed.
+    if cur_kind == "transfer" && req.kind != "transfer" {
+        if req.to_account_id.is_some() {
+            return Err(AppError::BadRequest(
+                "destination account is only for transfers".into(),
+            ));
+        }
+        if let Some(cid) = req.category_id {
+            check_category(&mut tx, user.id, cid, &req.kind).await?;
+        }
+        let gone: Vec<Uuid> = sqlx::query_scalar(
+            "UPDATE transactions SET deleted_at = now(), updated_at = now()
+             WHERE transfer_pair_id = $1 AND id <> $2 AND user_id = $3 AND deleted_at IS NULL RETURNING id",
+        )
+        .bind(pair)
+        .bind(id)
+        .bind(user.id)
+        .fetch_all(&mut *tx)
+        .await?;
+        for g in gone {
+            record_history(&mut tx, g, "delete").await?;
+        }
+        sqlx::query(
+            "UPDATE transactions SET account_id = $3, category_id = $4, kind = $5, amount_minor = $6, currency = $7,
+                occurred_on = $8, payee = $9, note = $10, transfer_pair_id = NULL, transfer_dir = NULL, updated_at = now()
+             WHERE id = $1 AND user_id = $2",
+        )
+        .bind(id)
+        .bind(user.id)
+        .bind(req.account_id)
+        .bind(req.category_id)
+        .bind(&req.kind)
+        .bind(req.amount_minor)
+        .bind(&currency)
+        .bind(req.occurred_on)
+        .bind(&payee)
+        .bind(&note)
+        .execute(&mut *tx)
+        .await?;
+        save_splits(&mut tx, user.id, id, &req).await?;
+        record_history(&mut tx, id, "update").await?;
+        set_tags(&mut tx, user.id, id, &tags).await?;
+        let row = fetch_one(&mut tx, user.id, id).await?;
+        tx.commit().await?;
+        crate::alerts::budget_alerts(&state, user.id).await;
+        return Ok(Json(row));
+    }
 
     if cur_kind == "transfer" {
         if dir.as_deref() == Some("in") {
@@ -686,9 +796,86 @@ async fn history(
     ))
 }
 
+/// The same payee, ignoring case and extra spaces.
+const PAYEE_KEY: &str = "lower(regexp_replace(btrim(t.payee), '\\s+', ' ', 'g'))";
+
+#[derive(Serialize)]
+struct Similar {
+    payee: Option<String>,
+    count: i64,
+}
+
+/// Other entries to the same payee that still have no category, so the screen can offer to categorize them together.
+async fn similar(
+    State(state): State<AppState>,
+    user: AuthUser,
+    Path(id): Path<Uuid>,
+) -> AppResult<Json<Similar>> {
+    let sql = format!(
+        "SELECT src.payee, count(t.id) FROM transactions src
+         LEFT JOIN transactions t ON t.user_id = src.user_id AND t.id <> src.id AND t.deleted_at IS NULL
+            AND t.kind = src.kind AND t.category_id IS NULL AND btrim(coalesce(t.payee, '')) <> ''
+            AND {PAYEE_KEY} = lower(regexp_replace(btrim(src.payee), '\\s+', ' ', 'g'))
+         WHERE src.id = $1 AND src.user_id = $2 AND src.deleted_at IS NULL AND src.kind <> 'transfer'
+         GROUP BY src.payee"
+    );
+    let row: Option<(Option<String>, i64)> = sqlx::query_as(&sql)
+        .bind(id)
+        .bind(user.id)
+        .fetch_optional(&state.db)
+        .await?;
+    let (payee, count) = row.unwrap_or((None, 0));
+    Ok(Json(Similar { payee, count }))
+}
+
+#[derive(Deserialize)]
+struct ApplyCategory {
+    category_id: Uuid,
+}
+
+/// Gives the chosen category to every uncategorized entry with the same payee and kind as this one.
+async fn apply_category(
+    State(state): State<AppState>,
+    user: AuthUser,
+    Path(id): Path<Uuid>,
+    Json(req): Json<ApplyCategory>,
+) -> AppResult<Json<serde_json::Value>> {
+    let mut tx = state.db.begin().await?;
+    let kind: String = sqlx::query_scalar(
+        "SELECT kind FROM transactions WHERE id = $1 AND user_id = $2 AND deleted_at IS NULL AND kind <> 'transfer'",
+    )
+    .bind(id)
+    .bind(user.id)
+    .fetch_one(&mut *tx)
+    .await?;
+    check_category(&mut tx, user.id, req.category_id, &kind).await?;
+    let sql = format!(
+        "UPDATE transactions t SET category_id = $3, updated_at = now()
+         FROM transactions src
+         WHERE src.id = $1 AND src.user_id = $2 AND t.user_id = src.user_id AND t.id <> src.id AND t.deleted_at IS NULL
+           AND t.kind = src.kind AND t.category_id IS NULL AND btrim(coalesce(t.payee, '')) <> ''
+           AND {PAYEE_KEY} = lower(regexp_replace(btrim(src.payee), '\\s+', ' ', 'g'))
+         RETURNING t.id"
+    );
+    let ids: Vec<Uuid> = sqlx::query_scalar(&sql)
+        .bind(id)
+        .bind(user.id)
+        .bind(req.category_id)
+        .fetch_all(&mut *tx)
+        .await?;
+    for t in &ids {
+        record_history(&mut tx, *t, "update").await?;
+    }
+    tx.commit().await?;
+    crate::alerts::budget_alerts(&state, user.id).await;
+    Ok(Json(serde_json::json!({ "updated": ids.len() })))
+}
+
 pub fn routes() -> Router<AppState> {
     Router::new()
         .route("/transactions", get(list).post(create))
         .route("/transactions/{id}", put(update).delete(delete))
         .route("/transactions/{id}/history", get(history))
+        .route("/transactions/{id}/similar", get(similar))
+        .route("/transactions/{id}/apply-category", post(apply_category))
 }
