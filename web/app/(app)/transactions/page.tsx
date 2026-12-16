@@ -44,6 +44,7 @@ function Transactions() {
   const [error, setError] = useState<string | null>(null);
   const [editing, setEditing] = useState<Txn | null>(null);
   const [confirmDelete, setConfirmDelete] = useState(false);
+  const [offering, setOffering] = useState(false);
   const [deleteError, setDeleteError] = useState<string | null>(null);
 
   useEffect(() => {
@@ -169,11 +170,11 @@ function Transactions() {
         {cursor && !loading && <Button variant="soft" className="mt-4 w-full" onClick={() => load(true, cursor)}>Load more</Button>}
       </Card>
 
-      <Modal open={!!editing} onClose={() => { setEditing(null); setConfirmDelete(false); setDeleteError(null); }} title="Edit transaction">
+      <Modal open={!!editing} onClose={() => { setEditing(null); setOffering(false); setConfirmDelete(false); setDeleteError(null); }} title="Edit transaction">
         {editing && (
           <>
-            <TxnForm initial={editing} onSaved={() => { setEditing(null); bump(); }} />
-            <div className="mt-3 space-y-2 border-t border-border pt-3">
+            <TxnForm initial={editing} onSaved={() => { setEditing(null); setOffering(false); bump(); }} onOffer={setOffering} />
+            {!offering && <div className="mt-3 space-y-2 border-t border-border pt-3">
               <ErrorNote message={deleteError} />
               {confirmDelete ? (
                 <div className="flex items-center gap-2">
@@ -184,7 +185,7 @@ function Transactions() {
               ) : (
                 <Button variant="danger" className="w-full" onClick={() => setConfirmDelete(true)}>Delete transaction</Button>
               )}
-            </div>
+            </div>}
           </>
         )}
       </Modal>

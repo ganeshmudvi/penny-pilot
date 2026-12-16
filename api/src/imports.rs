@@ -1091,7 +1091,7 @@ async fn load_detail(
                 r.transfer_account_id,
                 (r.transfer_account_id IS NULL AND (
                     (r.amount_minor > 0 AND a.type = 'credit_card'
-                     AND r.description ~* '(payment|bbps|autopay|auto debit|thank you|neft|imps|upi)')
+                     AND r.description ~* '(payment|paid|repay|bill pay|bbps|autopay|auto debit|thank you|neft|imps|upi)')
                  OR (r.amount_minor < 0 AND a.type <> 'credit_card'
                      AND r.description ~* '(\\msip\\M|mutual fund|\\mrd\\M|recurring deposit|\\mnach\\M|\\mfd\\M|fixed deposit)'))) AS looks_like_transfer
          FROM import_rows r
@@ -1324,6 +1324,23 @@ async fn stage(
         .execute(&mut *tx)
         .await?;
     }
+    // Money arriving on a credit card is never income: it is a bill payment from another account. When the payer is
+    // unambiguous (one other bank or cash account in the same currency), mark those rows as transfers up front.
+    sqlx::query(
+        "UPDATE import_rows r SET transfer_account_id = p.id, category_id = NULL, category_source = NULL
+         FROM import_batches ib
+         JOIN accounts card ON card.id = ib.account_id AND card.type = 'credit_card'
+         CROSS JOIN LATERAL (
+            SELECT (array_agg(a.id))[1] AS id, count(*) AS n FROM accounts a
+            WHERE a.user_id = card.user_id AND NOT a.archived AND a.id <> card.id
+              AND a.currency = card.currency AND a.type NOT IN ('credit_card', 'investment', 'loan')
+         ) p
+         WHERE ib.id = $1 AND r.batch_id = ib.id AND p.n = 1 AND r.amount_minor > 0 AND NOT r.skip
+           AND r.description ~* '(payment|paid|repay|bill pay|bbps|autopay|auto debit|thank you|neft|imps|upi)'",
+    )
+    .bind(batch_id)
+    .execute(&mut *tx)
+    .await?;
     if b.remember.unwrap_or(true) {
         sqlx::query("INSERT INTO import_mappings (user_id, account_id, mapping) VALUES ($1,$2,$3) ON CONFLICT (user_id, account_id) DO UPDATE SET mapping = EXCLUDED.mapping")
             .bind(user.id)

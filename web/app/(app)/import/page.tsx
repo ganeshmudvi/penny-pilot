@@ -1,6 +1,6 @@
 "use client";
 import { useRef, useState } from "react";
-import { api, errMsg, type Account, type Category, type ImportBatch, type ImportDetail, type ImportMapping, type ImportPreview } from "@/lib/api";
+import { api, errMsg, type Account, type Category, type ImportBatch, type ImportDetail, type ImportRow, type ImportMapping, type ImportPreview } from "@/lib/api";
 import { useApi } from "@/lib/hooks";
 import { fmtDate } from "@/lib/format";
 import { checkForm } from "@/lib/validate";
@@ -49,6 +49,8 @@ export default function ImportPage() {
   const [shown, setShown] = useState(100);
   const [onlyTodo, setOnlyTodo] = useState(false);
   const [pickRow, setPickRow] = useState<string | null>(null);
+  // Offered after picking a category on one row: the same payee's other rows that still have none.
+  const [sameOffer, setSameOffer] = useState<{ payee: string; categoryId: string; ids: string[] } | null>(null);
   const [pwFile, setPwFile] = useState<File | null>(null);
   const [pw, setPw] = useState("");
   const [upPw, setUpPw] = useState("");
@@ -114,6 +116,12 @@ export default function ImportPage() {
     } finally {
       setBusy(false);
     }
+  }
+
+  function offerSame(r: ImportRow, categoryId: string) {
+    const key = (p: string) => p.trim().replace(/\s+/g, " ").toLowerCase();
+    const ids = categoryId && key(r.payee) ? rows.filter((o) => o.id !== r.id && !o.skip && !o.category_id && !o.transfer_account_id && key(o.payee) === key(r.payee) && (o.amount_minor > 0) === (r.amount_minor > 0)).map((o) => o.id) : [];
+    setSameOffer(ids.length ? { payee: r.payee, categoryId, ids } : null);
   }
 
   async function patch(body: Record<string, unknown>) {
@@ -285,6 +293,15 @@ export default function ImportPage() {
                 </>
               )}
             </div>
+            {sameOffer && (
+              <div role="status" className="flex flex-wrap items-center gap-2 border-b border-border bg-brand/5 p-3 text-sm">
+                <p className="min-w-0 flex-1 basis-56">
+                  {sameOffer.ids.length === 1 ? "1 other row" : `${sameOffer.ids.length} other rows`} to <span className="font-semibold">{sameOffer.payee}</span> {sameOffer.ids.length === 1 ? "has" : "have"} no category. Mark {sameOffer.ids.length === 1 ? "it" : "them"} as <span className="font-semibold">{(categories.data ?? []).find((c) => c.id === sameOffer.categoryId)?.name ?? "this category"}</span> too?
+                </p>
+                <Button variant="soft" onClick={() => { patch({ ids: sameOffer.ids, category_id: sameOffer.categoryId }); setSameOffer(null); }}>{sameOffer.ids.length === 1 ? "Yes, mark it" : `Yes, mark all ${sameOffer.ids.length}`}</Button>
+                <Button variant="ghost" onClick={() => setSameOffer(null)}>No</Button>
+              </div>
+            )}
             <ul className="divide-y divide-border">
               {visible.map((r) => {
                 const cats = (categories.data ?? []).filter((c) => c.kind === (r.amount_minor > 0 ? "income" : "expense"));
@@ -304,7 +321,7 @@ export default function ImportPage() {
                         </Select>
                       ) : (
                         <>
-                          <Select aria-label={`Category for ${r.payee}`} value={r.category_id ?? ""} onChange={(e) => patch({ ids: [r.id], category_id: e.target.value || undefined, clear_category: !e.target.value })} className={cx(!r.category_id && !r.skip && "border-warn")}>
+                          <Select aria-label={`Category for ${r.payee}`} value={r.category_id ?? ""} onChange={(e) => { patch({ ids: [r.id], category_id: e.target.value || undefined, clear_category: !e.target.value }); offerSame(r, e.target.value); }} className={cx(!r.category_id && !r.skip && "border-warn")}>
                             <option value="">{r.category_id ? "—" : "Pick a category"}</option>
                             {cats.map((c) => <option key={c.id} value={c.id}>{c.name}</option>)}
                           </Select>

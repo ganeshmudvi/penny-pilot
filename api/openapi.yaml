@@ -274,6 +274,21 @@ paths:
       parameters: [{ $ref: '#/components/parameters/Id' }]
       responses:
         '200': { description: History }
+  /transactions/{id}/similar:
+    get:
+      tags: [Transactions]
+      summary: How many other uncategorized entries of the same kind went to the same payee (ignoring case and extra spaces)
+      parameters: [{ $ref: '#/components/parameters/Id' }]
+      responses:
+        '200': { description: 'The payee and the count' }
+  /transactions/{id}/apply-category:
+    post:
+      tags: [Transactions]
+      summary: Give a category to every other uncategorized entry with the same payee and kind as this one
+      parameters: [{ $ref: '#/components/parameters/Id' }]
+      requestBody: { required: true, content: { application/json: { schema: { type: object, required: [category_id], properties: { category_id: { type: string, format: uuid } } } } } }
+      responses:
+        '200': { description: 'How many entries were updated' }
   /budgets:
     get:
       tags: [Budgets]
