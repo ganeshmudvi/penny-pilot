@@ -274,6 +274,14 @@ paths:
       parameters: [{ $ref: '#/components/parameters/Id' }]
       responses:
         '200': { description: History }
+  /accounts/{id}/reconcile:
+    post:
+      tags: [Accounts]
+      summary: Set the starting balance so the entries add up to the balance a statement states on a date (a card that owes 25,000 is -25000)
+      parameters: [{ $ref: '#/components/parameters/Id' }]
+      requestBody: { required: true, content: { application/json: { schema: { type: object, required: [balance_minor], properties: { balance_minor: { type: integer, format: int64 }, as_of: { type: string, format: date, description: 'Defaults to today' } } } } } }
+      responses:
+        '200': { description: The updated account }
   /transactions/{id}/similar:
     get:
       tags: [Transactions]
