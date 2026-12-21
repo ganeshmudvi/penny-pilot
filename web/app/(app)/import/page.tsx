@@ -2,7 +2,8 @@
 import { useRef, useState } from "react";
 import { api, errMsg, type Account, type Category, type ImportBatch, type ImportDetail, type ImportRow, type ImportMapping, type ImportPreview } from "@/lib/api";
 import { useApi } from "@/lib/hooks";
-import { fmtDate } from "@/lib/format";
+import { fmtDate, formatMoney } from "@/lib/format";
+import { statementOutstanding } from "@/lib/statement";
 import { checkForm } from "@/lib/validate";
 import { SubscriptionSuggestions } from "@/components/subscription-suggestions";
 import { NewAccountModal } from "@/components/new-account-modal";
@@ -38,7 +39,7 @@ function ColSelect({ label, value, onChange, cols, optional }: { label: string; 
 }
 
 export default function ImportPage() {
-  const { bump } = useSession();
+  const { bump, profile } = useSession();
   const accounts = useApi<Account[]>("/accounts");
   const categories = useApi<Category[]>("/categories");
   const history = useApi<ImportBatch[]>("/imports");
@@ -56,6 +57,9 @@ export default function ImportPage() {
   const [upPw, setUpPw] = useState("");
   const [pwError, setPwError] = useState<string | null>(null);
   const [preview, setPreview] = useState<ImportPreview | null>(null);
+  // A credit card statement states what is owed on its date; offered after the import so the card's balance can match.
+  const [stmtOwed, setStmtOwed] = useState<{ owedMinor: number; asOf: string } | null>(null);
+  const [stmtState, setStmtState] = useState<"idle" | "busy" | "done">("idle");
   const [mapping, setMapping] = useState<ImportMapping | null>(null);
   const [amountMode, setAmountMode] = useState<"single" | "split">("single");
   const [detail, setDetail] = useState<ImportDetail | null>(null);
@@ -86,6 +90,8 @@ export default function ImportPage() {
       setFile({ name: f.name, b64, password });
       setPwFile(null); setPw(""); setPwError(null);
       setPreview(pv);
+      setStmtOwed(accts.find((a) => a.id === accountId)?.type === "credit_card" ? statementOutstanding(pv.rows, accts.find((a) => a.id === accountId)!.currency) : null);
+      setStmtState("idle");
       setMapping(pv.mapping ?? { header_row: 0, date_col: 0, description_col: Math.min(1, (pv.rows[0]?.length ?? 1) - 1), amount_col: null, debit_col: null, credit_col: null, reference_col: null, date_format: "dmy", decimal: ".", invert: false });
       setAmountMode(pv.mapping && pv.mapping.amount_col === null && pv.mapping.debit_col !== null ? "split" : "single");
       setStep("map");
@@ -167,7 +173,7 @@ export default function ImportPage() {
 
   function reset() {
     bump(); // balances changed: refresh the rest of the app once the summary is dismissed
-    setStep("pick"); setShown(100); setOnlyTodo(false); setFile(null); setPreview(null); setMapping(null); setDetail(null); setResult(null); setSelected(new Set()); setError(null);
+    setStep("pick"); setShown(100); setOnlyTodo(false); setFile(null); setPreview(null); setStmtOwed(null); setStmtState("idle"); setMapping(null); setDetail(null); setResult(null); setSelected(new Set()); setError(null);
   }
 
   const cols = preview ? (preview.rows[mapping?.header_row ?? 0] ?? []) : [];
@@ -359,6 +365,37 @@ export default function ImportPage() {
           <h2 className="text-lg font-semibold">Done. {result.added} transaction{result.added === 1 ? "" : "s"} added.</h2>
           <p className="mt-1 text-sm text-muted">{result.skipped > 0 && `${result.skipped} skipped. `}{result.uncategorized > 0 ? `${result.uncategorized} still need a category. Open them from Transactions to tidy up.` : "Everything is categorized."} Budgets and dashboards already reflect them.</p>
           <div className="mt-4 flex gap-2"><Button onClick={reset}>Import another</Button>{detail && <Button variant="ghost" onClick={() => setUndoing({ id: detail.batch.id, name: detail.batch.filename })}>Undo this import</Button>}</div>
+        </Card>
+      )}
+      {step === "done" && result && stmtOwed && acct && (
+        <Card className="mt-4">
+          {stmtState === "done" ? (
+            <p role="status" className="text-sm">Done. {acct.name} now shows {formatMoney(stmtOwed.owedMinor, acct.currency, profile.locale)} owed as of {fmtDate(stmtOwed.asOf, { month: "short", day: "numeric", year: "numeric" })}, and your available credit follows from your transactions.</p>
+          ) : (
+            <>
+              <h3 className="text-sm font-semibold">Match {acct.name} to this statement?</h3>
+              <p className="mt-1 text-sm text-muted">The statement says <span className="font-semibold">{formatMoney(stmtOwed.owedMinor, acct.currency, profile.locale)}</span> was due on {fmtDate(stmtOwed.asOf, { month: "short", day: "numeric", year: "numeric" })}. We use that to work out what you owed before your first entry, so what you owe today and your available credit come out right.</p>
+              <div className="mt-3 flex gap-2">
+                <Button
+                  disabled={stmtState === "busy"}
+                  onClick={async () => {
+                    setStmtState("busy");
+                    try {
+                      await api(`/accounts/${acct.id}/reconcile`, { method: "POST", body: { balance_minor: -stmtOwed.owedMinor, as_of: stmtOwed.asOf } });
+                      bump();
+                      setStmtState("done");
+                    } catch (e) {
+                      setStmtState("idle");
+                      setError(errMsg(e));
+                    }
+                  }}
+                >
+                  {stmtState === "busy" ? "Matching…" : "Yes, match it"}
+                </Button>
+                <Button variant="ghost" onClick={() => setStmtOwed(null)}>Not now</Button>
+              </div>
+            </>
+          )}
         </Card>
       )}
       {step === "done" && result && <div className="mt-4"><SubscriptionSuggestions /></div>}

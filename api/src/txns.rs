@@ -564,6 +564,76 @@ async fn update(
                 "Transfers between accounts in different currencies aren't supported yet. Record it as an expense on one account and income on the other".into(),
             ));
         }
+        // The other half may already exist as a plain entry (a card bill paid shows up on the bank statement as an
+        // expense and on the card statement as a credit). Reuse it instead of counting the same money twice.
+        let (cand_kind, cand_acct) = if cur_kind == "income" {
+            ("expense", req.account_id)
+        } else {
+            ("income", to)
+        };
+        let cand: Option<Uuid> = sqlx::query_scalar(
+            "SELECT t.id FROM transactions t
+             WHERE t.user_id = $1 AND t.id <> $2 AND t.account_id = $3 AND t.kind = $4 AND t.amount_minor = $5
+               AND t.deleted_at IS NULL AND t.occurred_on BETWEEN $6::date - 3 AND $6::date + 3
+             ORDER BY abs(t.occurred_on - $6::date), t.created_at LIMIT 1 FOR UPDATE",
+        )
+        .bind(user.id)
+        .bind(id)
+        .bind(cand_acct)
+        .bind(cand_kind)
+        .bind(req.amount_minor)
+        .bind(req.occurred_on)
+        .fetch_optional(&mut *tx)
+        .await?;
+        if let Some(cid) = cand {
+            let pair = Uuid::new_v4();
+            // This row keeps its own side; the matching entry becomes the other side.
+            let (mine_acct, mine_dir, theirs_dir) = if cur_kind == "income" {
+                (to, "in", "out")
+            } else {
+                (req.account_id, "out", "in")
+            };
+            sqlx::query(
+                "UPDATE transactions SET account_id = $3, category_id = NULL, kind = 'transfer', amount_minor = $4, currency = $5,
+                    occurred_on = $6, payee = $7, note = $8, transfer_pair_id = $9, transfer_dir = $10, updated_at = now()
+                 WHERE id = $1 AND user_id = $2",
+            )
+            .bind(id)
+            .bind(user.id)
+            .bind(mine_acct)
+            .bind(req.amount_minor)
+            .bind(&currency)
+            .bind(req.occurred_on)
+            .bind(&payee)
+            .bind(&note)
+            .bind(pair)
+            .bind(mine_dir)
+            .execute(&mut *tx)
+            .await?;
+            sqlx::query(
+                "UPDATE transactions SET category_id = NULL, kind = 'transfer', transfer_pair_id = $3, transfer_dir = $4, updated_at = now()
+                 WHERE id = $1 AND user_id = $2",
+            )
+            .bind(cid)
+            .bind(user.id)
+            .bind(pair)
+            .bind(theirs_dir)
+            .execute(&mut *tx)
+            .await?;
+            sqlx::query("DELETE FROM transaction_splits WHERE transaction_id = ANY($1)")
+                .bind(vec![id, cid])
+                .execute(&mut *tx)
+                .await?;
+            record_history(&mut tx, id, "update").await?;
+            record_history(&mut tx, cid, "update").await?;
+            set_tags(&mut tx, user.id, id, &tags).await?;
+            // The list shows the outgoing leg, so answer with that one.
+            let shown = if mine_dir == "out" { id } else { cid };
+            let row = fetch_one(&mut tx, user.id, shown).await?;
+            tx.commit().await?;
+            crate::alerts::budget_alerts(&state, user.id).await;
+            return Ok(Json(row));
+        }
         let pair = Uuid::new_v4();
         sqlx::query(
             "UPDATE transactions SET account_id = $3, category_id = NULL, kind = 'transfer', amount_minor = $4, currency = $5,

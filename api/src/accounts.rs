@@ -294,6 +294,55 @@ async fn change_account_currency(
     Ok(())
 }
 
+#[derive(Deserialize)]
+struct Reconcile {
+    /// What the account really held on `as_of`, signed (a card that owes 25,000 is -25,000).
+    balance_minor: i64,
+    /// The statement date; defaults to today.
+    as_of: Option<chrono::NaiveDate>,
+}
+
+/// Works out the balance the account started with so that, on `as_of`, the recorded entries add up to the balance the
+/// bank or card statement states. Nothing is capped or hidden: the opening balance is derived from a number the user
+/// can read off a statement.
+async fn reconcile(
+    State(state): State<AppState>,
+    user: AuthUser,
+    Path(id): Path<Uuid>,
+    Json(req): Json<Reconcile>,
+) -> AppResult<Json<Account>> {
+    check_opening(Some(req.balance_minor))?;
+    let as_of = req.as_of.unwrap_or_else(|| chrono::Utc::now().date_naive());
+    let sql = format!(
+        "UPDATE accounts a SET opening_balance_minor = $3 - COALESCE(
+            (SELECT SUM({SIGNED_AMOUNT})::bigint FROM transactions t
+             WHERE t.account_id = a.id AND t.deleted_at IS NULL AND t.occurred_on <= $4), 0)
+         WHERE a.id = $1 AND a.user_id = $2"
+    );
+    let done = sqlx::query(&sql)
+        .bind(id)
+        .bind(user.id)
+        .bind(req.balance_minor)
+        .bind(as_of)
+        .execute(&state.db)
+        .await?;
+    if done.rows_affected() == 0 {
+        return Err(AppError::NotFound);
+    }
+    check_opening(
+        sqlx::query_scalar::<_, i64>("SELECT opening_balance_minor FROM accounts WHERE id = $1")
+            .bind(id)
+            .fetch_optional(&state.db)
+            .await?,
+    )?;
+    let acc = fetch_accounts(&state, user.id, Some(id))
+        .await?
+        .into_iter()
+        .next()
+        .ok_or(AppError::NotFound)?;
+    Ok(Json(acc))
+}
+
 async fn update_account(
     State(state): State<AppState>,
     user: AuthUser,
@@ -513,6 +562,7 @@ pub fn routes() -> Router<AppState> {
     Router::new()
         .route("/accounts", get(list_accounts).post(create_account))
         .route("/accounts/{id}", patch(update_account))
+        .route("/accounts/{id}/reconcile", axum::routing::post(reconcile))
         .route("/categories", get(list_categories).post(create_category))
         .route(
             "/categories/{id}",

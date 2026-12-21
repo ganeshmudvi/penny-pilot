@@ -2,7 +2,8 @@
 import { useRef, useState } from "react";
 import { api, errMsg, type Account, type CurrenciesResp } from "@/lib/api";
 import { useApi } from "@/lib/hooks";
-import { formatMoney, minorDigits, minorToInput, parseAmount } from "@/lib/format";
+import { formatMoney, minorDigits, minorToInput, parseAmount, todayStr } from "@/lib/format";
+import { DateField } from "@/components/date-field";
 import { checkForm } from "@/lib/validate";
 import { useSession } from "@/components/session";
 import { AmountInput, Button, Card, Empty, ErrorNote, Field, Input, Loading, Modal, Money, PageHeader, Progress, Select } from "@/components/ui";
@@ -18,8 +19,13 @@ const TYPES = [
 const label = (t: string) => TYPES.find((x) => x.value === t)?.label ?? t;
 
 function CardUsage({ a }: { a: Account }) {
-  const { profile } = useSession();
+  const { profile, bump } = useSession();
   const fmt = (m: number) => formatMoney(m, a.currency, profile.locale);
+  const [open, setOpen] = useState(false);
+  const [owedNow, setOwedNow] = useState("");
+  const [asOf, setAsOf] = useState(todayStr());
+  const [err, setErr] = useState<string | null>(null);
+  const [busy, setBusy] = useState(false);
   if (!a.credit_limit_minor) {
     return (
       <div className="mt-3">
@@ -28,14 +34,62 @@ function CardUsage({ a }: { a: Account }) {
       </div>
     );
   }
-  const owed = Math.max(0, -a.balance_minor);
-  const available = a.credit_limit_minor + a.balance_minor;
+  // Straight from the entries: every purchase lowers the balance, every payment or refund raises it. Nothing is capped.
+  const balance = a.balance_minor;
+  const available = a.credit_limit_minor + balance;
+  const inCredit = balance > 0;
+  const typed = owedNow.trim() === "" ? null : parseAmount(owedNow, a.currency);
+  async function apply() {
+    if (typed === null || typed < 0) return setErr("Enter the outstanding amount your statement or card app shows, for example 25,400.50. Use 0 if nothing is due.");
+    if (!asOf) return setErr("Pick the date that amount was outstanding on, such as the statement date.");
+    setBusy(true);
+    setErr(null);
+    try {
+      await api(`/accounts/${a.id}/reconcile`, { method: "POST", body: { balance_minor: -typed, as_of: asOf } });
+      setOpen(false);
+      setOwedNow("");
+      bump();
+    } catch (e) {
+      setErr(errMsg(e));
+    } finally {
+      setBusy(false);
+    }
+  }
   return (
     <div className="mt-3">
-      <p className="text-xs text-muted">Available credit</p>
-      <p className={`text-2xl font-semibold ${available < 0 ? "text-expense" : ""}`}>{fmt(available)}</p>
-      <div className="mt-2"><Progress value={owed} max={a.credit_limit_minor} label={`${a.name} credit used`} /></div>
-      <p className="mt-1.5 text-xs text-muted">{fmt(owed)} owed of {fmt(a.credit_limit_minor)} limit{available < 0 ? " · over limit" : ""}</p>
+      <div className="flex flex-wrap gap-x-8 gap-y-2">
+        <div>
+          <p className="text-xs text-muted">{inCredit ? "In credit today" : "Owed today"}</p>
+          <p className={`text-2xl font-semibold ${!inCredit && balance < 0 ? "text-expense" : ""}`}>{fmt(Math.abs(balance))}</p>
+        </div>
+        <div>
+          <p className="text-xs text-muted">Available credit</p>
+          <p className={`text-2xl font-semibold ${available < 0 ? "text-expense" : ""}`}>{fmt(available)}</p>
+        </div>
+      </div>
+      <div className="mt-2"><Progress value={Math.max(0, -balance)} max={a.credit_limit_minor} label={`${a.name} credit used`} /></div>
+      <p className="mt-1.5 text-xs text-muted">Limit {fmt(a.credit_limit_minor)}{available < 0 ? " · over limit" : ""}</p>
+      {(inCredit || available > a.credit_limit_minor) && (
+        <p role="status" className="mt-2 rounded-xl bg-warn/10 px-3 py-2 text-xs">
+          The entries here add up to more payments than spending, so money owed before your first entry is missing. Match this card to a statement to fill it in.
+        </p>
+      )}
+      <button type="button" className="mt-1 inline-flex min-h-11 items-center text-xs font-medium text-brand sm:min-h-8" onClick={() => { setErr(null); setOpen(true); }}>
+        Match to my statement
+      </button>
+      <Modal open={open} onClose={() => setOpen(false)} title={`Match ${a.name} to a statement`}>
+        <div className="space-y-4">
+          <p className="text-sm text-muted">Your statement shows an outstanding amount on a date. Enter both and we work out the balance you started with from the entries you have. Every other number then follows from your transactions.</p>
+          <Field label="Outstanding amount">
+            <AmountInput currency={a.currency} value={owedNow} onChange={(e) => setOwedNow(e.target.value)} placeholder={minorDigits(a.currency) === 0 ? "0" : "0.00"} />
+          </Field>
+          <Field label="As of" hint="The statement date, or today if you read it from the card app.">
+            <DateField value={asOf} onChange={setAsOf} />
+          </Field>
+          <ErrorNote message={err} />
+          <Button className="w-full" disabled={busy} onClick={apply}>{busy ? "Saving…" : "Save"}</Button>
+        </div>
+      </Modal>
     </div>
   );
 }
@@ -188,7 +242,7 @@ export default function AccountsPage() {
             {form.type === "credit_card" ? (
               <>
                 <Field label="Credit limit"><AmountInput currency={form.currency} required={!auto} data-missing="Enter the card’s credit limit. You will find it on your statement or in the bank’s app." value={form.limit} onChange={(e) => setForm({ ...form, limit: e.target.value })} placeholder={auto ? "Converted automatically" : minorDigits(form.currency) === 0 ? "0" : "0.00"} /></Field>
-                <Field label="Amount currently owed" hint="Optional. What you already owe on this card today; leave empty if it is paid off."><AmountInput currency={form.currency} value={form.opening} onChange={(e) => setForm({ ...form, opening: e.target.value })} placeholder={auto ? "Converted automatically" : minorDigits(form.currency) === 0 ? "0" : "0.00"} /></Field>
+                <Field label="Owed before your first entry" hint="Optional. What you owed on this card before the earliest transaction you recorded. To match what the card owes today, use Set what this card owes now instead."><AmountInput currency={form.currency} value={form.opening} onChange={(e) => setForm({ ...form, opening: e.target.value })} placeholder={auto ? "Converted automatically" : minorDigits(form.currency) === 0 ? "0" : "0.00"} /></Field>
               </>
             ) : (
               <Field label="Opening balance" hint="Start with - if the account is overdrawn."><AmountInput currency={form.currency} allowNegative value={form.opening} onChange={(e) => setForm({ ...form, opening: e.target.value })} placeholder={auto ? "Converted automatically" : minorDigits(form.currency) === 0 ? "0" : "0.00"} /></Field>
