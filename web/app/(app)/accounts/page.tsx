@@ -6,7 +6,8 @@ import { formatMoney, minorDigits, minorToInput, parseAmount, todayStr } from "@
 import { DateField } from "@/components/date-field";
 import { checkForm } from "@/lib/validate";
 import { useSession } from "@/components/session";
-import { AmountInput, Button, Card, Empty, ErrorNote, Field, Input, Loading, Modal, Money, PageHeader, Progress, Select } from "@/components/ui";
+import { AmountInput, Button, Card, Empty, ErrorNote, Field, Input, Modal, Money, PageHeader, Progress, Select } from "@/components/ui";
+import { CardGridSkeleton } from "@/components/skeletons";
 
 const TYPES = [
   { value: "bank", label: "Bank account" },
@@ -95,12 +96,11 @@ function CardUsage({ a }: { a: Account }) {
 }
 
 export default function AccountsPage() {
-  const { profile, bump } = useSession();
-  const { data, error, loading } = useApi<Account[]>("/accounts");
+  const { profile, bump, notify } = useSession();
+  const { data, error, loading, optimistic } = useApi<Account[]>("/accounts");
   const currencies = useApi<CurrenciesResp>("/fx/currencies");
   const [form, setForm] = useState<{ id?: string; name: string; type: string; currency: string; opening: string; limit: string; origCurrency?: string; origOpening?: string; origLimit?: string; mode: "relabel" | "convert" } | null>(null);
   const [formError, setFormError] = useState<string | null>(null);
-  const [actionError, setActionError] = useState<string | null>(null);
   const [busy, setBusy] = useState(false);
 
   const active = data?.filter((a) => !a.archived) ?? [];
@@ -153,12 +153,10 @@ export default function AccountsPage() {
   }
 
   async function setArchived(a: Account, archived: boolean) {
-    setActionError(null);
     try {
-      await api(`/accounts/${a.id}`, { method: "PATCH", body: { archived } });
-      bump();
+      await optimistic((all) => all.map((x) => (x.id === a.id ? { ...x, archived } : x)), () => api(`/accounts/${a.id}`, { method: "PATCH", body: { archived } }));
     } catch (err) {
-      setActionError(errMsg(err, `Couldn’t ${archived ? "archive" : "restore"} ${a.name}. Try again.`));
+      notify(errMsg(err, `Couldn’t ${archived ? "archive" : "restore"} ${a.name}. Try again.`));
     }
   }
   async function archiveFromForm(id: string) {
@@ -175,15 +173,16 @@ export default function AccountsPage() {
     }
   }
 
+  const openNew = () => { setFormError(null); setForm({ name: "", type: "bank", currency: profile.base_currency, opening: "", limit: "", mode: "relabel" }); };
   const auto = !!form?.id && form.currency !== form.origCurrency && form.mode === "convert";
 
   return (
     <>
-      <PageHeader title="Accounts" action={<Button onClick={() => { setFormError(null); setForm({ name: "", type: "bank", currency: profile.base_currency, opening: "", limit: "", mode: "relabel" }); }}>+ Account</Button>} />
-      <ErrorNote message={error ?? actionError} />
-      {loading && !data && <Loading />}
-      {data && active.length === 0 && <Card><Empty title="Add your first account" hint="A bank account, credit card, or cash wallet. Balances come from your transactions." /></Card>}
-      <div className="grid gap-4 sm:grid-cols-2">
+      <PageHeader title="Accounts" action={<Button onClick={openNew}>+ Account</Button>} />
+      <ErrorNote message={error} />
+      {loading && !data && <CardGridSkeleton />}
+      {data && active.length === 0 && <Card><Empty title="Add your first account" hint="A bank account, credit card, or cash wallet. Balances come from your transactions." action={<Button variant="soft" onClick={openNew}>Add an account</Button>} /></Card>}
+      <div className="grid grid-cols-1 gap-4 sm:grid-cols-2">
         {active.map((a) => (
           <Card key={a.id}>
             <div className="flex items-start justify-between gap-2">
@@ -217,7 +216,7 @@ export default function AccountsPage() {
         {form && (
           <form onSubmit={save} noValidate className="space-y-4">
             <Field label="Name"><Input required data-autofocus maxLength={100} data-missing="Name this account so you can tell it apart later, for example “HDFC Savings” or “Travel Card”." value={form.name} onChange={(e) => setForm({ ...form, name: e.target.value })} placeholder="Everyday checking" /></Field>
-            <div className="grid gap-3 sm:grid-cols-2">
+            <div className="grid grid-cols-1 gap-3 sm:grid-cols-2">
               <Field label="Type"><Select disabled={!!form.id} value={form.type} onChange={(e) => setForm({ ...form, type: e.target.value })}>{TYPES.map((t) => <option key={t.value} value={t.value}>{t.label}</option>)}</Select></Field>
               <Field label="Currency">
                 <Select value={form.currency} onChange={(e) => setForm({ ...form, currency: e.target.value })}>
@@ -242,7 +241,7 @@ export default function AccountsPage() {
             {form.type === "credit_card" ? (
               <>
                 <Field label="Credit limit"><AmountInput currency={form.currency} required={!auto} data-missing="Enter the card’s credit limit. You will find it on your statement or in the bank’s app." value={form.limit} onChange={(e) => setForm({ ...form, limit: e.target.value })} placeholder={auto ? "Converted automatically" : minorDigits(form.currency) === 0 ? "0" : "0.00"} /></Field>
-                <Field label="Owed before your first entry" hint="Optional. What you owed on this card before the earliest transaction you recorded. To match what the card owes today, use Set what this card owes now instead."><AmountInput currency={form.currency} value={form.opening} onChange={(e) => setForm({ ...form, opening: e.target.value })} placeholder={auto ? "Converted automatically" : minorDigits(form.currency) === 0 ? "0" : "0.00"} /></Field>
+                <Field label="Owed before your first entry" hint="Optional. What you owed on this card before the earliest transaction you recorded. To match what the card owes today, use Match to my statement instead."><AmountInput currency={form.currency} value={form.opening} onChange={(e) => setForm({ ...form, opening: e.target.value })} placeholder={auto ? "Converted automatically" : minorDigits(form.currency) === 0 ? "0" : "0.00"} /></Field>
               </>
             ) : (
               <Field label="Opening balance" hint="Start with - if the account is overdrawn."><AmountInput currency={form.currency} allowNegative value={form.opening} onChange={(e) => setForm({ ...form, opening: e.target.value })} placeholder={auto ? "Converted automatically" : minorDigits(form.currency) === 0 ? "0" : "0.00"} /></Field>

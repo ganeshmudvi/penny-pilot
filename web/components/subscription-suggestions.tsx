@@ -9,21 +9,26 @@ import { Button, Card, CardTitle, ErrorNote, Field, Input, Modal, Money } from "
 const EVERY: Record<string, string> = { weekly: "every week", monthly: "every month", yearly: "every year" };
 const cadence = (s: Suggestion) => (s.interval_n === 1 ? EVERY[s.frequency] : s.frequency === "monthly" && s.interval_n === 3 ? "every 3 months" : `every ${s.interval_n} ${s.frequency === "weekly" ? "weeks" : s.frequency}`);
 
+/** Loaded by the page, so it can wait for them and lay everything out once. */
+export const useSuggestions = () => useApi<Suggestion[]>("/recurring/suggestions");
+type SuggestionSource = ReturnType<typeof useSuggestions>;
+
+export function LoadedSubscriptionSuggestions() {
+  return <SubscriptionSuggestions source={useSuggestions()} />;
+}
+
 /** Charges that repeat on a steady rhythm (same payee, or same amount on the same day), offered as subscriptions. */
-export function SubscriptionSuggestions() {
-  const { bump } = useSession();
-  const { data } = useApi<Suggestion[]>("/recurring/suggestions");
+export function SubscriptionSuggestions({ source }: { source: SuggestionSource }) {
+  const { bump, notify } = useSession();
+  const { data, optimistic } = source;
   const [picked, setPicked] = useState<Suggestion | null>(null);
-  const [error, setError] = useState<string | null>(null);
   if (!data || data.length === 0) return null;
 
   async function dismiss(s: Suggestion) {
-    setError(null);
     try {
-      await api("/recurring/suggestions/dismiss", { method: "POST", body: { key: s.key } });
-      bump();
+      await optimistic((all) => all.filter((x) => x.key !== s.key), () => api("/recurring/suggestions/dismiss", { method: "POST", body: { key: s.key } }));
     } catch (e) {
-      setError(errMsg(e, "Couldn’t hide that one. Try again."));
+      notify(errMsg(e, "Couldn’t hide that one. Try again."));
     }
   }
 
@@ -31,7 +36,6 @@ export function SubscriptionSuggestions() {
     <Card className="mb-4">
       <CardTitle>Is this a subscription?</CardTitle>
       <p className="mb-2 text-sm text-muted">These charges keep coming at the same amount on about the same day. Add the ones that are subscriptions to get renewal reminders and see their yearly cost.</p>
-      <ErrorNote message={error} />
       <ul className="divide-y divide-border">
         {data.map((s) => (
           <li key={s.key} className="flex flex-wrap items-center gap-x-3 gap-y-2 py-3">
@@ -41,7 +45,7 @@ export function SubscriptionSuggestions() {
             </div>
             <Money minor={s.amount_minor} currency={s.currency} sign="expense" className="font-semibold" />
             <div className="flex gap-2">
-              <Button variant="soft" onClick={() => { setError(null); setPicked(s); }}>Add subscription</Button>
+              <Button variant="soft" onClick={() => setPicked(s)}>Add subscription</Button>
               <Button variant="ghost" onClick={() => dismiss(s)}>Not one</Button>
             </div>
           </li>
@@ -78,7 +82,7 @@ function AddFromSuggestion({ s, onDone }: { s: Suggestion; onDone: () => void })
   }
 
   return (
-    <form onSubmit={create} noValidate className="grid gap-4">
+    <form onSubmit={create} noValidate className="grid grid-cols-1 gap-4">
       <Field label="Service" hint="Rename it if the bank’s text is hard to read."><Input maxLength={120} value={name} onChange={(e) => setName(e.target.value)} /></Field>
       <p className="rounded-xl bg-surface-2 px-3 py-2 text-sm text-muted">
         <Money minor={s.amount_minor} currency={s.currency} /> {cadence(s)} from {s.account_name}. It starts with the next charge, around {fmtDate(s.next_on)}, and is posted automatically. Earlier charges stay as they are. You can edit the details afterwards.

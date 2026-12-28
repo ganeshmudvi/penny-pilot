@@ -3,7 +3,8 @@ import { useState } from "react";
 import { api } from "@/lib/api";
 import { useApi } from "@/lib/hooks";
 import { checkForm } from "@/lib/validate";
-import { Button, Card, ErrorNote, Field, Input, Loading, Modal, PageHeader } from "@/components/ui";
+import { Button, Card, ErrorNote, Field, Input, Modal, PageHeader, Empty } from "@/components/ui";
+import { CardListSkeleton } from "@/components/skeletons";
 
 interface U {
   id: string; email: string; display_name: string; is_admin: boolean; disabled: boolean; email_verified: boolean;
@@ -30,9 +31,9 @@ export default function People() {
       <PageHeader title="People" action={<Button onClick={() => setAdding(true)}>Add person</Button>} />
       <Input type="search" aria-label="Search people" placeholder="Search by name or email" value={q} onChange={(e) => setQ(e.target.value)} className="mb-3" />
       {list.error && <ErrorNote message={list.error} />}
-      {!list.data ? <Loading /> : (
+      {!list.data ? <CardListSkeleton rows={5} /> : (
         <Card className="!px-2 !py-0">
-          {list.data.items.length === 0 ? <p className="p-4 text-sm text-muted">No one matches that.</p> : (
+          {list.data.items.length === 0 ? <Empty title="No one matches that" hint="Try part of a name or an email address." /> : (
             <ul className="divide-y divide-border">
               {list.data.items.map((u) => (
                 <li key={u.id} className="py-2">
@@ -131,7 +132,7 @@ function Detail({ u, onClose, onChanged, onGone, onSecret }: { u: U | null; onCl
         </dl>
         <ErrorNote message={error} />
         {note && <p className="text-muted">{note}</p>}
-        <div className="grid gap-2 sm:grid-cols-2">
+        <div className="grid grid-cols-1 gap-2 sm:grid-cols-2">
           <Button variant="soft" disabled={busy} onClick={() => patch({ is_admin: !u.is_admin })}>{u.is_admin ? "Remove admin" : "Make admin"}</Button>
           <Button variant="soft" disabled={busy} onClick={() => patch({ disabled: !u.disabled })}>{u.disabled ? "Turn account on" : "Turn account off"}</Button>
           {u.has_password && <Button variant="soft" disabled={busy} onClick={() => act(async () => { const r = await api<{ temporary_password: string }>(`/admin/users/${u.id}/reset-password`, { method: "POST", body: {} }); onSecret(u.display_name, r.temporary_password); })}>Reset password</Button>}

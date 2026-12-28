@@ -3,7 +3,8 @@ import Link from "next/link";
 import { usePathname, useRouter } from "next/navigation";
 import { useEffect, useState } from "react";
 import { ApiError, api, errMsg, type Profile } from "@/lib/api";
-import { Button, ErrorNote, cx, Loading } from "@/components/ui";
+import { CardListSkeleton } from "@/components/skeletons";
+import { Button, ErrorNote, cx } from "@/components/ui";
 import { LogoMark } from "@/components/logo";
 
 const TABS = [
@@ -38,7 +39,7 @@ export default function AdminLayout({ children }: { children: React.ReactNode })
       </main>
     );
   }
-  if (!me) return <Loading />;
+  if (!me) return <main className="mx-auto w-full max-w-5xl px-4 pt-20"><CardListSkeleton rows={6} /></main>;
   const active = (h: string) => (h === "/admin" ? path === "/admin" : path.startsWith(h));
   return (
     <div className="min-h-dvh">

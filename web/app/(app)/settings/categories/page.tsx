@@ -4,7 +4,8 @@ import { useState } from "react";
 import { api, type Category } from "@/lib/api";
 import { useApi } from "@/lib/hooks";
 import { checkForm } from "@/lib/validate";
-import { Button, Card, Empty, ErrorNote, Field, Input, Loading, Modal, PageHeader, Segmented, Select } from "@/components/ui";
+import { Button, Card, Empty, ErrorNote, Field, Input, Modal, PageHeader, Segmented, Select } from "@/components/ui";
+import { CardListSkeleton } from "@/components/skeletons";
 
 type Editing = { id?: string; name: string; parentId: string; children: number };
 
@@ -95,7 +96,7 @@ export default function CategoriesPage() {
           options={[{ value: "expense", label: "Expense" }, { value: "income", label: "Income" }]}
         />
         <ErrorNote message={error} />
-        {loading && !data && <Loading />}
+        {loading && !data && <CardListSkeleton rows={8} />}
         {data && parents.length === 0 && (
           <Card><Empty title={`No ${kind} categories yet`} hint="Add one to start grouping your transactions." /></Card>
         )}

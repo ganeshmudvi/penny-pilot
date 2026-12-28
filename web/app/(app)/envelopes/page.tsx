@@ -5,7 +5,8 @@ import { useApi } from "@/lib/hooks";
 import { parseAmount } from "@/lib/format";
 import { checkForm } from "@/lib/validate";
 import { useSession } from "@/components/session";
-import { AmountInput, Button, Card, ConfirmModal, Empty, ErrorNote, Field, Input, Loading, Modal, Money, PageHeader, Progress, Select } from "@/components/ui";
+import { AmountInput, Button, Card, ConfirmModal, Empty, ErrorNote, Field, Input, Modal, Money, PageHeader, Progress, Select, Figure } from "@/components/ui";
+import { CardGridSkeleton } from "@/components/skeletons";
 
 function NewForm({ onSaved }: { onSaved: () => void }) {
   const { data: cats } = useApi<Category[]>("/categories");
@@ -81,20 +82,17 @@ function MoveForm({ env, all, currency, onSaved }: { env: Envelope; all: Envelop
 }
 
 export default function EnvelopesPage() {
-  const { bump } = useSession();
-  const { data, error, loading } = useApi<EnvelopeOverview>("/envelopes");
+  const { bump, notify } = useSession();
+  const { data, error, loading, optimistic } = useApi<EnvelopeOverview>("/envelopes");
   const [adding, setAdding] = useState(false);
   const [moving, setMoving] = useState<Envelope | null>(null);
   const [deleting, setDeleting] = useState<Envelope | null>(null);
-  const [actionError, setActionError] = useState<string | null>(null);
   const refresh = () => bump();
   async function archive(e: Envelope) {
-    setActionError(null);
     try {
-      await api(`/envelopes/${e.id}`, { method: "PATCH", body: { archived: !e.archived } });
-      refresh();
+      await optimistic((d) => ({ ...d, envelopes: d.envelopes.map((x) => (x.id === e.id ? { ...x, archived: !e.archived } : x)) }), () => api(`/envelopes/${e.id}`, { method: "PATCH", body: { archived: !e.archived } }));
     } catch (err) {
-      setActionError(errMsg(err, `Couldn’t ${e.archived ? "restore" : "archive"} that envelope. Try again.`));
+      notify(errMsg(err, `Couldn’t ${e.archived ? "restore" : "archive"} that envelope. Try again.`));
     }
   }
   async function remove(e: Envelope) {
@@ -107,17 +105,17 @@ export default function EnvelopesPage() {
   return (
     <>
       <PageHeader title="Envelopes" action={<Button onClick={() => setAdding(true)}>+ Envelope</Button>} />
-      <ErrorNote message={error ?? actionError} />
-      {loading && !data && <Loading />}
+      <ErrorNote message={error} />
+      {loading && !data && <CardGridSkeleton n={2} tall lead />}
       {data && (
         <>
           <Card className="mb-4">
             <p className="text-sm text-muted">Left to assign from this month’s income</p>
-            <p className={`mt-1 text-3xl font-semibold ${data.to_assign_minor < 0 ? "text-expense" : ""}`}><Money minor={data.to_assign_minor} currency={cur} /></p>
+            <Figure className={data.to_assign_minor < 0 ? "text-expense" : ""}><Money minor={data.to_assign_minor} currency={cur} /></Figure>
             <p className="mt-1 text-xs text-muted">Income this month <Money minor={data.income_this_month_minor} currency={cur} /> · moved into envelopes <Money minor={data.assigned_this_month_minor} currency={cur} />. Give every bit of it a job, then spend from the envelope.</p>
           </Card>
           {active.length === 0 && <Card><Empty title="No envelopes yet" hint="Create one per purpose, like Groceries or Rent, and move income into it." action={<Button variant="soft" onClick={() => setAdding(true)}>Create an envelope</Button>} /></Card>}
-          <div className="grid gap-4 md:grid-cols-2">
+          <div className="grid grid-cols-1 gap-4 md:grid-cols-2">
             {active.map((e) => (
               <Card key={e.id}>
                 <h2 className="truncate font-semibold">{e.name}</h2>

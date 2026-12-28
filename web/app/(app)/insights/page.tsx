@@ -4,8 +4,9 @@ import { useState } from "react";
 import type { Anomaly, Compare, Insight } from "@/lib/api";
 import { AiCard } from "@/components/ai-card";
 import { ReportsCard } from "@/components/reports-card";
-import { useApi } from "@/lib/hooks";
-import { Card, CardTitle, Empty, ErrorNote, Field, Loading, Money, PageHeader, Segmented, Select } from "@/components/ui";
+import { useAllLoaded, useApi } from "@/lib/hooks";
+import { Card, CardTitle, Empty, ErrorNote, Field, Money, PageHeader, Segmented, Select } from "@/components/ui";
+import { CardGridSkeleton, ListSkeleton } from "@/components/skeletons";
 
 const TONE: Record<Insight["tone"], string> = {
   watch: "border-warn/40 bg-warn/10",
@@ -32,13 +33,14 @@ export default function InsightsPage() {
   const anomalies = useApi<Anomaly[]>("/insights/anomalies");
   const cmp = useApi<Compare>(`/insights/compare?month=${month}&against=${against}`);
   const c = cmp.data;
+  const ready = useAllLoaded(feed, anomalies, cmp);
   const diff = (a: number, b: number) => (b > 0 ? Math.round(((a - b) / b) * 100) : null);
 
   return (
     <>
       <PageHeader title="Insights" />
       <ErrorNote message={feed.error} />
-      {(anomalies.data?.length ?? 0) > 0 && (
+      {ready && (anomalies.data?.length ?? 0) > 0 && (
         <Card className="mb-4 border-warn/40">
           <CardTitle>Worth a second look</CardTitle>
           <ul className="divide-y divide-border text-sm">
@@ -52,12 +54,12 @@ export default function InsightsPage() {
           </ul>
         </Card>
       )}
-      {feed.loading && !feed.data && <Loading />}
-      {feed.data && (
+      {!ready && <CardGridSkeleton n={6} />}
+      {ready && feed.data && (
         feed.data.items.length === 0 ? (
           <Card><Empty title="Nothing unusual right now" hint="Insights appear as you log more spending: categories running high, big one-off charges, budgets burning fast." /></Card>
         ) : (
-          <ul className="grid gap-3 md:grid-cols-2">
+          <ul className="grid grid-cols-1 gap-3 md:grid-cols-2">
             {feed.data.items.map((i) => (
               <li key={i.id} className={`rounded-2xl border p-4 ${TONE[i.tone]}`}>
                 <p className="font-semibold">{i.title}</p>
@@ -69,16 +71,17 @@ export default function InsightsPage() {
         )
       )}
 
-      <Card className="mt-6">
+      {ready && <><Card className="mt-6">
         <CardTitle>Compare months</CardTitle>
-        <div className="mb-3 grid gap-3 sm:grid-cols-2">
+        <div className="mb-3 grid grid-cols-1 gap-3 sm:grid-cols-2">
           <Field label="Month"><Select value={month} onChange={(e) => setMonth(e.target.value)}>{months.map((m) => <option key={m.value} value={m.value}>{m.label}</option>)}</Select></Field>
           <Field group label="Against"><Segmented label="Compare against" value={against} onChange={setAgainst} options={[{ value: "prev", label: "Month before" }, { value: "year", label: "Same month last year" }]} /></Field>
         </div>
         <ErrorNote message={cmp.error} />
+        {cmp.loading && !c && <ListSkeleton rows={6} />}
         {c && (
           <>
-            <div className="mb-4 grid gap-3 sm:grid-cols-2">
+            <div className="mb-4 grid grid-cols-1 gap-3 sm:grid-cols-2">
               {([["Spent", "expense_minor"], ["Earned", "income_minor"]] as const).map(([name, key]) => {
                 const pct = diff(c.current[key], c.previous[key]);
                 return (
@@ -93,14 +96,14 @@ export default function InsightsPage() {
             {c.categories.length === 0 ? <Empty title="No spending in either month" /> : (
               <div className="overflow-x-auto">
                 <table className="w-full text-sm">
-                  <thead><tr className="text-left text-xs text-muted"><th className="py-2 font-medium">Category</th><th className="py-2 text-right font-medium">{c.current.label}</th><th className="py-2 text-right font-medium">{c.previous.label}</th><th className="py-2 text-right font-medium">Change</th></tr></thead>
+                  <thead><tr className="text-left text-xs text-muted"><th className="py-2 font-medium">Category</th><th className="py-2 pl-4 text-right font-medium">{c.current.label}</th><th className="hidden py-2 pl-4 text-right font-medium sm:table-cell">{c.previous.label}</th><th className="py-2 pl-4 text-right font-medium">Change</th></tr></thead>
                   <tbody className="divide-y divide-border">
                     {c.categories.map((r) => (
                       <tr key={r.category_id ?? "none"}>
-                        <td className="py-2">{r.category}</td>
-                        <td className="py-2 text-right"><Money minor={r.current_minor} currency={c.currency} /></td>
-                        <td className="py-2 text-right text-muted"><Money minor={r.previous_minor} currency={c.currency} /></td>
-                        <td className={`py-2 text-right ${r.delta_minor > 0 ? "text-expense" : r.delta_minor < 0 ? "text-income" : "text-muted"}`}>{r.delta_minor > 0 ? "+" : ""}<Money minor={r.delta_minor} currency={c.currency} />{r.delta_pct !== null && <span className="text-xs"> ({r.delta_pct > 0 ? "+" : ""}{r.delta_pct}%)</span>}</td>
+                        <td className="py-2">{r.category}<span className="block text-xs text-muted sm:hidden">{c.previous.label}: <Money minor={r.previous_minor} currency={c.currency} /></span></td>
+                        <td className="py-2 pl-4 text-right"><Money minor={r.current_minor} currency={c.currency} /></td>
+                        <td className="hidden py-2 pl-4 text-right text-muted sm:table-cell"><Money minor={r.previous_minor} currency={c.currency} /></td>
+                        <td className={`py-2 pl-4 text-right ${r.delta_minor > 0 ? "text-expense" : r.delta_minor < 0 ? "text-income" : "text-muted"}`}><span className="whitespace-nowrap">{r.delta_minor > 0 ? "+" : ""}<Money minor={r.delta_minor} currency={c.currency} /></span>{r.delta_pct !== null && <span className="block text-xs sm:inline"> ({r.delta_pct > 0 ? "+" : ""}{r.delta_pct}%)</span>}</td>
                       </tr>
                     ))}
                   </tbody>
@@ -111,7 +114,7 @@ export default function InsightsPage() {
         )}
       </Card>
       <ReportsCard />
-      <AiCard />
+      <AiCard /></>}
     </>
   );
 }

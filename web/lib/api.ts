@@ -112,6 +112,8 @@ export interface Txn {
   counterpart_account_id: string | null; counterpart_account_name: string | null;
   recurring_rule_id: string | null; tags: string[];
   split_category_ids: string[]; split_category_names: string[]; split_amounts: number[];
+  /** Money credited to a credit card: a refund reduces spending; a payment isn't linked to the account it came from yet. */
+  card_credit: "refund" | "payment" | null;
 }
 export interface TxnList { items: Txn[]; next_cursor: string | null }
 export interface Budget {
@@ -120,7 +122,7 @@ export interface Budget {
   recurring_spent_minor: number; upcoming_committed_minor: number;
 }
 export interface Dashboard {
-  net_balance_minor: number; income_minor: number; expense_minor: number;
+  net_balance_minor: number; income_minor: number; expense_minor: number; refunds_minor: number;
   by_category: { category_id: string | null; name: string; total_minor: number }[];
   series: { bucket: string; income_minor: number; expense_minor: number }[];
   series_unit: "day" | "month";

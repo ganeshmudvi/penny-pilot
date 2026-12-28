@@ -7,7 +7,8 @@ import { fmtDate, formatMoney, minorDigits, minorToInput, parseAmount, todayStr 
 import { checkForm } from "@/lib/validate";
 import { useSession } from "@/components/session";
 import { DateField } from "@/components/date-field";
-import { AmountInput, Button, Card, CardTitle, ConfirmModal, Empty, ErrorNote, Field, Input, Loading, Modal, Money, PageHeader, Select } from "@/components/ui";
+import { AmountInput, Button, Card, CardTitle, ConfirmModal, Empty, ErrorNote, Field, Input, Modal, Money, PageHeader, Select, Figure } from "@/components/ui";
+import { ListSkeleton, StatsSkeleton } from "@/components/skeletons";
 
 const CLASS_LABEL: Record<string, string> = {
   bank: "Bank accounts", cash: "Cash", wallet: "Wallets", savings: "Savings", credit_card: "Credit cards",
@@ -52,7 +53,7 @@ function HoldingForm({ holding, onSaved }: { holding?: Holding; onSaved: () => v
       {!holding && (
         <>
           <Field label="Name"><Input required data-missing="Give it a name you will recognise, such as “Flat in Pune” or “HDFC FD”." maxLength={80} value={name} onChange={(e) => setName(e.target.value)} /></Field>
-          <div className="grid gap-3 sm:grid-cols-2">
+          <div className="grid grid-cols-1 gap-3 sm:grid-cols-2">
             <Field label="Type"><Select value={cls} onChange={(e) => setCls(e.target.value)}>{HOLDING_CLASSES.map((c) => <option key={c} value={c}>{CLASS_LABEL[c]}</option>)}</Select></Field>
             <Field label="Currency"><Select value={currency} onChange={(e) => setCurrency(e.target.value)}>{(cur?.items ?? [{ code: currency }]).map((c) => <option key={c.code} value={c.code}>{c.code}</option>)}</Select></Field>
           </div>
@@ -125,16 +126,15 @@ function TrackForm({ holding, current, stockOk, onSaved }: { holding: Holding; c
 }
 
 export default function NetWorthPage() {
-  const { profile, bump } = useSession();
+  const { profile, bump, notify } = useSession();
   const { data, error, loading } = useApi<NetWorth>("/networth");
-  const { data: holdings } = useApi<Holding[]>("/holdings");
+  const { data: holdings, loading: holdingsLoading, error: holdingsError, optimistic } = useApi<Holding[]>("/holdings");
   const [editing, setEditing] = useState<Holding | "new" | null>(null);
   const [tracking, setTracking] = useState<Holding | null>(null);
   const { data: tracks } = useApi<Tracking[]>("/holdings/tracking");
   const { data: market } = useApi<{ stock: boolean }>("/market/status");
   const [pricing, setPricing] = useState<string | null>(null);
   const [deleting, setDeleting] = useState<Holding | null>(null);
-  const [actionError, setActionError] = useState<string | null>(null);
   const trackOf = (id: string) => tracks?.find((t) => t.holding_id === id);
   async function refreshPrices() {
     setPricing("Fetching prices…");
@@ -153,12 +153,10 @@ export default function NetWorthPage() {
     refresh();
   }
   async function archive(h: Holding) {
-    setActionError(null);
     try {
-      await api(`/holdings/${h.id}`, { method: "PATCH", body: { archived: !h.archived } });
-      refresh();
+      await optimistic((all) => all.map((x) => (x.id === h.id ? { ...x, archived: !h.archived } : x)), () => api(`/holdings/${h.id}`, { method: "PATCH", body: { archived: !h.archived } }));
     } catch (e) {
-      setActionError(errMsg(e, `Couldn’t ${h.archived ? "restore" : "archive"} ${h.name}. Try again.`));
+      notify(errMsg(e, `Couldn’t ${h.archived ? "restore" : "archive"} ${h.name}. Try again.`));
     }
   }
 
@@ -175,17 +173,17 @@ export default function NetWorthPage() {
   return (
     <>
       <PageHeader title="Net worth" action={<Button onClick={() => setEditing("new")}>+ Asset or loan</Button>} />
-      <ErrorNote message={error ?? actionError} />
-      {loading && !data && <Loading />}
+      <ErrorNote message={error ?? holdingsError} />
+      {loading && !data && <StatsSkeleton n={3} chart rows={3} />}
       {data && (
         <>
-          <div className="mb-4 grid gap-4 sm:grid-cols-3">
-            <Card><p className="text-sm text-muted">Net worth</p><p className="mt-1 text-3xl font-semibold"><Money minor={data.net_minor} currency={cur} /></p></Card>
-            <Card><p className="text-sm text-muted">Assets</p><p className="mt-1 text-2xl font-semibold text-income"><Money minor={data.assets_minor} currency={cur} /></p></Card>
-            <Card><p className="text-sm text-muted">Liabilities</p><p className="mt-1 text-2xl font-semibold text-expense"><Money minor={data.liabilities_minor} currency={cur} /></p></Card>
+          <div className="mb-4 grid grid-cols-1 gap-4 sm:grid-cols-3">
+            <Card><p className="text-sm text-muted">Net worth</p><Figure><Money minor={data.net_minor} currency={cur} /></Figure></Card>
+            <Card><p className="text-sm text-muted">Assets</p><Figure size="md" className="text-income"><Money minor={data.assets_minor} currency={cur} /></Figure></Card>
+            <Card><p className="text-sm text-muted">Liabilities</p><Figure size="md" className="text-expense"><Money minor={data.liabilities_minor} currency={cur} /></Figure></Card>
           </div>
           {data.unconverted > 0 && <p className="mb-4 rounded-xl bg-warn/10 px-3 py-2 text-sm text-warn">{data.unconverted} item{data.unconverted > 1 ? "s" : ""} couldn’t be converted to {cur} because no exchange rate is stored yet, so the totals leave them out.</p>}
-          <div className="grid gap-4 lg:grid-cols-5">
+          <div className="grid grid-cols-1 gap-4 lg:grid-cols-5">
             <Card className="lg:col-span-3">
               <CardTitle>Last 12 months</CardTitle>
               {!hasTrend ? (
@@ -222,7 +220,7 @@ export default function NetWorthPage() {
               {(tracks?.length ?? 0) > 0 && <Button variant="soft" onClick={refreshPrices}>Refresh prices</Button>}
             </div>
             {pricing && <p role="status" className="mb-2 text-sm text-muted">{pricing}</p>}
-            {list.length === 0 ? (
+            {!holdings ? (holdingsLoading && <ListSkeleton rows={3} />) : list.length === 0 ? (
               <Empty title="Property, gold, deposits, loans…" hint="Things that aren’t an account. Enter a value now and refresh it whenever you like; the history is kept." action={<Button variant="soft" onClick={() => setEditing("new")}>Add one</Button>} />
             ) : (
               <ul className="divide-y divide-border">

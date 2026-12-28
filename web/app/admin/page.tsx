@@ -1,6 +1,7 @@
 "use client";
 import { useApi } from "@/lib/hooks";
-import { Card, CardTitle, ErrorNote, Loading, PageHeader } from "@/components/ui";
+import { Card, CardTitle, ErrorNote, PageHeader } from "@/components/ui";
+import { StatsSkeleton } from "@/components/skeletons";
 
 interface Overview {
   users_total: number; users_active_30d: number; users_new_7d: number; admins: number; disabled: number;
@@ -26,7 +27,7 @@ function uptime(s: number) {
 export default function AdminOverview() {
   const o = useApi<Overview>("/admin/overview");
   if (o.error) return <ErrorNote message={o.error} />;
-  if (!o.data) return <Loading />;
+  if (!o.data) return <StatsSkeleton n={3} rows={4} />;
   const d = o.data;
   return (
     <>

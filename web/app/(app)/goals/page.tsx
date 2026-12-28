@@ -6,7 +6,8 @@ import { fmtDate, formatMoney, parseAmount, todayStr } from "@/lib/format";
 import { checkForm } from "@/lib/validate";
 import { useSession } from "@/components/session";
 import { DateField } from "@/components/date-field";
-import { AmountInput, Button, Card, ConfirmModal, Empty, ErrorNote, Field, Input, Loading, Modal, Money, PageHeader, Progress, Select } from "@/components/ui";
+import { AmountInput, Button, Card, ConfirmModal, Empty, ErrorNote, Field, Input, Modal, Money, PageHeader, Progress, Select } from "@/components/ui";
+import { CardGridSkeleton } from "@/components/skeletons";
 
 const STATUS: Record<Goal["status"], { text: string; cls: string }> = {
   reached: { text: "Reached", cls: "bg-income/15 text-income" },
@@ -109,12 +110,11 @@ function ContributeForm({ goal, onSaved }: { goal: Goal; onSaved: () => void }) 
 }
 
 export default function GoalsPage() {
-  const { bump, profile } = useSession();
-  const { data, error, loading } = useApi<Goal[]>("/goals");
+  const { bump, profile, notify } = useSession();
+  const { data, error, loading, optimistic } = useApi<Goal[]>("/goals");
   const [adding, setAdding] = useState(false);
   const [contrib, setContrib] = useState<Goal | null>(null);
   const [deleting, setDeleting] = useState<Goal | null>(null);
-  const [actionError, setActionError] = useState<string | null>(null);
 
   const refresh = () => bump();
   async function remove(g: Goal) {
@@ -122,12 +122,10 @@ export default function GoalsPage() {
     refresh();
   }
   async function archive(g: Goal) {
-    setActionError(null);
     try {
-      await api(`/goals/${g.id}`, { method: "PATCH", body: { archived: !g.archived } });
-      refresh();
+      await optimistic((all) => all.map((x) => (x.id === g.id ? { ...x, archived: !g.archived } : x)), () => api(`/goals/${g.id}`, { method: "PATCH", body: { archived: !g.archived } }));
     } catch (e) {
-      setActionError(errMsg(e, `Couldn’t ${g.archived ? "restore" : "archive"} that goal. Try again.`));
+      notify(errMsg(e, `Couldn’t ${g.archived ? "restore" : "archive"} that goal. Try again.`));
     }
   }
   const active = (data ?? []).filter((g) => !g.archived);
@@ -136,10 +134,10 @@ export default function GoalsPage() {
   return (
     <>
       <PageHeader title="Goals" action={<Button onClick={() => setAdding(true)}>+ Goal</Button>} />
-      <ErrorNote message={error ?? actionError} />
-      {loading && !data && <Loading />}
-      {data && active.length === 0 && <Card><Empty title="No goals yet" hint="A trip, an emergency fund, a new laptop. Set a target and watch it fill." action={<Button variant="soft" onClick={() => setAdding(true)}>Set your first goal</Button>} /></Card>}
-      <div className="grid gap-4 md:grid-cols-2">
+      <ErrorNote message={error} />
+      {loading && !data && <CardGridSkeleton n={2} tall />}
+      {data && active.length === 0 && <Card className={done.length > 0 ? "mb-4" : ""}><Empty title="No goals yet" hint="A trip, an emergency fund, a new laptop. Set a target and watch it fill." action={<Button variant="soft" onClick={() => setAdding(true)}>Set your first goal</Button>} /></Card>}
+      <div className="grid grid-cols-1 gap-4 md:grid-cols-2">
         {active.map((g) => (
           <Card key={g.id}>
             <div className="flex items-start justify-between gap-2">

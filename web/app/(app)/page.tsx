@@ -6,12 +6,13 @@ import { useMemo, useState } from "react";
 import { Bar, BarChart, CartesianGrid, Cell, Legend, Pie, PieChart, ResponsiveContainer, Tooltip, XAxis, YAxis } from "recharts";
 import type { Dashboard, Txn } from "@/lib/api";
 import { useApi } from "@/lib/hooks";
-import { PALETTE } from "@/lib/chart";
+import { compactNumber, PALETTE } from "@/lib/chart";
 import { addDays, fmtDate, formatMoney, minorDigits, monthEnd, monthStart, todayStr } from "@/lib/format";
 import { useSession } from "@/components/session";
-import { Card, CardTitle, cardLinkCls, Empty, ErrorNote, Loading, Modal, Money, PageHeader, Progress, Select } from "@/components/ui";
+import { Button, Card, CardTitle, cardLinkCls, Empty, ErrorNote, Modal, Money, PageHeader, Progress, Select, Figure } from "@/components/ui";
 import { TxnRow } from "@/components/txn-row";
 import { TxnForm } from "@/components/txn-form";
+import { DashboardSkeleton } from "@/components/skeletons";
 
 
 type Period = "this_month" | "last_month" | "30d" | "90d" | "ytd" | "custom";
@@ -32,7 +33,7 @@ function rangeFor(p: Period, custom: { from: string; to: string }) {
 }
 
 export default function DashboardPage() {
-  const { profile, bump } = useSession();
+  const { profile, bump, openAdd } = useSession();
   const [period, setPeriod] = useState<Period>("this_month");
   const [custom, setCustom] = useState({ from: addDays(todayStr(), -29), to: todayStr() });
   const [editing, setEditing] = useState<Txn | null>(null);
@@ -54,7 +55,9 @@ export default function DashboardPage() {
       })),
     [data, digits],
   );
-  const pie = (data?.by_category ?? []).map((c) => ({ id: c.category_id, name: c.name, value: c.total_minor / 10 ** digits }));
+  // Categories where refunds outweigh spending can't be a slice; they are listed below the others.
+  const givenBack = (data?.by_category ?? []).filter((c) => c.total_minor < 0);
+  const pie = (data?.by_category ?? []).filter((c) => c.total_minor > 0).map((c) => ({ id: c.category_id, name: c.name, value: c.total_minor / 10 ** digits }));
   const topPie =
     pie.length > 8
       ? [...pie.slice(0, 8), { id: null, name: "Other", value: pie.slice(8).reduce((a, b) => a + b.value, 0) }]
@@ -84,6 +87,8 @@ export default function DashboardPage() {
     cursor: { fill: "var(--surface-2)", fillOpacity: 0.7, stroke: "none" },
   } as const;
   const fmt = (v: number) => formatMoney(Math.round(v * 10 ** digits), cur, profile.locale);
+  // Whole units in the middle of the ring, where there is little room; exact amounts are in the list beside it.
+  const center = new Intl.NumberFormat(profile.locale, { style: "currency", currency: cur, maximumFractionDigits: 0 }).format(hover === null ? (data?.expense_minor ?? 0) / 10 ** digits : (topPie[hover]?.value ?? 0));
 
   return (
     <>
@@ -114,35 +119,36 @@ export default function DashboardPage() {
         </p>
       )}
       <ErrorNote message={error} />
-      {valid && loading && !data && <Loading />}
+      {valid && loading && !data && <DashboardSkeleton />}
       {valid && data && (
-        <div className="grid gap-4 lg:grid-cols-6">
-          <div className="grid gap-4 sm:grid-cols-3 lg:col-span-6">
+        <div className="grid grid-cols-1 gap-4 lg:grid-cols-6">
+          <div className="grid grid-cols-1 gap-4 sm:grid-cols-3 lg:col-span-6">
             <Card>
               <p className="text-sm text-muted">Net balance</p>
-              <p className="mt-1 text-3xl font-semibold"><Money minor={data.net_balance_minor} /></p>
-              <p className="mt-1 text-xs text-muted">Across your {cur} accounts</p>
+              <Figure><Money minor={data.net_balance_minor} /></Figure>
+              <p className="mt-1 text-xs text-muted">Across all your accounts, in {cur}</p>
             </Card>
             <Card>
               <p className="text-sm text-muted">Income</p>
-              <p className="mt-1 text-3xl font-semibold text-income"><Money minor={data.income_minor} /></p>
+              <Figure className="text-income"><Money minor={data.income_minor} /></Figure>
             </Card>
             <Card>
               <p className="text-sm text-muted">Expenses</p>
-              <p className="mt-1 text-3xl font-semibold text-expense"><Money minor={data.expense_minor} /></p>
+              <Figure className="text-expense"><Money minor={data.expense_minor} /></Figure>
               <p className="mt-1 text-xs text-muted">
                 Net {data.income_minor - data.expense_minor >= 0 ? "saved" : "overspent"}{" "}
                 <Money minor={Math.abs(data.income_minor - data.expense_minor)} />
               </p>
+              {data.refunds_minor > 0 && <p className="mt-1 text-xs text-muted">After <Money minor={data.refunds_minor} /> refunded to your cards</p>}
             </Card>
           </div>
 
           <Card className="lg:col-span-3">
             <CardTitle>Spending by category</CardTitle>
-            {topPie.length === 0 ? (
+            {topPie.length === 0 && givenBack.length === 0 ? (
               <Empty title="No spending in this period" hint="Add an expense to see where your money goes." />
             ) : (
-              <div className="grid items-center gap-3 sm:grid-cols-2">
+              <div className="grid grid-cols-1 items-center gap-3 sm:grid-cols-2 lg:grid-cols-1 xl:grid-cols-2">
                 <div className="relative h-48 min-w-0">
                   <ResponsiveContainer width="100%" height="100%">
                     <PieChart accessibilityLayer={false}>
@@ -174,7 +180,7 @@ export default function DashboardPage() {
                   <div className="pointer-events-none absolute inset-0 grid place-items-center text-center">
                     <div className="max-w-[45%]">
                       <p className="truncate text-xs text-muted">{hover === null ? "Total spent" : topPie[hover]?.name}</p>
-                      <p className="tabular text-lg font-semibold leading-tight">{fmt(hover === null ? pieTotal : (topPie[hover]?.value ?? 0))}</p>
+                      <p className={`tabular font-semibold leading-tight ${center.length > 9 ? "text-sm" : "text-lg"}`}>{center}</p>
                       {hover !== null && pieTotal > 0 && (
                         <p className="text-xs text-muted">{Math.round(((topPie[hover]?.value ?? 0) / pieTotal) * 100)}%</p>
                       )}
@@ -201,6 +207,13 @@ export default function DashboardPage() {
                       </button>
                     </li>
                   ))}
+                  {givenBack.map((c) => (
+                    <li key={c.category_id ?? "back"} className="flex min-h-11 items-center gap-2 px-2 sm:min-h-9">
+                      <span aria-hidden className="size-3 shrink-0" />
+                      <span className="min-w-0 flex-1 truncate">{c.name}<span className="sr-only"> refunded</span></span>
+                      <span className="tabular text-income"><Money minor={c.total_minor} /></span>
+                    </li>
+                  ))}
                 </ul>
               </div>
             )}
@@ -209,14 +222,14 @@ export default function DashboardPage() {
           <Card className="lg:col-span-3">
             <CardTitle>Income vs. expense</CardTitle>
             {series.length === 0 ? (
-              <Empty title="Nothing to chart yet" />
+              <Empty title="Nothing to chart yet" hint="Income and spending in this period appear here day by day." />
             ) : (
               <div className="h-56 min-w-0" role="group" aria-label="Income versus expense over time. Click a bar to see its transactions.">
                 <ResponsiveContainer width="100%" height="100%">
                   <BarChart data={series} accessibilityLayer={false}>
                     <CartesianGrid strokeDasharray="3 3" vertical={false} stroke="var(--border)" />
                     <XAxis dataKey="label" tick={{ fontSize: 11, fill: "var(--muted)" }} tickLine={false} axisLine={false} minTickGap={16} />
-                    <YAxis tick={{ fontSize: 11, fill: "var(--muted)" }} tickLine={false} axisLine={false} width={48} />
+                    <YAxis tick={{ fontSize: 11, fill: "var(--muted)" }} tickLine={false} axisLine={false} width={48} tickFormatter={(v: number) => compactNumber(v, profile.locale)} />
                     <Tooltip formatter={(v) => fmt(Number(v))} {...tooltipProps} />
                     <Legend />
                     <Bar dataKey="Income" fill="#10b981" radius={[4, 4, 0, 0]} cursor="pointer" isAnimationActive={false} onClick={(d) => drillBar((d as unknown as { bucket: string }).bucket, "income")} />
@@ -261,7 +274,7 @@ export default function DashboardPage() {
           <Card className="lg:col-span-3">
             <CardTitle action={<Link href="/transactions" className={cardLinkCls}>See all</Link>}>Recent transactions</CardTitle>
             {data.recent.length === 0 ? (
-              <Empty title="No transactions yet" hint="Tap + to add your first one." />
+              <Empty title="No transactions yet" hint="Your latest entries show up here." action={<Button variant="soft" onClick={openAdd}>Add a transaction</Button>} />
             ) : (
               <ul>{data.recent.map((t) => <TxnRow key={t.id} t={t} onClick={() => setEditing(t)} />)}</ul>
             )}

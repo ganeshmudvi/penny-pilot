@@ -6,9 +6,10 @@ import { api, errMsg, type Account, type Category, type Txn, type TxnList } from
 import { useApi } from "@/lib/hooks";
 import { fmtDate } from "@/lib/format";
 import { useSession } from "@/components/session";
-import { Button, Card, Empty, ErrorNote, Input, Loading, Modal, PageHeader, Select } from "@/components/ui";
+import { Button, Card, Empty, ErrorNote, Input, Modal, PageHeader, Select } from "@/components/ui";
 import { TxnRow } from "@/components/txn-row";
 import { TxnForm } from "@/components/txn-form";
+import { CardListSkeleton, ListSkeleton } from "@/components/skeletons";
 
 interface Filters { q: string; account_id: string; category_id: string; kind: string; from: string; to: string; tag: string }
 const EMPTY: Filters = { q: "", account_id: "", category_id: "", kind: "", from: "", to: "", tag: "" };
@@ -24,14 +25,14 @@ function filtersFrom(p: URLSearchParams): Filters {
 
 export default function TransactionsPage() {
   return (
-    <Suspense fallback={<Loading />}>
+    <Suspense fallback={<CardListSkeleton rows={8} />}>
       <Transactions />
     </Suspense>
   );
 }
 
 function Transactions() {
-  const { refreshKey, bump } = useSession();
+  const { refreshKey, bump, notify, openAdd } = useSession();
   const accounts = useApi<Account[]>("/accounts");
   const categories = useApi<Category[]>("/categories");
   const params = useSearchParams();
@@ -45,7 +46,8 @@ function Transactions() {
   const [editing, setEditing] = useState<Txn | null>(null);
   const [confirmDelete, setConfirmDelete] = useState(false);
   const [offering, setOffering] = useState(false);
-  const [deleteError, setDeleteError] = useState<string | null>(null);
+  // Deleted here and already gone from the list, before the server has confirmed it.
+  const [removed, setRemoved] = useState<Set<string>>(new Set());
 
   useEffect(() => {
     const t = setTimeout(() => setDebounced(filters), 250);
@@ -105,9 +107,9 @@ function Transactions() {
 
   const grouped = useMemo(() => {
     const m = new Map<string, Txn[]>();
-    items.forEach((t) => m.set(t.occurred_on, [...(m.get(t.occurred_on) ?? []), t]));
+    items.filter((t) => !removed.has(t.id)).forEach((t) => m.set(t.occurred_on, [...(m.get(t.occurred_on) ?? []), t]));
     return [...m.entries()];
-  }, [items]);
+  }, [items, removed]);
 
   const set = (k: keyof Filters) => (e: React.ChangeEvent<HTMLInputElement | HTMLSelectElement>) => setFilters({ ...filters, [k]: e.target.value });
   const setFilter = (k: keyof Filters, v: string) => setFilters((f) => ({ ...f, [k]: v }));
@@ -115,14 +117,16 @@ function Transactions() {
 
   async function remove() {
     if (!editing) return;
-    setDeleteError(null);
+    const t = editing;
+    setEditing(null);
+    setConfirmDelete(false);
+    setRemoved((s) => new Set(s).add(t.id));
     try {
-      await api(`/transactions/${editing.id}`, { method: "DELETE" });
-      setEditing(null);
-      setConfirmDelete(false);
+      await api(`/transactions/${t.id}`, { method: "DELETE" });
       bump();
     } catch (e) {
-      setDeleteError(errMsg(e, "Couldn’t delete that transaction. Try again."));
+      setRemoved((s) => { const n = new Set(s); n.delete(t.id); return n; });
+      notify(`${t.payee || "That transaction"} is back in the list. ${errMsg(e, "It couldn’t be deleted. Try again.")}`);
     }
   }
 
@@ -130,7 +134,7 @@ function Transactions() {
     <>
       <PageHeader title="Transactions" />
       <Card className="mb-4">
-        <div className="grid gap-2 sm:grid-cols-2 lg:grid-cols-4">
+        <div className="grid grid-cols-1 gap-2 sm:grid-cols-2 lg:grid-cols-4">
           <Input type="search" aria-label="Search payee or note" placeholder="Search payee or note" value={filters.q} onChange={set("q")} className="sm:col-span-2" />
           <Select aria-label="Account" value={filters.account_id} onChange={set("account_id")}>
             <option value="">All accounts</option>
@@ -154,8 +158,8 @@ function Transactions() {
       </Card>
       <ErrorNote message={error} />
       <Card>
-        {items.length === 0 && !loading ? (
-          <Empty title={active ? "No matching transactions" : "No transactions yet"} hint={active ? "Try changing or clearing the filters." : "Tap + to add your first transaction."} />
+        {grouped.length === 0 && !loading ? (
+          <Empty title={active ? "No matching transactions" : "No transactions yet"} hint={active ? "Try changing or clearing the filters." : "Record something you bought, or import a statement from your bank."} action={active ? <Button variant="soft" onClick={() => setFilters(EMPTY)}>Clear filters</Button> : <Button variant="soft" onClick={openAdd}>Add a transaction</Button>} />
         ) : (
           <div className="space-y-4">
             {grouped.map(([date, rows]) => (
@@ -166,16 +170,15 @@ function Transactions() {
             ))}
           </div>
         )}
-        {loading && <p role="status" className="py-4 text-center text-sm text-muted">Loading…</p>}
+        {loading && (items.length === 0 || cursor) && <ListSkeleton rows={items.length === 0 ? 8 : 2} icon />}
         {cursor && !loading && <Button variant="soft" className="mt-4 w-full" onClick={() => load(true, cursor)}>Load more</Button>}
       </Card>
 
-      <Modal open={!!editing} onClose={() => { setEditing(null); setOffering(false); setConfirmDelete(false); setDeleteError(null); }} title="Edit transaction">
+      <Modal open={!!editing} onClose={() => { setEditing(null); setOffering(false); setConfirmDelete(false); }} title="Edit transaction">
         {editing && (
           <>
             <TxnForm initial={editing} onSaved={() => { setEditing(null); setOffering(false); bump(); }} onOffer={setOffering} />
             {!offering && <div className="mt-3 space-y-2 border-t border-border pt-3">
-              <ErrorNote message={deleteError} />
               {confirmDelete ? (
                 <div className="flex items-center gap-2">
                   <span className="flex-1 text-sm">Delete this transaction?</span>

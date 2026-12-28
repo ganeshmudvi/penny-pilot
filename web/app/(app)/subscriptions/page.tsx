@@ -1,17 +1,21 @@
 "use client";
 import { useState } from "react";
 import { api, type Subscription, type SubsResp } from "@/lib/api";
-import { useApi } from "@/lib/hooks";
+import { useAllLoaded, useApi } from "@/lib/hooks";
 import { fmtDate, httpUrl, todayStr } from "@/lib/format";
 import { useSession } from "@/components/session";
-import { Button, Card, ConfirmModal, Empty, ErrorNote, Loading, Modal, Money, PageHeader, Select } from "@/components/ui";
+import { Button, Card, ConfirmModal, Empty, ErrorNote, Modal, Money, PageHeader, Select, Figure } from "@/components/ui";
 import { RuleForm } from "@/components/rule-form";
 import { SubscriptionEditForm } from "@/components/subscription-edit-form";
-import { SubscriptionSuggestions } from "@/components/subscription-suggestions";
+import { SubscriptionSuggestions, useSuggestions } from "@/components/subscription-suggestions";
+import { StatsSkeleton } from "@/components/skeletons";
 
 export default function SubscriptionsPage() {
   const { bump } = useSession();
-  const { data, error, loading } = useApi<SubsResp>("/subscriptions");
+  const subs = useApi<SubsResp>("/subscriptions");
+  const { data, error } = subs;
+  const suggestions = useSuggestions();
+  const ready = useAllLoaded(subs, suggestions);
   const [adding, setAdding] = useState(false);
   const [sort, setSort] = useState<"renewal" | "cost">("renewal");
   const today = todayStr();
@@ -31,13 +35,13 @@ export default function SubscriptionsPage() {
     <>
       <PageHeader title="Subscriptions" action={<Button onClick={() => setAdding(true)}>+ Subscription</Button>} />
       <ErrorNote message={error} />
-      <SubscriptionSuggestions />
-      {loading && !data && <Loading />}
-      {data && (
+      {!ready && <StatsSkeleton n={2} rows={4} />}
+      {ready && <SubscriptionSuggestions source={suggestions} />}
+      {ready && data && (
         <>
-          <div className="mb-4 grid gap-4 sm:grid-cols-2">
-            <Card><p className="text-sm text-muted">Per month</p><p className="mt-1 text-3xl font-semibold"><Money minor={data.monthly_total_minor} /></p></Card>
-            <Card><p className="text-sm text-muted">Per year</p><p className="mt-1 text-3xl font-semibold"><Money minor={data.yearly_total_minor} /></p></Card>
+          <div className="mb-4 grid grid-cols-1 gap-4 sm:grid-cols-2">
+            <Card><p className="text-sm text-muted">Per month</p><Figure><Money minor={data.monthly_total_minor} /></Figure></Card>
+            <Card><p className="text-sm text-muted">Per year</p><Figure><Money minor={data.yearly_total_minor} /></Figure></Card>
           </div>
           {active.length === 0 ? (
             <Card><Empty title="No subscriptions yet" hint="Track streaming, software, memberships and more. You'll get a reminder before each renewal." action={<Button variant="soft" onClick={() => setAdding(true)}>Add your first</Button>} /></Card>

@@ -164,7 +164,7 @@ export function Onboarding({ profile, onDone }: { profile: Profile; onDone: (p: 
 
   return (
     // The amount field reads the signed-in profile, so give it the settings just chosen.
-    <SessionContext.Provider value={{ profile: saved ?? profile, setProfile: () => {}, refreshKey: 0, bump: () => {} }}>
+    <SessionContext.Provider value={{ profile: saved ?? profile, setProfile: () => {}, refreshKey: 0, bump: () => {}, notify: () => {}, openAdd: () => {} }}>
     <main className="mx-auto grid min-h-dvh w-full max-w-md content-center gap-5 px-5 py-10 pb-[max(2.5rem,env(safe-area-inset-bottom))]">
       <div>
         <LogoMark className="mb-4 size-12" />
@@ -178,7 +178,7 @@ export function Onboarding({ profile, onDone }: { profile: Profile; onDone: (p: 
       </div>
 
       {step === "settings" && (
-        <form onSubmit={saveSettings} noValidate className="grid gap-4 rounded-2xl border border-border bg-surface p-5">
+        <form onSubmit={saveSettings} noValidate className="grid grid-cols-1 gap-4 rounded-2xl border border-border bg-surface p-5">
           {loadFailed && <ErrorNote message="We couldn’t load the currency list. Check your connection and refresh to try again." />}
           <Field label="Base currency" hint="Totals and budgets are shown in this currency.">
             <Select value={currency} onChange={(e) => pickCurrency(e.target.value)} disabled={currencies.length === 0}>
@@ -208,7 +208,7 @@ export function Onboarding({ profile, onDone }: { profile: Profile; onDone: (p: 
       )}
 
       {step === "account" && saved && (
-        <form onSubmit={addAccount} noValidate className="grid gap-4 rounded-2xl border border-border bg-surface p-5">
+        <form onSubmit={addAccount} noValidate className="grid grid-cols-1 gap-4 rounded-2xl border border-border bg-surface p-5">
           <Field label="Account name">
             <Input required data-autofocus maxLength={100} data-missing="Name the account so you can tell it apart later, for example “HDFC Savings”." value={acct.name} onChange={(e) => setAcct({ ...acct, name: e.target.value })} placeholder="Everyday checking" />
           </Field>
@@ -221,7 +221,7 @@ export function Onboarding({ profile, onDone }: { profile: Profile; onDone: (p: 
             <AmountInput currency={saved.base_currency} value={acct.opening} onChange={(e) => setAcct({ ...acct, opening: e.target.value })} placeholder="0.00" />
           </Field>
           {error && <ErrorNote message={error} />}
-          <div className="grid gap-2 sm:grid-cols-2">
+          <div className="grid grid-cols-1 gap-2 sm:grid-cols-2">
             <Button type="submit" disabled={busy}>{busy ? "Adding…" : "Add account"}</Button>
             <Button type="button" variant="ghost" disabled={busy} onClick={() => onDone(saved)}>Skip for now</Button>
           </div>

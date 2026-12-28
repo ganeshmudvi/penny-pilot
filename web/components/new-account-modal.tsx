@@ -76,7 +76,7 @@ function NewAccountForm({ onClose, onCreated, busy, setBusy }: { onClose: () => 
   const list = currencies.some((c) => c.code === currency) || currencies.length === 0 ? currencies : [{ code: currency, name: currency, symbol: null, minor_digits: 2 }, ...currencies];
 
   return (
-      <form onSubmit={save} noValidate className="grid gap-4">
+      <form onSubmit={save} noValidate className="grid grid-cols-1 gap-4">
         <Field label="Account name">
           <Input required data-autofocus maxLength={100} data-missing="Name this account so you can tell it apart later, for example “HDFC Savings” or “SBI Card”." value={name} onChange={(e) => setName(e.target.value)} placeholder="HDFC Savings" />
         </Field>
@@ -101,7 +101,7 @@ function NewAccountForm({ onClose, onCreated, busy, setBusy }: { onClose: () => 
           </Field>
         )}
         {error && <ErrorNote message={error} />}
-        <div className="grid gap-2 sm:grid-cols-2">
+        <div className="grid grid-cols-1 gap-2 sm:grid-cols-2">
           <Button type="submit" disabled={busy}>{busy ? "Creating…" : "Create account"}</Button>
           <Button type="button" variant="ghost" disabled={busy} onClick={onClose}>Cancel</Button>
         </div>

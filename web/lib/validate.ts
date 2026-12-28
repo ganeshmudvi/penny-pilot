@@ -20,6 +20,7 @@ export function checkForm(e: React.FormEvent<HTMLFormElement>): string | null {
   for (const el of fields) {
     if (el.disabled || el.validity.valid) continue;
     el.setAttribute("aria-invalid", "true");
+    el.addEventListener("input", () => el.removeAttribute("aria-invalid"), { once: true });
     el.focus();
     const v = el.validity;
     const d = el.dataset;

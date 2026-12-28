@@ -5,7 +5,8 @@ import { useApi } from "@/lib/hooks";
 import { fmtDate, minorToInput, parseAmount, todayStr } from "@/lib/format";
 import { checkForm } from "@/lib/validate";
 import { useSession } from "@/components/session";
-import { AmountInput, Button, Card, Empty, ErrorNote, Field, Input, Loading, Modal, Money, PageHeader, Progress, Select } from "@/components/ui";
+import { AmountInput, Button, Card, Empty, ErrorNote, Field, Input, Modal, Money, PageHeader, Progress, Select } from "@/components/ui";
+import { CardGridSkeleton } from "@/components/skeletons";
 
 export default function BudgetsPage() {
   const { profile, bump } = useSession();
@@ -20,6 +21,8 @@ export default function BudgetsPage() {
 
   const used = new Set((budgets.data ?? []).map((b) => b.category_id ?? ""));
   const choices = (categories.data ?? []).filter((c) => c.kind === "expense" && !c.parent_id);
+
+  const openNew = () => { setError(null); setEditing({ category_id: used.has("") ? (choices.find((c) => !used.has(c.id))?.id ?? "") : "", amount: "", period: "monthly", rollover: false }); };
 
   async function save(e: React.FormEvent) {
     const problem = checkForm(e as React.FormEvent<HTMLFormElement>);
@@ -59,17 +62,17 @@ export default function BudgetsPage() {
     <>
       <PageHeader
         title="Budgets"
-        action={<Button onClick={() => { setError(null); setEditing({ category_id: used.has("") ? (choices.find((c) => !used.has(c.id))?.id ?? "") : "", amount: "", period: "monthly", rollover: false }); }}>+ New budget</Button>}
+        action={<Button onClick={openNew}>+ New budget</Button>}
       />
       <div className="mb-4 max-w-48">
         <Field label="Month"><Input type="month" value={month} onChange={(e) => e.target.value && setMonth(e.target.value)} /></Field>
       </div>
       <ErrorNote message={budgets.error} />
-      {budgets.loading && !budgets.data && <Loading />}
+      {budgets.loading && !budgets.data && <CardGridSkeleton tall />}
       {budgets.data && budgets.data.length === 0 && (
-        <Card><Empty title="No budgets yet" hint="Create an overall monthly budget, or one for a category like Food." /></Card>
+        <Card><Empty title="No budgets yet" hint="Create an overall monthly budget, or one for a category like Food." action={<Button variant="soft" onClick={openNew}>Set a budget</Button>} /></Card>
       )}
-      <div className="grid gap-4 sm:grid-cols-2">
+      <div className="grid grid-cols-1 gap-4 sm:grid-cols-2">
         {budgets.data?.map((b) => {
           const name = b.category_name ?? "Overall budget";
           const avail = b.amount_minor + b.carried_minor;

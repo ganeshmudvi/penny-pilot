@@ -4,8 +4,9 @@ import { api, type Account, type InvestmentPlan, type InvestmentsResp } from "@/
 import { useApi } from "@/lib/hooks";
 import { fmtDate } from "@/lib/format";
 import { useSession } from "@/components/session";
-import { Button, Card, ConfirmModal, Empty, ErrorNote, Loading, Modal, Money, PageHeader } from "@/components/ui";
+import { Button, Card, ConfirmModal, Empty, ErrorNote, Modal, Money, PageHeader, Figure } from "@/components/ui";
 import { EditPlanForm, KIND_LABEL, NewPlanForm } from "@/components/investment-forms";
+import { StatsSkeleton } from "@/components/skeletons";
 
 const EVERY: Record<string, string> = { monthly: "every month", weekly: "every week", yearly: "every year" };
 
@@ -24,12 +25,12 @@ export default function InvestmentsPage() {
     <>
       <PageHeader title="Investments" action={<Button onClick={() => setAdding(true)}>+ Plan</Button>} />
       <ErrorNote message={error} />
-      {loading && !data && <Loading />}
+      {loading && !data && <StatsSkeleton n={2} rows={3} />}
       {data && (
         <>
-          <div className="mb-4 grid gap-4 sm:grid-cols-2">
-            <Card><p className="text-sm text-muted">Put in so far</p><p className="mt-1 text-3xl font-semibold"><Money minor={data.invested_total_minor} currency={profile.base_currency} /></p></Card>
-            <Card><p className="text-sm text-muted">Going in each month</p><p className="mt-1 text-3xl font-semibold"><Money minor={data.monthly_total_minor} currency={profile.base_currency} /></p></Card>
+          <div className="mb-4 grid grid-cols-1 gap-4 sm:grid-cols-2">
+            <Card><p className="text-sm text-muted">Put in so far</p><Figure><Money minor={data.invested_total_minor} currency={profile.base_currency} /></Figure></Card>
+            <Card><p className="text-sm text-muted">Going in each month</p><Figure><Money minor={data.monthly_total_minor} currency={profile.base_currency} /></Figure></Card>
           </div>
           <p className="mb-4 text-xs text-muted">These totals are what you have put in. They don’t include interest or growth, and money you invest is never counted as spending.</p>
           {active.length === 0 ? (
