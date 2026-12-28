@@ -44,7 +44,7 @@ function ProfileCard() {
   return (
     <Card>
       <CardTitle>Profile</CardTitle>
-      <form onSubmit={save} noValidate className="grid gap-3 sm:grid-cols-2">
+      <form onSubmit={save} noValidate className="grid grid-cols-1 gap-3 sm:grid-cols-2">
         <Field label="Name"><Input required data-missing="Your name can’t be blank. It appears in the header and your dashboard greeting." value={p.display_name} onChange={(e) => set("display_name", e.target.value)} /></Field>
         <Field label="Email"><Input disabled value={p.email} /></Field>
         <Field label="Timezone" hint="Used to decide when recurring items are due.">
@@ -292,7 +292,7 @@ export default function SettingsPage() {
   return (
     <>
       <PageHeader title="Settings" />
-      <div className="grid max-w-3xl gap-4">
+      <div className="grid grid-cols-1 max-w-3xl gap-4">
         <ProfileCard />
         <BaseCurrencyCard />
         <Suspense><SignInCard /></Suspense>

@@ -222,7 +222,7 @@ async fn run_spec(s: &AppState, uid: Uuid, spec: &Spec) -> AppResult<Report> {
     .bind(uid)
     .fetch_one(&s.db)
     .await?;
-    let tz_today: NaiveDate = Utc::now().date_naive();
+    let (tz_today, _) = crate::insights::today_for(s, uid).await?;
     let (from, to) = resolve_range(spec, tz_today)?;
     let order = if spec.dimension == "month" {
         "label"
@@ -235,7 +235,7 @@ async fn run_spec(s: &AppState, uid: Uuid, spec: &Spec) -> AppResult<Report> {
            AND ($8::uuid IS NULL OR EXISTS (SELECT 1 FROM transaction_tags x WHERE x.transaction_id = t.id AND x.tag_id = $8))
            AND ($9::text IS NULL OR t.payee ILIKE '%' || $9 || '%')";
     let sql = format!(
-        "SELECT {label_expr} AS label, COALESCE(SUM(convert_minor(t.amount_minor, t.currency, $2)), 0)::bigint AS total, count(*)::bigint AS n
+        "SELECT {label_expr} AS label, COALESCE(SUM(convert_minor(t.amount_minor, t.currency, $2)), 0)::bigint AS total, count(DISTINCT t.id)::bigint AS n
          FROM txn_cat t {joins}
          WHERE {filters}
          GROUP BY 1 ORDER BY {order} LIMIT 201"
@@ -243,7 +243,7 @@ async fn run_spec(s: &AppState, uid: Uuid, spec: &Spec) -> AppResult<Report> {
     // The headline total comes from its own plain query: no joins (a transaction with two tags would count twice)
     // and no row limit (the table below is capped).
     let total_sql = format!(
-        "SELECT COALESCE(SUM(convert_minor(t.amount_minor, t.currency, $2)), 0)::bigint, count(*)::bigint
+        "SELECT COALESCE(SUM(convert_minor(t.amount_minor, t.currency, $2)), 0)::bigint, count(DISTINCT t.id)::bigint
          FROM txn_cat t WHERE {filters}"
     );
     let payee = spec
@@ -282,7 +282,7 @@ async fn run_spec(s: &AppState, uid: Uuid, spec: &Spec) -> AppResult<Report> {
         let shown_n: i64 = rows.iter().map(|r| r.2).sum();
         rows.push((
             "Other".to_string(),
-            (total - shown).max(0),
+            total - shown,
             (all_count - shown_n).max(0),
         ));
     }
@@ -324,8 +324,9 @@ fn plain(minor: i64, digits: i32) -> String {
         minor.to_string()
     } else {
         format!(
-            "{}.{:0w$}",
-            minor / div,
+            "{}{}.{:0w$}",
+            if minor < 0 { "-" } else { "" },
+            (minor / div).abs(),
             (minor % div).abs(),
             w = digits as usize
         )
@@ -816,7 +817,7 @@ async fn ai_ask(
         .unwrap_or_else(|| "Summarise my last month in a few plain sentences and point out one thing worth acting on.".into());
 
     // Aggregates only: no payees, notes or individual transactions leave the server.
-    let today = Utc::now().date_naive();
+    let (today, _) = crate::insights::today_for(&s, user.id).await?;
     let first = today.with_day(1).unwrap_or(today);
     let mut months = vec![];
     for back in 0..3 {

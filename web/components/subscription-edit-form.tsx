@@ -41,18 +41,18 @@ export function SubscriptionEditForm({ sub, onSaved }: { sub: Subscription; onSa
   }
 
   return (
-    <form onSubmit={submit} noValidate className="grid gap-4">
+    <form onSubmit={submit} noValidate className="grid grid-cols-1 gap-4">
       <Field label="Service"><Input required data-missing="Which service is this? Add a name such as Netflix or iCloud." maxLength={120} value={name} onChange={(e) => setName(e.target.value)} /></Field>
       <Field label={`Price per payment (${sub.currency})`} hint="Applies to the next renewal and after. Payments already recorded stay as they are.">
         <AmountInput currency={sub.currency} required data-missing="Enter what each payment costs." value={amount} onChange={(e) => setAmount(e.target.value)} placeholder={minorDigits(sub.currency) === 0 ? "0" : "0.00"} />
       </Field>
-      <div className="grid gap-4 sm:grid-cols-2">
+      <div className="grid grid-cols-1 gap-4 sm:grid-cols-2">
         <Field label="Free trial ends (optional)"><DateField value={trialEnds} onChange={setTrialEnds} /></Field>
         <Field label="Remind me (days before)"><Input type="number" min={0} max={60} data-range="Reminders can go out 0 to 60 days ahead. Use 0 for the day itself." value={remind} onChange={(e) => setRemind(e.target.value)} /></Field>
       </div>
       <Field label="Cancellation link (optional)"><Input type="url" data-mismatch="That doesn’t look like a web address. Paste the full link, starting with https://." value={cancelUrl} onChange={(e) => setCancelUrl(e.target.value)} placeholder="https://" /></Field>
       <Field label="Notes (optional)"><Input maxLength={2000} value={notes} onChange={(e) => setNotes(e.target.value)} /></Field>
-      <p className="text-xs text-muted">To change the schedule or account, edit its recurring item under Recurring.</p>
+      <p className="text-xs text-muted">To change the schedule or account, edit its recurring item under Upcoming.</p>
       <ErrorNote message={error} />
       <Button type="submit" className="w-full" disabled={busy}>{busy ? "Saving…" : "Save changes"}</Button>
     </form>

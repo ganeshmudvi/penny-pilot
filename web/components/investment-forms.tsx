@@ -57,7 +57,7 @@ export function NewPlanForm({ accounts, onSaved }: { accounts: Account[]; onSave
 
   if (sources.length === 0) return <p className="text-sm text-muted">Add a bank or cash account first. A plan needs an account to take the money from.</p>;
   return (
-    <form onSubmit={submit} noValidate className="grid gap-4">
+    <form onSubmit={submit} noValidate className="grid grid-cols-1 gap-4">
       <Segmented label="Type" value={kind} onChange={setKind} options={(["sip", "rd", "fd", "other"] as const).map((k) => ({ value: k, label: KIND_LABEL[k] }))} />
       <Field label="Name"><Input required data-autofocus maxLength={100} data-missing="Name this plan so you can tell it apart, for example “Axis Bluechip SIP” or “HDFC FD 1 year”." value={name} onChange={(e) => setName(e.target.value)} placeholder={fd ? "HDFC FD 1 year" : "Axis Bluechip SIP"} /></Field>
       <Field label="Paid from">
@@ -123,7 +123,7 @@ export function EditPlanForm({ plan, onSaved }: { plan: InvestmentPlan; onSaved:
   }
 
   return (
-    <form onSubmit={submit} noValidate className="grid gap-4">
+    <form onSubmit={submit} noValidate className="grid grid-cols-1 gap-4">
       <Field label="Name"><Input required maxLength={100} data-missing="Name this plan so you can tell it apart." value={name} onChange={(e) => setName(e.target.value)} /></Field>
       {repeats && (
         <Field label={`Amount each time (${plan.currency})`} hint="Applies to the instalments still to come. Money already put in stays as it is.">

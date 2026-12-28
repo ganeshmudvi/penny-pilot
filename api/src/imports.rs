@@ -568,6 +568,25 @@ pub fn normalize_payee(desc: &str) -> String {
         let digits = p.chars().filter(|c| c.is_ascii_digit()).count();
         !NOISE.contains(&low.as_str()) && digits * 2 < p.chars().count().max(1)
     });
+    // "PAYMENT FROM PHONE" is the app's remark and "shop@bank" an address: neither names who was paid, so they only count
+    // when there is nothing better.
+    const FILLER: [&str; 10] = [
+        "from", "to", "by", "via", "for", "phone", "mobile", "app", "using", "transfer",
+    ];
+    let names: Vec<String> = parts
+        .iter()
+        .filter(|p| {
+            !p.contains('@')
+                && !p.split_whitespace().all(|w| {
+                    let low = w.to_lowercase();
+                    NOISE.contains(&low.as_str()) || FILLER.contains(&low.as_str())
+                })
+        })
+        .cloned()
+        .collect();
+    if !names.is_empty() {
+        parts = names;
+    }
     let best = parts
         .into_iter()
         .max_by_key(|p| p.chars().filter(|c| c.is_alphabetic()).count());
@@ -1075,6 +1094,14 @@ fn summarize(rows: &[RowOut]) -> Summary {
     }
 }
 
+/// SQL test for a credit card row (alias `r`) that reads like a bill payment. A refund or reversal is money back on a
+/// purchase, not a payment, whatever else its text says.
+const CARD_PAYMENT: &str = "is_card_payment_text(r.description)";
+
+/// The kind of category an import row (alias `r`) takes: money credited to a card is a refund, filed under spending.
+const ROW_CATEGORY_KIND: &str = "CASE WHEN r.amount_minor > 0 AND NOT EXISTS (SELECT 1 FROM import_batches rb JOIN accounts ra ON ra.id = rb.account_id \
+     WHERE rb.id = r.batch_id AND ra.type = 'credit_card') THEN 'income' ELSE 'expense' END";
+
 async fn load_detail(
     state: &AppState,
     uid: Uuid,
@@ -1086,19 +1113,19 @@ async fn load_detail(
         .bind(id)
         .fetch_one(&state.db)
         .await?;
-    let rows = sqlx::query_as::<_, RowOut>(
+    let rows = sqlx::query_as::<_, RowOut>(&format!(
         "SELECT r.id, r.idx, r.occurred_on, r.amount_minor, r.description, r.payee, r.reference, r.category_id, r.category_source, r.flag, r.skip,
                 r.transfer_account_id,
                 (r.transfer_account_id IS NULL AND (
                     (r.amount_minor > 0 AND a.type = 'credit_card'
-                     AND r.description ~* '(payment|paid|repay|bill pay|bbps|autopay|auto debit|thank you|neft|imps|upi)')
+                     AND {CARD_PAYMENT})
                  OR (r.amount_minor < 0 AND a.type <> 'credit_card'
                      AND r.description ~* '(\\msip\\M|mutual fund|\\mrd\\M|recurring deposit|\\mnach\\M|\\mfd\\M|fixed deposit)'))) AS looks_like_transfer
          FROM import_rows r
          JOIN import_batches b ON b.id = r.batch_id
          JOIN accounts a ON a.id = b.account_id
          WHERE r.batch_id = $1 ORDER BY r.idx",
-    )
+    ))
     .bind(id)
     .fetch_all(&state.db)
     .await?;
@@ -1200,6 +1227,13 @@ async fn stage(
         .bind(user.id)
         .fetch_all(&state.db)
         .await?;
+    let on_card: bool = sqlx::query_scalar(
+        "SELECT EXISTS (SELECT 1 FROM accounts WHERE id = $1 AND user_id = $2 AND type = 'credit_card')",
+    )
+    .bind(account_id)
+    .bind(user.id)
+    .fetch_one(&state.db)
+    .await?;
     let rules: Vec<(String, Uuid)> = sqlx::query_as("SELECT pattern, category_id FROM category_rules WHERE user_id = $1 ORDER BY length(pattern) DESC")
         .bind(user.id)
         .fetch_all(&state.db)
@@ -1223,10 +1257,15 @@ async fn stage(
         occurred_on: NaiveDate,
         signed: i64,
         import_ref: Option<String>,
+        /// The app wrote this entry on the bank's behalf (the other half of a transfer, or a recurring charge), so this
+        /// statement's row for the same money can carry a slightly different date.
+        expected: bool,
     }
     let existing = sqlx::query_as::<_, Existing>(
         "SELECT occurred_on, CASE kind WHEN 'income' THEN amount_minor WHEN 'expense' THEN -amount_minor
-                WHEN 'transfer' THEN CASE transfer_dir WHEN 'in' THEN amount_minor ELSE -amount_minor END END AS signed, import_ref
+                WHEN 'transfer' THEN CASE transfer_dir WHEN 'in' THEN amount_minor ELSE -amount_minor END END AS signed, import_ref,
+                (transfer_pair_id IS NOT NULL OR recurring_rule_id IS NOT NULL)
+                  AND NOT EXISTS (SELECT 1 FROM import_batches ib WHERE ib.id = transactions.import_batch_id AND ib.account_id = transactions.account_id) AS expected
          FROM transactions WHERE user_id = $1 AND account_id = $2 AND deleted_at IS NULL AND occurred_on BETWEEN $3 AND $4",
     )
     .bind(user.id)
@@ -1257,9 +1296,13 @@ async fn stage(
         let hit = existing.iter().enumerate().find(|(k, e)| {
             !claimed[*k] && e.signed == r.amount && (e.occurred_on - r.date).num_days().abs() <= 3
         });
-        if let Some((k, _)) = hit {
+        if let Some((k, e)) = hit {
             claimed[k] = true;
-            flags[i] = "possible_duplicate";
+            flags[i] = if e.expected {
+                "duplicate"
+            } else {
+                "possible_duplicate"
+            };
         }
     }
 
@@ -1278,7 +1321,11 @@ async fn stage(
         let payee = normalize_payee(&r.description);
         let low_desc = r.description.to_lowercase();
         let low_payee = payee.to_lowercase();
-        let want = if r.amount > 0 { "income" } else { "expense" };
+        let want = if r.amount > 0 && !on_card {
+            "income"
+        } else {
+            "expense"
+        };
         let mut cat: Option<(Uuid, &str)> = None;
         if let Some((_, c)) = rules
             .iter()
@@ -1326,7 +1373,7 @@ async fn stage(
     }
     // Money arriving on a credit card is never income: it is a bill payment from another account. When the payer is
     // unambiguous (one other bank or cash account in the same currency), mark those rows as transfers up front.
-    sqlx::query(
+    sqlx::query(&format!(
         "UPDATE import_rows r SET transfer_account_id = p.id, category_id = NULL, category_source = NULL
          FROM import_batches ib
          JOIN accounts card ON card.id = ib.account_id AND card.type = 'credit_card'
@@ -1336,8 +1383,8 @@ async fn stage(
               AND a.currency = card.currency AND a.type NOT IN ('credit_card', 'investment', 'loan')
          ) p
          WHERE ib.id = $1 AND r.batch_id = ib.id AND p.n = 1 AND r.amount_minor > 0 AND NOT r.skip
-           AND r.description ~* '(payment|paid|repay|bill pay|bbps|autopay|auto debit|thank you|neft|imps|upi)'",
-    )
+           AND {CARD_PAYMENT}",
+    ))
     .bind(batch_id)
     .execute(&mut *tx)
     .await?;
@@ -1462,19 +1509,19 @@ async fn patch_rows(
     }
     let mut tx = state.db.begin().await?;
     // Category must match the direction of each row (expense categories only on money out).
-    sqlx::query(
+    sqlx::query(&format!(
         "UPDATE import_rows r SET
             category_id = CASE WHEN $4 OR $7::uuid IS NOT NULL THEN NULL WHEN $3::uuid IS NOT NULL THEN
-                 COALESCE((SELECT c.id FROM categories c WHERE c.id = $3 AND c.kind = CASE WHEN r.amount_minor > 0 THEN 'income' ELSE 'expense' END), r.category_id)
+                 COALESCE((SELECT c.id FROM categories c WHERE c.id = $3 AND c.kind = {ROW_CATEGORY_KIND}), r.category_id)
                  ELSE r.category_id END,
             category_source = CASE WHEN $4 OR $7::uuid IS NOT NULL THEN NULL WHEN $3::uuid IS NOT NULL THEN
-                 CASE WHEN EXISTS (SELECT 1 FROM categories c WHERE c.id = $3 AND c.kind = CASE WHEN r.amount_minor > 0 THEN 'income' ELSE 'expense' END)
+                 CASE WHEN EXISTS (SELECT 1 FROM categories c WHERE c.id = $3 AND c.kind = {ROW_CATEGORY_KIND})
                       THEN 'manual' ELSE r.category_source END
                  ELSE r.category_source END,
             skip = COALESCE($5, r.skip), payee = COALESCE($6, r.payee),
             transfer_account_id = CASE WHEN $8 THEN NULL WHEN $7::uuid IS NOT NULL THEN $7 WHEN $3::uuid IS NOT NULL THEN NULL ELSE r.transfer_account_id END
-         WHERE r.batch_id = $1 AND ($2::uuid[] IS NULL OR r.id = ANY($2))",
-    )
+         WHERE r.batch_id = $1 AND ($2::uuid[] IS NULL OR r.id = ANY($2))"
+    ))
     .bind(id)
     .bind(p.ids.as_ref())
     .bind(p.category_id)
@@ -1503,11 +1550,11 @@ async fn patch_rows(
                 .bind(cat)
                 .execute(&mut *tx)
                 .await?;
-            sqlx::query(
+            sqlx::query(&format!(
                 "UPDATE import_rows r SET category_id = $3, category_source = 'rule'
                  WHERE r.batch_id = $1 AND lower(r.payee) LIKE '%' || $2 || '%' ESCAPE '\\' AND COALESCE(r.category_source,'') <> 'manual'
-                   AND EXISTS (SELECT 1 FROM categories c WHERE c.id = $3 AND c.kind = CASE WHEN r.amount_minor > 0 THEN 'income' ELSE 'expense' END)",
-            )
+                   AND EXISTS (SELECT 1 FROM categories c WHERE c.id = $3 AND c.kind = {ROW_CATEGORY_KIND})"
+            ))
             .bind(id)
             .bind(pat.replace('\\', "\\\\").replace('%', "\\%").replace('_', "\\_"))
             .bind(cat)
@@ -1600,8 +1647,8 @@ async fn commit_transfers(
         let existing: Option<(Uuid, Option<Uuid>)> = sqlx::query_as(
             "SELECT id, category_id FROM transactions
              WHERE user_id = $1 AND account_id = $2 AND deleted_at IS NULL AND kind = $3 AND amount_minor = $4
-               AND occurred_on = $5 AND transfer_pair_id IS NULL
-             ORDER BY created_at LIMIT 1 FOR UPDATE",
+               AND occurred_on BETWEEN $5::date - 3 AND $5::date + 3 AND transfer_pair_id IS NULL
+             ORDER BY abs(occurred_on - $5::date), created_at LIMIT 1 FOR UPDATE",
         )
         .bind(uid)
         .bind(r.transfer_account_id)
@@ -1766,6 +1813,28 @@ async fn undo(
     .bind(id)
     .execute(&mut *tx)
     .await?;
+    // A transfer can also be linked after the import (by editing). Removing one half must not leave the other as a transfer
+    // to nowhere: an entry with a life of its own goes back to income or spending, one that only mirrored the removed
+    // half goes with it.
+    let orphan = "transfer_pair_id IS NOT NULL AND t.deleted_at IS NULL AND t.user_id = $2
+         AND EXISTS (SELECT 1 FROM transactions g WHERE g.transfer_pair_id = t.transfer_pair_id AND g.import_batch_id = $1)
+         AND NOT EXISTS (SELECT 1 FROM transactions l WHERE l.transfer_pair_id = t.transfer_pair_id AND l.id <> t.id AND l.deleted_at IS NULL)";
+    let own_life = "(t.import_batch_id IS NOT NULL OR EXISTS (SELECT 1 FROM transaction_history h WHERE h.transaction_id = t.id AND h.snapshot->>'kind' <> 'transfer'))";
+    sqlx::query(&format!(
+        "UPDATE transactions t SET kind = CASE t.transfer_dir WHEN 'in' THEN 'income' ELSE 'expense' END,
+                transfer_pair_id = NULL, transfer_dir = NULL, updated_at = now() WHERE t.{orphan} AND {own_life}"
+    ))
+    .bind(id)
+    .bind(user.id)
+    .execute(&mut *tx)
+    .await?;
+    sqlx::query(&format!(
+        "UPDATE transactions t SET deleted_at = now(), updated_at = now() WHERE t.{orphan}"
+    ))
+    .bind(id)
+    .bind(user.id)
+    .execute(&mut *tx)
+    .await?;
     sqlx::query("UPDATE import_batches SET status = 'undone', undone_at = now() WHERE id = $1")
         .bind(id)
         .execute(&mut *tx)
@@ -1915,5 +1984,10 @@ mod tests {
             "Starbucks Coffee"
         );
         assert_eq!(normalize_payee("Salary"), "Salary");
+        assert_eq!(
+            normalize_payee("UPI-ZOMATO LTD-ZOMATO@HDFCBANK-412345678901-PAYMENT FROM PHONE"),
+            "Zomato Ltd"
+        );
+        assert_eq!(normalize_payee("PAYMENT FROM PHONE"), "From Phone");
     }
 }

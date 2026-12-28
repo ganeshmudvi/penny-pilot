@@ -7,6 +7,7 @@ import { checkForm } from "@/lib/validate";
 import { categoryOptions } from "./txn-form";
 import { DateField } from "./date-field";
 import { AmountInput, Button, ErrorNote, Field, Input, Segmented, Select } from "./ui";
+import { FormSkeleton } from "@/components/skeletons";
 
 export function RuleForm({ subscription, onSaved }: { subscription?: boolean; onSaved: () => void }) {
   const accounts = useApi<Account[]>("/accounts");
@@ -33,7 +34,7 @@ export function RuleForm({ subscription, onSaved }: { subscription?: boolean; on
   const [error, setError] = useState<string | null>(null);
   const [busy, setBusy] = useState(false);
 
-  if (!accounts.data || !categories.data) return <p className="py-8 text-center text-sm text-muted">Loading…</p>;
+  if (!accounts.data || !categories.data) return <FormSkeleton />;
   const accs = accounts.data.filter((a) => !a.archived);
   if (accs.length === 0) return <p className="py-6 text-center text-sm text-muted">Create an account first.</p>;
   const acctId = accountId || accs[0].id;
@@ -41,7 +42,9 @@ export function RuleForm({ subscription, onSaved }: { subscription?: boolean; on
   // The destination can never equal the source: fall back to the first other account when they collide.
   const toId = toAccountId && toAccountId !== acctId && accs.some((a) => a.id === toAccountId) ? toAccountId : (accs.find((a) => a.id !== acctId)?.id ?? "");
   const k = subscription ? "expense" : kind;
-  const groups = k === "transfer" ? [] : categoryOptions(categories.data, k);
+  // A regular credit on a card (cashback, say) reduces spending, so it takes a spending category.
+  const catKindFor = (a: Account) => (k === "income" && a.type !== "credit_card" ? "income" : "expense");
+  const groups = k === "transfer" ? [] : categoryOptions(categories.data, catKindFor(acct));
 
   async function submit(e: React.FormEvent) {
     const problem = checkForm(e as React.FormEvent<HTMLFormElement>);
@@ -91,10 +94,10 @@ export function RuleForm({ subscription, onSaved }: { subscription?: boolean; on
       {subscription && (
         <Field label="Service name"><Input required data-autofocus data-missing="Which service is this? Add a name such as Netflix or iCloud so you can spot it later." value={service} onChange={(e) => setService(e.target.value)} placeholder="Netflix, iCloud, Gym…" /></Field>
       )}
-      <div className="grid gap-3 sm:grid-cols-2">
+      <div className="grid grid-cols-1 gap-3 sm:grid-cols-2">
         <Field label={`Amount (${acct.currency})`}><AmountInput currency={acct.currency} required data-missing="Enter what each payment costs. If the price varies, use your best estimate and adjust when it posts." value={amount} onChange={(e) => setAmount(e.target.value)} placeholder="0.00" /></Field>
         <Field label={k === "transfer" ? "From account" : subscription ? "Paid from" : "Account"}>
-          <Select value={acctId} onChange={(e) => setAccountId(e.target.value)}>{accs.map((a) => <option key={a.id} value={a.id}>{a.name}</option>)}</Select>
+          <Select value={acctId} onChange={(e) => { const next = accs.find((a) => a.id === e.target.value); if (next && catKindFor(next) !== catKindFor(acct)) setCategoryId(""); setAccountId(e.target.value); }}>{accs.map((a) => <option key={a.id} value={a.id}>{a.name}</option>)}</Select>
         </Field>
         {k === "transfer" ? (
           <Field label="To account">
@@ -120,7 +123,7 @@ export function RuleForm({ subscription, onSaved }: { subscription?: boolean; on
         {!subscription && <Field label="Payee / name"><Input value={payee} onChange={(e) => setPayee(e.target.value)} placeholder="Rent, Salary…" /></Field>}
       </div>
 
-      <div className="grid gap-3 sm:grid-cols-3">
+      <div className="grid grid-cols-1 gap-3 sm:grid-cols-3">
         <Field label="Repeats">
           <Select value={frequency} onChange={(e) => setFrequency(e.target.value)}>
             <option value="daily">Daily</option>
@@ -140,7 +143,7 @@ export function RuleForm({ subscription, onSaved }: { subscription?: boolean; on
           Always the last day of the month
         </label>
       )}
-      <div className="grid gap-3 sm:grid-cols-2">
+      <div className="grid grid-cols-1 gap-3 sm:grid-cols-2">
         <Field label="Ends">
           <Select value={endMode} onChange={(e) => setEndMode(e.target.value as typeof endMode)}>
             <option value="never">Never</option>
@@ -158,7 +161,7 @@ export function RuleForm({ subscription, onSaved }: { subscription?: boolean; on
         <Segmented label="Mode" value={mode} onChange={setMode} options={[{ value: "auto_post", label: "Post automatically" }, { value: "confirm", label: "Ask me first" }]} />
       </Field>}
       {subscription && (
-        <div className="grid gap-3 sm:grid-cols-2">
+        <div className="grid grid-cols-1 gap-3 sm:grid-cols-2">
           <Field label="Free trial ends (optional)"><DateField value={trialEnds} onChange={setTrialEnds} /></Field>
           <Field label="Remind me (days before)"><Input type="number" min={0} max={60} data-range="Reminders can go out 0 to 60 days ahead. Use 0 for the day itself." value={remind} onChange={(e) => setRemind(e.target.value)} /></Field>
           <Field label="Cancellation link (optional)"><Input type="url" data-mismatch="That doesn’t look like a web address. Paste the full link, starting with https://." value={cancelUrl} onChange={(e) => setCancelUrl(e.target.value)} placeholder="https://" /></Field>

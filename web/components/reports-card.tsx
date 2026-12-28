@@ -3,7 +3,7 @@ import { useState } from "react";
 import { Bar, BarChart, CartesianGrid, Cell, Line, LineChart, Pie, PieChart, ResponsiveContainer, Tooltip, XAxis, YAxis } from "recharts";
 import { api, downloadReport, errMsg, type Account, type Category, type ReportResult, type ReportSpec, type SavedReport } from "@/lib/api";
 import { useApi } from "@/lib/hooks";
-import { PALETTE } from "@/lib/chart";
+import { compactNumber, PALETTE } from "@/lib/chart";
 import { formatMoney, minorDigits } from "@/lib/format";
 import { checkForm } from "@/lib/validate";
 import { useSession } from "./session";
@@ -82,13 +82,15 @@ export function ReportsCard() {
 
   const cur = result?.currency ?? profile.base_currency;
   const data = (result?.rows ?? []).map((r) => ({ name: r.label, value: r.total_minor / 10 ** minorDigits(cur) }));
+  // A pie can only show amounts above zero; categories where refunds outweigh spending stay in the table.
+  const slices = data.filter((d) => d.value > 0).slice(0, 8);
   const tip = (v: unknown) => formatMoney(Math.round(Number(v) * 10 ** minorDigits(cur)), cur, profile.locale);
   const tipStyle = { background: "var(--surface)", border: "1px solid var(--border)", borderRadius: 12, color: "var(--fg)" };
 
   return (
     <Card className="mt-4">
       <CardTitle>Custom reports</CardTitle>
-      <div className="grid gap-3 sm:grid-cols-3">
+      <div className="grid grid-cols-1 gap-3 sm:grid-cols-3">
         <Field label="Group by"><Select value={spec.dimension} onChange={(e) => set({ dimension: e.target.value as ReportSpec["dimension"], chart: e.target.value === "month" ? "line" : spec.chart === "line" ? "bar" : spec.chart })}>{Object.entries(DIM).map(([k, v]) => <option key={k} value={k}>{v}</option>)}</Select></Field>
         <Field label="Money"><Select value={spec.kind} onChange={(e) => set({ kind: e.target.value as ReportSpec["kind"] })}><option value="expense">Spending</option><option value="income">Income</option></Select></Field>
         <Field label="Period"><Select value={spec.range} onChange={(e) => set({ range: e.target.value as ReportSpec["range"] })}>{Object.entries(RANGE).map(([k, v]) => <option key={k} value={k}>{v}</option>)}</Select></Field>
@@ -113,11 +115,11 @@ export function ReportsCard() {
           <div className="mt-2 h-64 min-w-0" role="img" aria-label="Report chart">
             <ResponsiveContainer width="100%" height="100%">
               {spec.chart === "pie" ? (
-                <PieChart><Pie data={data.slice(0, 8)} dataKey="value" nameKey="name" outerRadius="80%" isAnimationActive={false}>{data.slice(0, 8).map((_, i) => <Cell key={i} fill={PALETTE[i % PALETTE.length]} />)}</Pie><Tooltip formatter={tip} contentStyle={tipStyle} /></PieChart>
+                <PieChart><Pie data={slices} dataKey="value" nameKey="name" outerRadius="80%" isAnimationActive={false}>{slices.map((_, i) => <Cell key={i} fill={PALETTE[i % PALETTE.length]} />)}</Pie><Tooltip formatter={tip} contentStyle={tipStyle} /></PieChart>
               ) : spec.chart === "line" ? (
-                <LineChart data={data}><CartesianGrid strokeDasharray="3 3" vertical={false} stroke="var(--border)" /><XAxis dataKey="name" tick={{ fontSize: 11, fill: "var(--muted)" }} tickLine={false} axisLine={false} minTickGap={16} /><YAxis tick={{ fontSize: 11, fill: "var(--muted)" }} tickLine={false} axisLine={false} width={48} /><Tooltip formatter={tip} contentStyle={tipStyle} /><Line type="monotone" dataKey="value" stroke="var(--brand)" strokeWidth={2.5} isAnimationActive={false} /></LineChart>
+                <LineChart data={data}><CartesianGrid strokeDasharray="3 3" vertical={false} stroke="var(--border)" /><XAxis dataKey="name" tick={{ fontSize: 11, fill: "var(--muted)" }} tickLine={false} axisLine={false} minTickGap={16} /><YAxis tick={{ fontSize: 11, fill: "var(--muted)" }} tickLine={false} axisLine={false} width={48} tickFormatter={(v: number) => compactNumber(v, profile.locale)} /><Tooltip formatter={tip} contentStyle={tipStyle} /><Line type="monotone" dataKey="value" stroke="var(--brand)" strokeWidth={2.5} isAnimationActive={false} /></LineChart>
               ) : (
-                <BarChart data={data.slice(0, 12)}><CartesianGrid strokeDasharray="3 3" vertical={false} stroke="var(--border)" /><XAxis dataKey="name" tick={{ fontSize: 11, fill: "var(--muted)" }} tickLine={false} axisLine={false} interval={0} tickFormatter={(v: string) => (v.length > 9 ? `${v.slice(0, 8)}…` : v)} /><YAxis tick={{ fontSize: 11, fill: "var(--muted)" }} tickLine={false} axisLine={false} width={48} /><Tooltip formatter={tip} contentStyle={tipStyle} /><Bar dataKey="value" fill="var(--brand)" radius={[6, 6, 0, 0]} isAnimationActive={false} /></BarChart>
+                <BarChart data={data.slice(0, 12)}><CartesianGrid strokeDasharray="3 3" vertical={false} stroke="var(--border)" /><XAxis dataKey="name" tick={{ fontSize: 11, fill: "var(--muted)" }} tickLine={false} axisLine={false} interval={0} tickFormatter={(v: string) => (v.length > 9 ? `${v.slice(0, 8)}…` : v)} /><YAxis tick={{ fontSize: 11, fill: "var(--muted)" }} tickLine={false} axisLine={false} width={48} tickFormatter={(v: number) => compactNumber(v, profile.locale)} /><Tooltip formatter={tip} contentStyle={tipStyle} /><Bar dataKey="value" fill="var(--brand)" radius={[6, 6, 0, 0]} isAnimationActive={false} /></BarChart>
               )}
             </ResponsiveContainer>
           </div>
@@ -125,7 +127,7 @@ export function ReportsCard() {
           {spec.dimension === "tag" && <p className="mt-2 text-xs text-muted">A transaction with several tags counts under each of them.</p>}
         </div>
       ))}
-      <form onSubmit={save} noValidate className="mt-4 grid gap-3 border-t border-border pt-4 sm:grid-cols-6">
+      <form onSubmit={save} noValidate className="mt-4 grid grid-cols-1 gap-3 border-t border-border pt-4 sm:grid-cols-6">
         <div className="sm:col-span-3"><Field label="Save this report as"><Input required data-missing="Name the report so you can find it again." maxLength={80} value={name} onChange={(e) => setName(e.target.value)} /></Field></div>
         <div className="sm:col-span-2"><Field label="Email me a copy"><Select value={schedule} onChange={(e) => setSchedule(e.target.value as typeof schedule)}><option value="none">Never</option><option value="weekly">Every week</option><option value="monthly">Every month</option></Select></Field></div>
         <div className="flex items-end"><Button type="submit" variant="soft" className="w-full">Save</Button></div>

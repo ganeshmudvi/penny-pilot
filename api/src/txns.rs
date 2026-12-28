@@ -98,12 +98,32 @@ async fn account_currency(
     }
 }
 
+/// The kind of category an entry takes. Money credited to a card is a refund, so it goes under the spending it undoes.
+async fn category_kind<'a>(
+    conn: &mut PgConnection,
+    account_id: Uuid,
+    kind: &'a str,
+) -> AppResult<&'a str> {
+    if kind != "income" {
+        return Ok(kind);
+    }
+    let on_card: bool = sqlx::query_scalar(
+        "SELECT EXISTS (SELECT 1 FROM accounts WHERE id = $1 AND type = 'credit_card')",
+    )
+    .bind(account_id)
+    .fetch_one(&mut *conn)
+    .await?;
+    Ok(if on_card { "expense" } else { kind })
+}
+
 async fn check_category(
     conn: &mut PgConnection,
     user_id: Uuid,
     category_id: Uuid,
+    account_id: Uuid,
     kind: &str,
 ) -> AppResult<()> {
+    let kind = category_kind(conn, account_id, kind).await?;
     let ok: bool = sqlx::query_scalar(
         "SELECT EXISTS (SELECT 1 FROM categories WHERE id = $1 AND user_id = $2 AND kind = $3)",
     )
@@ -215,7 +235,7 @@ async fn save_splits(
         return Ok(());
     }
     for s in &n.splits {
-        check_category(conn, user_id, s.category_id, &n.kind).await?;
+        check_category(conn, user_id, s.category_id, n.account_id, &n.kind).await?;
         sqlx::query("INSERT INTO transaction_splits (transaction_id, category_id, amount_minor) VALUES ($1,$2,$3)")
             .bind(id)
             .bind(s.category_id)
@@ -313,8 +333,15 @@ pub async fn create_txn(conn: &mut PgConnection, user_id: Uuid, n: &NewTxn) -> A
             "destination account is only for transfers".into(),
         ));
     }
-    if let Some(cid) = n.category_id {
-        check_category(conn, user_id, cid, &n.kind).await?;
+    let mut category_id = n.category_id;
+    if let Some(cid) = category_id {
+        let checked = check_category(conn, user_id, cid, n.account_id, &n.kind).await;
+        if checked.is_err() && n.recurring_rule_id.is_some() {
+            // A rule set up before its account's kind of category changed still posts, uncategorized.
+            category_id = None;
+        } else {
+            checked?;
+        }
     }
     let id: Uuid = sqlx::query_scalar(
         "INSERT INTO transactions (user_id, account_id, category_id, kind, amount_minor, currency, occurred_on, payee, note,
@@ -323,7 +350,7 @@ pub async fn create_txn(conn: &mut PgConnection, user_id: Uuid, n: &NewTxn) -> A
     )
     .bind(user_id)
     .bind(n.account_id)
-    .bind(n.category_id)
+    .bind(category_id)
     .bind(&n.kind)
     .bind(n.amount_minor)
     .bind(&currency)
@@ -363,6 +390,9 @@ pub struct TxnRow {
     pub split_category_ids: Vec<Uuid>,
     pub split_category_names: Vec<String>,
     pub split_amounts: Vec<i64>,
+    /// Money credited to a credit card: `refund` (reduces spending) or `payment` (a bill payment not linked to the
+    /// account it came from, counted in neither income nor spending).
+    pub card_credit: Option<String>,
 }
 
 pub const TXN_SELECT: &str = "SELECT t.id, t.account_id, a.name AS account_name, t.category_id, c.name AS category_name,
@@ -372,7 +402,8 @@ pub const TXN_SELECT: &str = "SELECT t.id, t.account_id, a.name AS account_name,
                   WHERE tt.transaction_id = t.id), '{}') AS tags,
         COALESCE((SELECT array_agg(s.category_id ORDER BY s.amount_minor DESC, s.id) FROM transaction_splits s WHERE s.transaction_id = t.id), '{}') AS split_category_ids,
         COALESCE((SELECT array_agg(sc.name ORDER BY s.amount_minor DESC, s.id) FROM transaction_splits s JOIN categories sc ON sc.id = s.category_id WHERE s.transaction_id = t.id), '{}') AS split_category_names,
-        COALESCE((SELECT array_agg(s.amount_minor ORDER BY s.amount_minor DESC, s.id) FROM transaction_splits s WHERE s.transaction_id = t.id), '{}') AS split_amounts
+        COALESCE((SELECT array_agg(s.amount_minor ORDER BY s.amount_minor DESC, s.id) FROM transaction_splits s WHERE s.transaction_id = t.id), '{}') AS split_amounts,
+        (SELECT f.card_credit FROM txn_flow f WHERE f.id = t.id) AS card_credit
      FROM transactions t
      JOIN accounts a ON a.id = t.account_id
      LEFT JOIN categories c ON c.id = t.category_id
@@ -434,7 +465,12 @@ async fn list(
             .push("))))");
     }
     if let Some(k) = &q.kind {
-        qb.push(" AND t.kind = ").push_bind(k.clone());
+        // The kind as reports count it, so a total and the list behind it agree: refunds on a card are part of spending.
+        qb.push(" AND t.id IN (SELECT f.id FROM txn_flow f WHERE f.user_id = ")
+            .push_bind(user.id)
+            .push(" AND f.kind = ")
+            .push_bind(k.clone())
+            .push(")");
     }
     if let Some(tag) = &q.tag {
         qb.push(
@@ -532,15 +568,15 @@ async fn update(
     let tags = normalize_tags(&req.tags)?;
     let mut tx = state.db.begin().await?;
 
-    let cur: (String, Option<Uuid>, Option<String>) = sqlx::query_as(
-        "SELECT kind, transfer_pair_id, transfer_dir FROM transactions
+    let cur: (String, Option<Uuid>) = sqlx::query_as(
+        "SELECT kind, transfer_pair_id FROM transactions
          WHERE id = $1 AND user_id = $2 AND deleted_at IS NULL FOR UPDATE",
     )
     .bind(id)
     .bind(user.id)
     .fetch_one(&mut *tx)
     .await?;
-    let (cur_kind, pair, dir) = cur;
+    let (cur_kind, pair) = cur;
     let currency = account_currency(&mut tx, user.id, req.account_id, true).await?;
 
     // A plain entry becomes a transfer: this row becomes the outgoing leg (the one the list shows and edits) and the
@@ -688,7 +724,7 @@ async fn update(
             ));
         }
         if let Some(cid) = req.category_id {
-            check_category(&mut tx, user.id, cid, &req.kind).await?;
+            check_category(&mut tx, user.id, cid, req.account_id, &req.kind).await?;
         }
         let gone: Vec<Uuid> = sqlx::query_scalar(
             "UPDATE transactions SET deleted_at = now(), updated_at = now()
@@ -729,11 +765,7 @@ async fn update(
     }
 
     if cur_kind == "transfer" {
-        if dir.as_deref() == Some("in") {
-            return Err(AppError::BadRequest(
-                "edit the transfer from its source side".into(),
-            ));
-        }
+        // Either half can be edited: `account_id` is always where the money left and `to_account_id` where it arrived.
         let to = req
             .to_account_id
             .ok_or_else(|| AppError::BadRequest("transfer needs a destination account".into()))?;
@@ -778,7 +810,7 @@ async fn update(
             ));
         }
         if let Some(cid) = req.category_id {
-            check_category(&mut tx, user.id, cid, &req.kind).await?;
+            check_category(&mut tx, user.id, cid, req.account_id, &req.kind).await?;
         }
         sqlx::query(
             "UPDATE transactions SET account_id = $3, category_id = $4, kind = $5, amount_minor = $6, currency = $7,
@@ -830,12 +862,12 @@ async fn delete(
     .bind(pair)
     .fetch_all(&mut *tx)
     .await?;
-    for tid in ids {
-        record_history(&mut tx, tid, "delete").await?;
+    for tid in &ids {
+        record_history(&mut tx, *tid, "delete").await?;
     }
     // Keep the recurring occurrence consistent if this was posted by a rule.
-    sqlx::query("UPDATE recurring_occurrences SET status = 'skipped', transaction_id = NULL WHERE transaction_id = $1")
-        .bind(id)
+    sqlx::query("UPDATE recurring_occurrences SET status = 'skipped', transaction_id = NULL WHERE transaction_id = ANY($1)")
+        .bind(&ids)
         .execute(&mut *tx)
         .await?;
     tx.commit().await?;
@@ -866,6 +898,10 @@ async fn history(
     ))
 }
 
+/// `t` and `src` take the same kind of category: refunds on a card and income elsewhere are stored alike but filed apart.
+const SAME_SIDE: &str = "(t.kind <> 'income' OR (SELECT x.type = 'credit_card' FROM accounts x WHERE x.id = t.account_id) \
+     = (SELECT x.type = 'credit_card' FROM accounts x WHERE x.id = src.account_id))";
+
 /// The same payee, ignoring case and extra spaces.
 const PAYEE_KEY: &str = "lower(regexp_replace(btrim(t.payee), '\\s+', ' ', 'g'))";
 
@@ -884,7 +920,7 @@ async fn similar(
     let sql = format!(
         "SELECT src.payee, count(t.id) FROM transactions src
          LEFT JOIN transactions t ON t.user_id = src.user_id AND t.id <> src.id AND t.deleted_at IS NULL
-            AND t.kind = src.kind AND t.category_id IS NULL AND btrim(coalesce(t.payee, '')) <> ''
+            AND t.kind = src.kind AND {SAME_SIDE} AND t.category_id IS NULL AND btrim(coalesce(t.payee, '')) <> ''
             AND {PAYEE_KEY} = lower(regexp_replace(btrim(src.payee), '\\s+', ' ', 'g'))
          WHERE src.id = $1 AND src.user_id = $2 AND src.deleted_at IS NULL AND src.kind <> 'transfer'
          GROUP BY src.payee"
@@ -911,19 +947,19 @@ async fn apply_category(
     Json(req): Json<ApplyCategory>,
 ) -> AppResult<Json<serde_json::Value>> {
     let mut tx = state.db.begin().await?;
-    let kind: String = sqlx::query_scalar(
-        "SELECT kind FROM transactions WHERE id = $1 AND user_id = $2 AND deleted_at IS NULL AND kind <> 'transfer'",
+    let (kind, account_id): (String, Uuid) = sqlx::query_as(
+        "SELECT kind, account_id FROM transactions WHERE id = $1 AND user_id = $2 AND deleted_at IS NULL AND kind <> 'transfer'",
     )
     .bind(id)
     .bind(user.id)
     .fetch_one(&mut *tx)
     .await?;
-    check_category(&mut tx, user.id, req.category_id, &kind).await?;
+    check_category(&mut tx, user.id, req.category_id, account_id, &kind).await?;
     let sql = format!(
         "UPDATE transactions t SET category_id = $3, updated_at = now()
          FROM transactions src
          WHERE src.id = $1 AND src.user_id = $2 AND t.user_id = src.user_id AND t.id <> src.id AND t.deleted_at IS NULL
-           AND t.kind = src.kind AND t.category_id IS NULL AND btrim(coalesce(t.payee, '')) <> ''
+           AND t.kind = src.kind AND {SAME_SIDE} AND t.category_id IS NULL AND btrim(coalesce(t.payee, '')) <> ''
            AND {PAYEE_KEY} = lower(regexp_replace(btrim(src.payee), '\\s+', ' ', 'g'))
          RETURNING t.id"
     );

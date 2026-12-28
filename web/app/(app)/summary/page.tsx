@@ -4,7 +4,9 @@ import { useSearchParams } from "next/navigation";
 import { Suspense, useState } from "react";
 import { useApi } from "@/lib/hooks";
 import { fmtDate, monthEnd, todayStr } from "@/lib/format";
-import { Card, CardTitle, ErrorNote, Field, Input, Loading, Money, PageHeader } from "@/components/ui";
+import { Card, CardTitle, ErrorNote, Field, Input, Money, PageHeader, Figure, Button, Empty } from "@/components/ui";
+import { useSession } from "@/components/session";
+import { StatsSkeleton } from "@/components/skeletons";
 
 interface Summary {
   month: string; base_currency: string; income_minor: number; expense_minor: number; net_minor: number;
@@ -32,6 +34,7 @@ function Delta({ now, before, goodWhenDown }: { now: number; before: number; goo
 
 function SummaryView() {
   const params = useSearchParams();
+  const { openAdd } = useSession();
   const [month, setMonth] = useState(params.get("month") ?? todayStr().slice(0, 7));
   const { data, error, loading } = useApi<Summary>(`/reports/monthly-summary?month=${month}`);
   return (
@@ -41,28 +44,28 @@ function SummaryView() {
         <Field label="Month"><Input type="month" value={month} onChange={(e) => e.target.value && setMonth(e.target.value)} /></Field>
       </div>
       <ErrorNote message={error} />
-      {loading && !data && <Loading />}
+      {loading && !data && <StatsSkeleton n={3} rows={5} />}
       {data && (
-        <div className="grid gap-4">
+        <div className="grid grid-cols-1 gap-4">
           <div className="grid grid-cols-1 gap-4 sm:grid-cols-3">
-            <Card><p className="text-sm text-muted">Income</p><p className="mt-1 text-2xl font-semibold"><Money minor={data.income_minor} /></p><Delta now={data.income_minor} before={data.previous_income_minor} /></Card>
-            <Card><p className="text-sm text-muted">Spent</p><p className="mt-1 text-2xl font-semibold"><Money minor={data.expense_minor} /></p><Delta now={data.expense_minor} before={data.previous_expense_minor} goodWhenDown /></Card>
+            <Card><p className="text-sm text-muted">Income</p><Figure size="md"><Money minor={data.income_minor} /></Figure><Delta now={data.income_minor} before={data.previous_income_minor} /></Card>
+            <Card><p className="text-sm text-muted">Spent</p><Figure size="md"><Money minor={data.expense_minor} /></Figure><Delta now={data.expense_minor} before={data.previous_expense_minor} goodWhenDown /></Card>
             <Card>
               <p className="text-sm text-muted">Left over</p>
-              <p className={`mt-1 text-2xl font-semibold ${data.net_minor < 0 ? "text-expense" : ""}`}><Money minor={data.net_minor} /></p>
+              <Figure size="md" className={data.net_minor < 0 ? "text-expense" : ""}><Money minor={data.net_minor} /></Figure>
               {data.savings_rate_pct !== null && <span className="text-xs text-muted">{data.savings_rate_pct >= 0 ? `You kept ${data.savings_rate_pct}% of your income` : "You spent more than you earned"}</span>}
             </Card>
           </div>
 
           {data.transactions === 0 ? (
-            <Card><p className="text-sm text-muted">Nothing recorded for this month yet.</p></Card>
+            <Card><Empty title="Nothing recorded for this month" hint="Pick another month above, or add what you earned and spent." action={<Button variant="soft" onClick={openAdd}>Add a transaction</Button>} /></Card>
           ) : (
             <>
               <Card>
                 <CardTitle>Where it went</CardTitle>
                 <ul className="space-y-3">
                   {data.top_categories.map((c) => {
-                    const share = data.expense_minor > 0 ? Math.round((c.total_minor / data.expense_minor) * 100) : 0;
+                    const share = data.expense_minor > 0 ? Math.min(100, Math.round((c.total_minor / data.expense_minor) * 100)) : 0;
                     return (
                       <li key={c.name}>
                         <div className="mb-1 flex justify-between text-sm">
@@ -89,7 +92,7 @@ function SummaryView() {
                   </ul>
                 </Card>
               )}
-              <div className="grid gap-4 sm:grid-cols-2">
+              <div className="grid grid-cols-1 gap-4 sm:grid-cols-2">
                 {data.budgets_total > 0 && (
                   <Card><p className="text-sm text-muted">Budgets</p><p className="mt-1 font-medium">{data.budgets_over === 0 ? `All ${data.budgets_total} stayed within their limit` : `${data.budgets_over} of ${data.budgets_total} went over`}</p><Link href="/budgets" className="-mx-2 inline-flex min-h-11 items-center px-2 text-sm text-brand sm:min-h-8">Open budgets</Link></Card>
                 )}

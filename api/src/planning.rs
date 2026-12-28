@@ -140,6 +140,7 @@ async fn create_holding(
         None => base_currency(&state, user.id).await?,
     };
     currency_exists(&state, &currency).await?;
+    let (today, _) = crate::insights::today_for(&state, user.id).await?;
     let liability = b.is_liability.unwrap_or(b.class == "loan");
     let mut tx = state.db.begin().await?;
     let id: Uuid = sqlx::query_scalar(
@@ -152,9 +153,9 @@ async fn create_holding(
     .bind(&currency)
     .fetch_one(&mut *tx)
     .await?;
-    sqlx::query("INSERT INTO holding_values (holding_id, as_of, value_minor) VALUES ($1, COALESCE($2, CURRENT_DATE), $3)")
+    sqlx::query("INSERT INTO holding_values (holding_id, as_of, value_minor) VALUES ($1, $2, $3)")
         .bind(id)
-        .bind(b.as_of)
+        .bind(b.as_of.unwrap_or(today))
         .bind(b.value_minor)
         .execute(&mut *tx)
         .await?;
@@ -245,7 +246,8 @@ async fn add_value(
 ) -> AppResult<Json<Holding>> {
     owned_holding(&state, user.id, id).await?;
     check_amount(b.value_minor, "value")?;
-    let as_of = b.as_of.unwrap_or_else(|| Utc::now().date_naive());
+    let (today, _) = crate::insights::today_for(&state, user.id).await?;
+    let as_of = b.as_of.unwrap_or(today);
     if as_of > Utc::now().date_naive() + chrono::Duration::days(1) {
         return Err(AppError::BadRequest(
             "valuation date cannot be in the future".into(),
@@ -365,7 +367,7 @@ async fn net_worth(State(state): State<AppState>, user: AuthUser) -> AppResult<J
     by_class.sort_by_key(|c| std::cmp::Reverse(c.total_minor.abs()));
 
     // Trend: month-end positions for the last 12 months, converted at today's rates.
-    let today = Utc::now().date_naive();
+    let (today, _) = crate::insights::today_for(&state, user.id).await?;
     let trend_sql = format!(
         "WITH months AS (
             SELECT (date_trunc('month', $3::date) - (n || ' month')::interval + interval '1 month' - interval '1 day')::date AS d, n
@@ -375,7 +377,8 @@ async fn net_worth(State(state): State<AppState>, user: AuthUser) -> AppResult<J
             SELECT m.d, convert_minor(a.opening_balance_minor + COALESCE(SUM({SIGNED_AMOUNT}) FILTER (WHERE t.occurred_on <= m.d), 0)::bigint, a.currency, $2) AS v
             FROM months m CROSS JOIN accounts a
             LEFT JOIN transactions t ON t.account_id = a.id AND t.deleted_at IS NULL
-            WHERE a.user_id = $1 AND NOT a.archived AND a.created_at::date <= m.d
+            WHERE a.user_id = $1 AND NOT a.archived
+              AND LEAST(a.created_at::date, (SELECT MIN(f.occurred_on) FROM transactions f WHERE f.account_id = a.id AND f.deleted_at IS NULL)) <= m.d
             GROUP BY m.d, a.id
          ),
          hold AS (
@@ -464,8 +467,8 @@ async fn fetch_goals(state: &AppState, uid: Uuid, id: Option<Uuid>) -> AppResult
                  ELSE GREATEST(0, relabel_or_convert(
                         a.opening_balance_minor + COALESCE((SELECT SUM({SIGNED_AMOUNT}) FROM transactions t WHERE t.account_id = a.id AND t.deleted_at IS NULL), 0)::bigint,
                         a.currency, g.currency)) END::bigint AS saved_minor,
-            COALESCE((SELECT SUM(amount_minor) FROM goal_contributions WHERE goal_id = g.id AND made_on >= date_trunc('month', CURRENT_DATE)::date AND made_on <= CURRENT_DATE), 0)::bigint AS added_this_month_minor,
-            floor(COALESCE((SELECT SUM(amount_minor) FROM goal_contributions WHERE goal_id = g.id AND made_on > CURRENT_DATE - 90 AND made_on <= CURRENT_DATE), 0) / 3.0)::bigint AS pace_minor
+            COALESCE((SELECT SUM(amount_minor) FROM goal_contributions WHERE goal_id = g.id AND made_on >= date_trunc('month', (SELECT (now() AT TIME ZONE timezone)::date FROM users WHERE id = $1))::date AND made_on <= (SELECT (now() AT TIME ZONE timezone)::date FROM users WHERE id = $1)), 0)::bigint AS added_this_month_minor,
+            floor(COALESCE((SELECT SUM(amount_minor) FROM goal_contributions WHERE goal_id = g.id AND made_on > (SELECT (now() AT TIME ZONE timezone)::date FROM users WHERE id = $1) - 90 AND made_on <= (SELECT (now() AT TIME ZONE timezone)::date FROM users WHERE id = $1)), 0) / 3.0)::bigint AS pace_minor
          FROM goals g LEFT JOIN accounts a ON a.id = g.account_id
          WHERE g.user_id = $1 AND ($2::uuid IS NULL OR g.id = $2)
          ORDER BY g.archived, g.created_at"
@@ -476,7 +479,7 @@ async fn fetch_goals(state: &AppState, uid: Uuid, id: Option<Uuid>) -> AppResult
         .bind(id)
         .fetch_all(&state.db)
         .await?;
-    let today = Utc::now().date_naive();
+    let (today, _) = crate::insights::today_for(state, uid).await?;
     Ok(rows.into_iter().map(|r| decorate(r, today)).collect())
 }
 
@@ -703,6 +706,7 @@ async fn add_contribution(
     Path(id): Path<Uuid>,
     Json(b): Json<NewContribution>,
 ) -> AppResult<Json<Goal>> {
+    let (today, _) = crate::insights::today_for(&state, user.id).await?;
     // Lock the goal so two simultaneous withdrawals can't both pass the balance check.
     let mut tx = state.db.begin().await?;
     let locked: Option<Uuid> =
@@ -750,10 +754,10 @@ async fn add_contribution(
         .note
         .map(|n| n.trim().chars().take(200).collect::<String>())
         .filter(|n| !n.is_empty());
-    sqlx::query("INSERT INTO goal_contributions (goal_id, amount_minor, made_on, note) VALUES ($1,$2,COALESCE($3, CURRENT_DATE),$4)")
+    sqlx::query("INSERT INTO goal_contributions (goal_id, amount_minor, made_on, note) VALUES ($1,$2,$3,$4)")
         .bind(id)
         .bind(b.amount_minor)
-        .bind(b.made_on)
+        .bind(b.made_on.unwrap_or(today))
         .bind(note)
         .execute(&mut *tx)
         .await?;

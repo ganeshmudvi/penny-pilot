@@ -20,6 +20,15 @@ export function CardTitle({ children, action }: { children: React.ReactNode; act
   );
 }
 
+/** The headline amount of a card: shrinks to the card's width, so long amounts are never cut off. */
+export function Figure({ size = "lg", className, children }: { size?: "lg" | "md"; className?: string; children: React.ReactNode }) {
+  return (
+    <div className="@container mt-1">
+      <p className={cx("whitespace-nowrap font-semibold leading-9", size === "lg" ? "text-[clamp(1rem,11cqw,1.875rem)]" : "text-[clamp(1rem,11cqw,1.5rem)]", className)}>{children}</p>
+    </div>
+  );
+}
+
 /** Small text link that sits in a card header or empty state: padded out to a comfortable tap target. */
 export const cardLinkCls = "-mx-2 inline-flex min-h-11 items-center rounded-lg px-2 text-sm text-brand hover:bg-surface-2 sm:min-h-8";
 
@@ -237,10 +246,6 @@ export function Empty({ title, hint, action }: { title: string; hint?: string; a
   );
 }
 
-export function Loading() {
-  return <div role="status" className="py-10 text-center text-sm text-muted">Loading…</div>;
-}
-
 export function ErrorNote({ message }: { message: string | null }) {
   if (!message) return null;
   return (
@@ -251,7 +256,7 @@ export function ErrorNote({ message }: { message: string | null }) {
 }
 
 export function Progress({ value, max, label }: { value: number; max: number; label: string }) {
-  const pct = max > 0 ? Math.min(100, Math.round((value / max) * 100)) : 0;
+  const pct = max > 0 ? Math.max(0, Math.min(100, Math.round((value / max) * 100))) : 0;
   const over = value > max;
   const near = !over && value / max >= 0.8;
   return (

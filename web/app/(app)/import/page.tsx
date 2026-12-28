@@ -5,10 +5,11 @@ import { useApi } from "@/lib/hooks";
 import { fmtDate, formatMoney } from "@/lib/format";
 import { statementOutstanding } from "@/lib/statement";
 import { checkForm } from "@/lib/validate";
-import { SubscriptionSuggestions } from "@/components/subscription-suggestions";
+import { LoadedSubscriptionSuggestions } from "@/components/subscription-suggestions";
 import { NewAccountModal } from "@/components/new-account-modal";
 import { useSession } from "@/components/session";
-import { Button, Card, CardTitle, ConfirmModal, Empty, ErrorNote, Field, Input, Loading, Modal, Money, PageHeader, Select, cx } from "@/components/ui";
+import { Button, Card, CardTitle, ConfirmModal, Empty, ErrorNote, Field, Input, Modal, Money, PageHeader, Select, cx } from "@/components/ui";
+import { ListSkeleton } from "@/components/skeletons";
 
 type Step = "pick" | "map" | "review" | "done";
 
@@ -38,8 +39,36 @@ function ColSelect({ label, value, onChange, cols, optional }: { label: string; 
   );
 }
 
+interface RowPatch {
+  ids?: string[]; category_id?: string; clear_category?: boolean; skip?: boolean; save_rule?: boolean;
+  transfer_account_id?: string; clear_transfer?: boolean;
+}
+
+/** What the server will do with a change to some rows, so the screen can show it straight away. */
+function applyPatch(d: ImportDetail, p: RowPatch, fits: (r: ImportRow, categoryId: string) => boolean): ImportDetail {
+  const rows = d.rows.map((r) => {
+    if (p.ids && !p.ids.includes(r.id)) return r;
+    const next = { ...r };
+    if (p.skip !== undefined) next.skip = p.skip;
+    if (p.clear_transfer) next.transfer_account_id = null;
+    if (p.transfer_account_id) Object.assign(next, { transfer_account_id: p.transfer_account_id, category_id: null, category_source: null });
+    else if (p.clear_category) Object.assign(next, { category_id: null, category_source: null });
+    else if (p.category_id) {
+      next.transfer_account_id = null;
+      if (fits(r, p.category_id)) Object.assign(next, { category_id: p.category_id, category_source: "manual" });
+    }
+    return next;
+  });
+  const keep = rows.filter((r) => !r.skip);
+  const sum = (sign: 1 | -1) => keep.reduce((s, r) => s + Math.max(0, r.amount_minor * sign), 0);
+  return {
+    ...d, rows,
+    summary: { ...d.summary, to_import: keep.length, skipped: rows.length - keep.length, uncategorized: keep.filter((r) => !r.category_id && !r.transfer_account_id).length, money_in_minor: sum(1), money_out_minor: sum(-1) },
+  };
+}
+
 export default function ImportPage() {
-  const { bump, profile } = useSession();
+  const { bump, profile, notify } = useSession();
   const accounts = useApi<Account[]>("/accounts");
   const categories = useApi<Category[]>("/categories");
   const history = useApi<ImportBatch[]>("/imports");
@@ -73,6 +102,8 @@ export default function ImportPage() {
   const [undoing, setUndoing] = useState<{ id: string; name: string } | null>(null);
   const input = useRef<HTMLInputElement>(null);
 
+  // Money credited to a card is a refund, filed under the spending it gives back.
+  const onCard = (accounts.data ?? []).find((a) => a.id === detail?.batch.account_id)?.type === "credit_card";
   const accts = (accounts.data ?? []).filter((a) => !a.archived);
   const acct = accts.find((a) => a.id === accountId);
   const refresh = () => { history.reload(); };
@@ -130,20 +161,37 @@ export default function ImportPage() {
     setSameOffer(ids.length ? { payee: r.payee, categoryId, ids } : null);
   }
 
-  async function patch(body: Record<string, unknown>) {
+  // Choices show at once and are saved in the order they were made. Only the last answer is shown, so an earlier one
+  // can't undo a newer choice on screen; if one is refused, the rows go back to what the server has.
+  const saving = useRef<{ last: Promise<boolean>; n: number }>({ last: Promise.resolve(true), n: 0 });
+  function patch(body: RowPatch) {
     if (!detail) return;
     setError(null);
-    try {
-      setDetail(await api<ImportDetail>(`/imports/${detail.batch.id}`, { method: "PATCH", body }));
-    } catch (e) {
-      setError(e instanceof Error ? e.message : "Could not update");
-    }
+    const url = `/imports/${detail.batch.id}`;
+    const kindOf = (id: string) => categories.data?.find((c) => c.id === id)?.kind;
+    setDetail((d) => (d ? applyPatch(d, body, (r, cat) => kindOf(cat) === (r.amount_minor > 0 && !onCard ? "income" : "expense")) : d));
+    const mine = ++saving.current.n;
+    const show = (next: ImportDetail) => { if (mine === saving.current.n) setDetail((d) => (d?.batch.id === next.batch.id ? next : d)); };
+    saving.current.last = saving.current.last.then(async () => {
+      try {
+        show(await api<ImportDetail>(url, { method: "PATCH", body }));
+        return true;
+      } catch (e) {
+        setError(errMsg(e, "That change wasn’t saved, so the row is back to how it was. Try again."));
+        const fresh = await api<ImportDetail>(url).catch(() => null);
+        if (fresh) show(fresh);
+        return false;
+      }
+    });
   }
 
   async function commit() {
     if (!detail) return;
-    setBusy(true); setError(null);
+    setBusy(true);
     try {
+      // Add exactly what is on screen: wait for the last choices to be saved, and stop if one wasn't.
+      if (!(await saving.current.last)) return;
+      setError(null);
       setResult(await api(`/imports/${detail.batch.id}/commit`, { method: "POST", body: {} }));
       setStep("done");
       refresh();
@@ -166,9 +214,8 @@ export default function ImportPage() {
     else bump();
   }
   async function removeBatch(id: string) {
-    setError(null);
-    try { await api(`/imports/${id}`, { method: "DELETE" }); history.reload(); }
-    catch (e) { setError(errMsg(e)); }
+    try { await history.optimistic((all) => all.filter((b) => b.id !== id), () => api(`/imports/${id}`, { method: "DELETE" })); }
+    catch (e) { notify(errMsg(e, "Couldn’t remove that import. Try again.")); }
   }
 
   function reset() {
@@ -193,7 +240,7 @@ export default function ImportPage() {
       {step === "pick" && (
         <Card>
           <p className="mb-5 text-sm text-muted">Upload the statement your bank or card issuer offers: CSV, Excel, text or PDF. PDFs work best when they’re the text kind (not a scan), and you can correct anything we misread in the review step. You review everything before a single transaction is added, and you can undo the whole import afterwards. The file itself is never stored.</p>
-          <div className="grid gap-4">
+          <div className="grid grid-cols-1 gap-4">
             <Field label="Which account is this statement for?">
               <Select value={accountId} onChange={(e) => (e.target.value === "__new__" ? setNewAcct(true) : setAccountId(e.target.value))}>
                 <option value="">Choose an account</option>
@@ -235,7 +282,7 @@ export default function ImportPage() {
               </tbody>
             </table>
           </div>
-          <div className="grid gap-3 sm:grid-cols-2">
+          <div className="grid grid-cols-1 gap-3 sm:grid-cols-2">
             <Field label="Header row">
               <Select value={mapping.header_row} onChange={(e) => set("header_row", Number(e.target.value))}>
                 {preview.rows.slice(0, 12).map((r, i) => <option key={i} value={i}>Row {i + 1}: {r.slice(0, 3).join(", ").slice(0, 40)}</option>)}
@@ -249,7 +296,7 @@ export default function ImportPage() {
             <Button type="button" role="radio" aria-checked={amountMode === "single"} variant={amountMode === "single" ? "soft" : "ghost"} onClick={() => setAmountMode("single")}>One amount column</Button>
             <Button type="button" role="radio" aria-checked={amountMode === "split"} variant={amountMode === "split" ? "soft" : "ghost"} onClick={() => setAmountMode("split")}>Separate debit and credit</Button>
           </div>
-          <div className="mt-3 grid gap-3 sm:grid-cols-2">
+          <div className="mt-3 grid grid-cols-1 gap-3 sm:grid-cols-2">
             {amountMode === "single" ? (
               <>
                 <ColSelect label="Amount" value={mapping.amount_col} onChange={(v) => set("amount_col", v)} cols={cols} />
@@ -310,7 +357,7 @@ export default function ImportPage() {
             )}
             <ul className="divide-y divide-border">
               {visible.map((r) => {
-                const cats = (categories.data ?? []).filter((c) => c.kind === (r.amount_minor > 0 ? "income" : "expense"));
+                const cats = (categories.data ?? []).filter((c) => c.kind === (r.amount_minor > 0 && !onCard ? "income" : "expense"));
                 return (
                   <li key={r.id} className={cx("flex flex-wrap items-center gap-x-3 gap-y-1 px-3 py-2.5", r.skip && "opacity-50")}>
                     <label className="grid size-11 place-items-center sm:size-8"><input type="checkbox" className="size-5" aria-label={`Select ${r.payee}`} checked={selected.has(r.id)} onChange={() => toggle(r.id)} /></label>
@@ -398,12 +445,12 @@ export default function ImportPage() {
           )}
         </Card>
       )}
-      {step === "done" && result && <div className="mt-4"><SubscriptionSuggestions /></div>}
+      {step === "done" && result && <div className="mt-4"><LoadedSubscriptionSuggestions /></div>}
 
       <Card className="mt-6">
         <CardTitle>Import history</CardTitle>
-        {history.loading && !history.data && <Loading />}
-        {history.data && history.data.length === 0 && <Empty title="No imports yet" />}
+        {history.loading && !history.data && <ListSkeleton rows={3} />}
+        {history.data && history.data.length === 0 && <Empty title="No imports yet" hint="Each statement you add is listed here, and can be undone as a whole." />}
         <ul className="divide-y divide-border text-sm">
           {(history.data ?? []).map((b) => (
             <li key={b.id} className="flex flex-wrap items-center gap-3 py-2.5">

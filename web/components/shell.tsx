@@ -1,7 +1,7 @@
 "use client";
 import Link from "next/link";
 import { usePathname } from "next/navigation";
-import { useCallback, useEffect, useId, useRef, useState } from "react";
+import { useCallback, useEffect, useId, useRef, useState, useSyncExternalStore } from "react";
 import { ApiError, api, errMsg, type Notification, type Profile } from "@/lib/api";
 import { setFormatPrefs } from "@/lib/format";
 import { useApi } from "@/lib/hooks";
@@ -9,8 +9,9 @@ import { LogoMark } from "./logo";
 import { Onboarding } from "./onboarding";
 import { PasswordForm } from "./password-form";
 import { SessionContext } from "./session";
+import { Bone, CardListSkeleton } from "./skeletons";
 import { TxnForm } from "./txn-form";
-import { Button, ErrorNote, Loading, Modal, cx } from "./ui";
+import { Button, ErrorNote, Modal, cx } from "./ui";
 
 const ICONS: Record<string, string> = {
   dashboard: "M3 3h7v7H3z M14 3h7v7h-7z M14 14h7v7h-7z M3 14h7v7H3z",
@@ -90,7 +91,7 @@ function ThemeToggle() {
 }
 
 function Bell() {
-  const { data, reload } = useApi<Notification[]>("/notifications");
+  const { data, optimistic } = useApi<Notification[]>("/notifications");
   const [open, setOpen] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const wrap = useRef<HTMLDivElement>(null);
@@ -113,8 +114,8 @@ function Bell() {
   async function markAll() {
     setError(null);
     try {
-      await api("/notifications/read-all", { method: "POST", body: {} });
-      reload();
+      const now = new Date().toISOString();
+      await optimistic((all) => all.map((n) => ({ ...n, read_at: n.read_at ?? now })), () => api("/notifications/read-all", { method: "POST", body: {} }));
     } catch (e) {
       setError(errMsg(e));
     }
@@ -132,7 +133,7 @@ function Bell() {
         {unread > 0 && <span className="absolute right-1 top-1 grid min-w-4 place-items-center rounded-full bg-expense px-1 text-[0.6875rem] font-bold text-brand-fg dark:text-black">{unread}</span>}
       </button>
       {open && (
-        <div id={panelId} role="region" aria-label="Notifications" className="absolute right-0 z-30 mt-2 w-80 max-w-[85vw] rounded-2xl border border-border bg-surface p-2 shadow-xl">
+        <div id={panelId} role="region" aria-label="Notifications" className="fixed inset-x-4 top-[61px] z-30 rounded-2xl sm:absolute sm:inset-x-auto sm:right-0 sm:top-full sm:mt-2 sm:w-80 border border-border bg-surface p-2 shadow-xl">
           <div className="flex items-center justify-between px-2 py-1">
             <span className="text-sm font-semibold">Notifications</span>
             {unread > 0 && (
@@ -159,6 +160,29 @@ function Bell() {
   );
 }
 
+/** The app's frame while the profile loads, laid out like the real one so nothing moves when it arrives. */
+const never = () => () => {};
+function AppSkeleton() {
+  const collapsed = useSyncExternalStore(never, () => localStorage.getItem("fin.sidebar") === "collapsed", () => false);
+  return (
+    <div className="min-h-dvh lg:grid lg:grid-cols-[auto_1fr]">
+      <div className={cx("hidden border-r border-border bg-surface px-3 lg:block lg:h-dvh", collapsed ? "w-[4.5rem]" : "w-60")}>
+        <div className="mb-3 h-[61px]" />
+        <Bone className="mb-4 h-11 w-full" />
+        {Array.from({ length: 9 }, (_, i) => <Bone key={i} className="mb-4 ml-3 h-5 w-3/5" />)}
+      </div>
+      <div className="flex min-w-0 flex-col">
+        <div className="flex h-[61px] items-center border-b border-border px-4"><span className="flex items-center gap-2 font-bold tracking-tight lg:hidden"><LogoMark className="size-8" />Penny Pilot</span></div>
+        <main className="mx-auto w-full max-w-5xl flex-1 px-4 pt-5">
+          <div className="mb-4 flex h-11 items-center sm:h-10"><Bone className="h-7 w-40" /></div>
+          <CardListSkeleton rows={5} />
+        </main>
+        <div className="fixed inset-x-0 bottom-0 h-[calc(3.5rem+env(safe-area-inset-bottom))] border-t border-border bg-surface lg:hidden" />
+      </div>
+    </div>
+  );
+}
+
 export function Shell({ children }: { children: React.ReactNode }) {
   const pathname = usePathname();
   const [profile, setProfileState] = useState<Profile | null>(null);
@@ -175,6 +199,14 @@ export function Shell({ children }: { children: React.ReactNode }) {
     setCollapsed(next);
   };
   const bump = useCallback(() => setRefreshKey((k) => k + 1), []);
+  const [toast, setToast] = useState<{ id: number; text: string } | null>(null);
+  const notify = useCallback((text: string) => setToast((t) => ({ id: (t?.id ?? 0) + 1, text })), []);
+  const openAdd = useCallback(() => setAdding(true), []);
+  useEffect(() => {
+    if (!toast) return;
+    const t = setTimeout(() => setToast(null), 8000);
+    return () => clearTimeout(t);
+  }, [toast]);
   const [loadError, setLoadError] = useState<string | null>(null);
   const [attempt, setAttempt] = useState(0);
 
@@ -207,7 +239,7 @@ export function Shell({ children }: { children: React.ReactNode }) {
       </main>
     );
   }
-  if (!profile) return <Loading />;
+  if (!profile) return <AppSkeleton />;
 
   // A bootstrapped admin must replace the password it was created with before using the app.
   if (profile.must_change_password) {
@@ -230,7 +262,7 @@ export function Shell({ children }: { children: React.ReactNode }) {
   const isActive = (href: string) => (href === "/" ? pathname === "/" : pathname.startsWith(href));
 
   return (
-    <SessionContext.Provider value={{ profile, setProfile, refreshKey, bump }}>
+    <SessionContext.Provider value={{ profile, setProfile, refreshKey, bump, notify, openAdd }}>
       <a href="#main" className="sr-only focus:not-sr-only focus:fixed focus:left-3 focus:top-3 focus:z-50 focus:rounded-lg focus:bg-brand focus:px-4 focus:py-2 focus:text-brand-fg">Skip to content</a>
       <div className="min-h-dvh lg:grid lg:grid-cols-[auto_1fr]">
         {/* Sticky to the viewport (not the page), so its controls are always in reach. */}
@@ -306,6 +338,13 @@ export function Shell({ children }: { children: React.ReactNode }) {
           {MOBILE_NAV.slice(2).map((n) => <MobileTab key={n.href} n={n} active={isActive(n.href)} />)}
         </nav>
       </div>
+
+      {toast && (
+        <div key={toast.id} role="alert" className="toast fixed inset-x-4 bottom-[calc(6rem+env(safe-area-inset-bottom))] z-40 mx-auto flex max-w-md items-center gap-2 rounded-2xl border border-expense/40 bg-surface py-1.5 pl-4 pr-1.5 text-sm shadow-xl lg:bottom-6">
+          <span className="min-w-0 flex-1 py-1.5">{toast.text}</span>
+          <button type="button" aria-label="Dismiss message" onClick={() => setToast(null)} className="grid size-11 shrink-0 place-items-center rounded-full text-muted hover:bg-surface-2">✕</button>
+        </div>
+      )}
 
       <Modal open={adding} onClose={() => setAdding(false)} title="Add transaction">
         <TxnForm onSaved={() => { setAdding(false); bump(); }} />

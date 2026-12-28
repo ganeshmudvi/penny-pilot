@@ -10,6 +10,7 @@ import { uuid } from "@/lib/id";
 import { useSession } from "./session";
 import { DateField } from "./date-field";
 import { AmountField, Button, ErrorNote, Field, Input, Segmented, Select } from "./ui";
+import { FormSkeleton } from "./skeletons";
 
 const LS_ACCOUNT = "fin.lastAccount";
 const LS_RECENT = "fin.recentCategories";
@@ -35,13 +36,13 @@ export function TxnForm({ initial, onSaved, onOffer }: { initial?: Txn; onSaved:
   const accounts = useApi<Account[]>("/accounts");
   const categories = useApi<Category[]>("/categories");
   if (!accounts.data || !categories.data) {
-    return <p className="py-8 text-center text-sm text-muted">Loading…</p>;
+    return <FormSkeleton />;
   }
   const active = accounts.data.filter((a) => !a.archived || a.id === initial?.account_id);
   if (active.length === 0) {
     return (
       <p className="py-6 text-center text-sm text-muted">
-        Create an account first (Accounts page), then you can add transactions.
+        Add an account first, then you can record what you spend from it. <Link href="/accounts" onClick={onSaved} className="font-medium text-brand underline">Go to Accounts</Link>
       </p>
     );
   }
@@ -49,11 +50,14 @@ export function TxnForm({ initial, onSaved, onOffer }: { initial?: Txn; onSaved:
 }
 
 /** For credit cards: how much of the limit is left, live as the amount is typed. */
-function CreditLeft({ account, kind, amount }: { account: Account; kind: Kind; amount: string }) {
+function CreditLeft({ account, kind, amount, initial }: { account: Account; kind: Kind; amount: string; initial?: Txn }) {
   const { profile } = useSession();
   if (account.type !== "credit_card" || !account.credit_limit_minor) return null;
   const fmt = (m: number) => formatMoney(m, account.currency, profile.locale);
-  const available = account.credit_limit_minor + account.balance_minor;
+  // The entry being edited is already part of the balance: take it out first, so it isn't counted twice.
+  const adds = !!initial && (initial.kind === "income" || initial.transfer_dir === "in");
+  const own = !initial ? 0 : initial.account_id === account.id ? (adds ? 1 : -1) : initial.counterpart_account_id === account.id ? (adds ? -1 : 1) : 0;
+  const available = account.credit_limit_minor + account.balance_minor - own * (initial?.amount_minor ?? 0);
   const typed = parseAmount(amount, account.currency) ?? 0;
   const spends = kind !== "income" && typed > 0;
   const after = kind === "income" ? available + typed : available - typed;
@@ -74,17 +78,24 @@ function Inner({ accounts, categories, initial, onSaved, onOffer }: { accounts: 
   // currency the user expects; only fall back to other currencies when no such account exists.
   const inBase = accounts.filter((a) => a.currency === profile.base_currency);
   const pool = inBase.length ? inBase : accounts;
-  const defaultAccount = initial?.account_id ?? (pool.find((a) => a.id === lastAccount) ?? pool[0]).id;
+  // A transfer opened from the receiving account's list is the same transfer: always show it from where the money left.
+  const received = initial?.transfer_dir === "in" && !!initial.counterpart_account_id;
+  const defaultAccount = (received ? initial.counterpart_account_id : initial?.account_id) ?? (pool.find((a) => a.id === lastAccount) ?? pool[0]).id;
 
   const [kind, setKind] = useState<Kind>(initial?.kind ?? "expense");
   const [accountId, setAccountId] = useState(defaultAccount);
-  const [toAccountId, setToAccountId] = useState(initial?.counterpart_account_id ?? accounts.find((a) => a.id !== defaultAccount)?.id ?? "");
+  const [toAccountId, setToAccountId] = useState((received ? initial.account_id : initial?.counterpart_account_id) ?? accounts.find((a) => a.id !== defaultAccount)?.id ?? "");
   const account = accounts.find((a) => a.id === accountId) ?? accounts[0];
   const sym = currencySymbol(account.currency, profile.locale);
   const multiCurrency = new Set(accounts.map((a) => a.currency)).size > 1 || accounts.some((a) => a.currency !== profile.base_currency);
   const accountLabel = (a: Account) => (multiCurrency ? `${a.name} · ${a.currency}` : a.name);
   const [amount, setAmount] = useState(initial ? minorToInput(initial.amount_minor, initial.currency) : "");
-  const [categoryId, setCategoryId] = useState(initial?.category_id ?? "");
+  // Money credited to a card is a refund: it takes the category of the spending it gives back.
+  const catKindFor = (k: Kind, a?: Account) => (k === "income" && a?.type !== "credit_card" ? "income" : "expense");
+  const [categoryId, setCategoryId] = useState(() => {
+    const c = categories.find((x) => x.id === initial?.category_id);
+    return c && initial && c.kind === catKindFor(initial.kind, account) ? c.id : "";
+  });
   const [date, setDate] = useState(initial?.occurred_on ?? todayStr());
   const [payee, setPayee] = useState(initial?.payee ?? "");
   const [note, setNote] = useState(initial?.note ?? "");
@@ -101,21 +112,46 @@ function Inner({ accounts, categories, initial, onSaved, onOffer }: { accounts: 
   const [offer, setOffer] = useState<{ id: string; payee: string; count: number; categoryId: string } | null>(null);
   const idemKey = useRef(uuid());
 
-  const catKind = kind === "income" ? "income" : "expense";
+  const catKind = catKindFor(kind, account);
+  const refund = kind === "income" && account.type === "credit_card";
   const groups = useMemo(() => (kind === "transfer" ? [] : categoryOptions(categories, catKind)), [categories, kind, catKind]);
   const recent = useMemo(
     () => (kind === "transfer" ? [] : recentIds().map((id) => categories.find((c) => c.id === id && c.kind === catKind)).filter(Boolean).slice(0, 5) as Category[]),
     [categories, kind, catKind],
   );
 
+  // The account an entry was on before it was switched to a transfer, so switching back returns to it.
+  const home = useRef<string | null>(null);
   function changeKind(k: Kind) {
+    if (k === kind) return;
     setKind(k);
     setCategoryId("");
     setParts(null);
-    if (k === "transfer" && (!toAccountId || toAccountId === accountId)) setToAccountId(accounts.find((a) => a.id !== accountId)?.id ?? "");
+    if (k === "transfer") {
+      home.current = accountId;
+      if (kind === "income") {
+        // Money that came in to this account: it is the destination, and the source is where the money came from.
+        const others = accounts.filter((a) => a.id !== accountId && a.currency === account.currency);
+        const from = others.find((a) => a.type === "bank") ?? others.find((a) => a.type !== "credit_card") ?? others[0];
+        if (from) {
+          setAccountId(from.id);
+          setToAccountId(accountId);
+          return;
+        }
+      }
+      if (!toAccountId || toAccountId === accountId) setToAccountId(accounts.find((a) => a.id !== accountId)?.id ?? "");
+    } else if (kind === "transfer") {
+      const back = home.current && [accountId, toAccountId].includes(home.current) ? home.current : k === "income" ? toAccountId : accountId;
+      if (back) setAccountId(back);
+      home.current = null;
+    }
   }
   function changeFrom(id: string) {
     setAccountId(id);
+    if (catKindFor(kind, accounts.find((a) => a.id === id)) !== catKind) {
+      setCategoryId("");
+      setParts(null);
+    }
     // The destination can't be the account the money leaves from.
     if (toAccountId === id) setToAccountId(accounts.find((a) => a.id !== id)?.id ?? "");
   }
@@ -178,6 +214,8 @@ function Inner({ accounts, categories, initial, onSaved, onOffer }: { accounts: 
         // The offer is a nicety: if looking it up fails, the transaction is saved all the same.
         const sim = await api<{ payee: string | null; count: number }>(`/transactions/${savedId}/similar`).catch(() => null);
         if (sim && sim.count > 0) {
+          // Already saved: refresh the lists behind this dialog now, however it is closed.
+          bump();
           onOffer?.(true);
           setOffer({ id: savedId, payee: sim.payee ?? payee.trim(), count: sim.count, categoryId });
           return;
@@ -239,7 +277,7 @@ function Inner({ accounts, categories, initial, onSaved, onOffer }: { accounts: 
         onChange={changeKind}
         options={[
           { value: "expense", label: "Expense" },
-          { value: "income", label: "Income" },
+          { value: "income", label: refund ? "Refund" : "Income" },
           { value: "transfer", label: "Transfer" },
         ]}
       />
@@ -285,9 +323,10 @@ function Inner({ accounts, categories, initial, onSaved, onOffer }: { accounts: 
         </p>
       )}
 
-      <CreditLeft account={account} kind={kind} amount={amount} />
+      <CreditLeft account={account} kind={kind} amount={amount} initial={initial} />
+      {refund && <p className="rounded-xl bg-surface-2 px-3 py-2 text-xs text-muted">A refund lowers your spending in the category you pick. If this was you paying the card bill, choose Transfer instead.</p>}
 
-      <div className="grid gap-3 sm:grid-cols-2">
+      <div className="grid grid-cols-1 gap-3 sm:grid-cols-2">
         <Field label={kind === "transfer" ? "From account" : "Account"}>
           <Select value={accountId} onChange={(e) => changeFrom(e.target.value)}>
             {accounts.map((a) => (
@@ -330,7 +369,7 @@ function Inner({ accounts, categories, initial, onSaved, onOffer }: { accounts: 
         <Field label="Date">
           <DateField required data-missing="Pick the date this happened. Today is a safe default." value={date} onChange={setDate} />
         </Field>
-        <Field label={kind === "income" ? "Source" : "Payee"}>
+        <Field label={refund ? "Refund from" : kind === "income" ? "Source" : "Payee"}>
           <Input value={payee} onChange={(e) => setPayee(e.target.value)} maxLength={200} placeholder="Optional" />
         </Field>
       </div>

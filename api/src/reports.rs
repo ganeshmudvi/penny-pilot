@@ -24,7 +24,7 @@ struct MonthQuery {
     month: Option<String>,
 }
 
-fn month_bounds(month: &Option<String>) -> AppResult<(NaiveDate, NaiveDate)> {
+fn month_bounds(month: &Option<String>, today: NaiveDate) -> AppResult<(NaiveDate, NaiveDate)> {
     let start = match month {
         Some(m) => NaiveDate::parse_from_str(&format!("{m}-01"), "%Y-%m-%d")
             .ok()
@@ -32,10 +32,7 @@ fn month_bounds(month: &Option<String>) -> AppResult<(NaiveDate, NaiveDate)> {
             .ok_or_else(|| {
                 AppError::BadRequest("month must be YYYY-MM, between 1970 and 2100".into())
             })?,
-        None => {
-            let t = chrono::Utc::now().date_naive();
-            NaiveDate::from_ymd_opt(t.year(), t.month(), 1).unwrap_or(t)
-        }
+        None => NaiveDate::from_ymd_opt(today.year(), today.month(), 1).unwrap_or(today),
     };
     let next = if start.month() == 12 {
         NaiveDate::from_ymd_opt(start.year() + 1, 1, 1)
@@ -56,9 +53,9 @@ async fn list_budgets(
     user: AuthUser,
     Query(q): Query<MonthQuery>,
 ) -> AppResult<Json<Vec<BudgetRow>>> {
-    let (from, to) = month_bounds(&q.month)?;
+    let (today, _) = crate::insights::today_for(&state, user.id).await?;
+    let (from, to) = month_bounds(&q.month, today)?;
     // The current month is measured up to today; other months at their last day.
-    let today = chrono::Utc::now().date_naive();
     let on = if today >= from && today <= to {
         today
     } else {
@@ -223,7 +220,10 @@ struct SeriesPoint {
 struct Dashboard {
     net_balance_minor: i64,
     income_minor: i64,
+    /// Spending after refunds on credit cards.
     expense_minor: i64,
+    /// The refunds already taken off `expense_minor`.
+    refunds_minor: i64,
     by_category: Vec<CategorySpend>,
     series: Vec<SeriesPoint>,
     series_unit: &'static str,
@@ -273,10 +273,11 @@ async fn dashboard(
     .fetch_one(&state.db)
     .await?;
 
-    let (income_minor, expense_minor): (i64, i64) = sqlx::query_as(
+    let (income_minor, expense_minor, refunds_minor): (i64, i64, i64) = sqlx::query_as(
         "SELECT COALESCE(SUM(convert_minor(amount_minor, currency, $4)) FILTER (WHERE kind='income'),0)::bigint,
-                COALESCE(SUM(convert_minor(amount_minor, currency, $4)) FILTER (WHERE kind='expense'),0)::bigint
-         FROM transactions WHERE user_id=$1 AND deleted_at IS NULL AND occurred_on BETWEEN $2 AND $3",
+                COALESCE(SUM(convert_minor(amount_minor, currency, $4)) FILTER (WHERE kind='expense'),0)::bigint,
+                COALESCE(-SUM(convert_minor(amount_minor, currency, $4)) FILTER (WHERE card_credit='refund'),0)::bigint
+         FROM txn_flow WHERE user_id=$1 AND deleted_at IS NULL AND occurred_on BETWEEN $2 AND $3",
     )
     .bind(user.id)
     .bind(q.from)
@@ -311,7 +312,7 @@ async fn dashboard(
         "SELECT date_trunc($4, t.occurred_on)::date AS bucket,
                 COALESCE(SUM(convert_minor(amount_minor, currency, $5)) FILTER (WHERE kind='income'),0)::bigint AS income_minor,
                 COALESCE(SUM(convert_minor(amount_minor, currency, $5)) FILTER (WHERE kind='expense'),0)::bigint AS expense_minor
-         FROM transactions t
+         FROM txn_flow t
          WHERE t.user_id=$1 AND t.kind IN ('income','expense') AND t.deleted_at IS NULL AND t.occurred_on BETWEEN $2 AND $3
          GROUP BY 1 ORDER BY 1",
     )
@@ -348,6 +349,7 @@ async fn dashboard(
         net_balance_minor,
         income_minor,
         expense_minor,
+        refunds_minor,
         by_category,
         series,
         series_unit: unit,
@@ -360,12 +362,17 @@ async fn dashboard(
 
 /// Monthly-equivalent cost of all active subscriptions.
 pub async fn subscription_monthly_total(state: &AppState, user_id: Uuid) -> AppResult<i64> {
+    Ok(subscription_totals(state, user_id).await?.0)
+}
+
+/// Monthly and yearly cost of all active subscriptions, in the base currency.
+pub async fn subscription_totals(state: &AppState, user_id: Uuid) -> AppResult<(i64, i64)> {
     let total: Option<f64> = sqlx::query_scalar(
         "SELECT SUM(convert_minor(r.amount_minor, a.currency, u.base_currency)::float8 * CASE r.frequency
-                WHEN 'daily' THEN 30.4375 / r.interval_n
-                WHEN 'weekly' THEN 4.348125 / r.interval_n
-                WHEN 'monthly' THEN 1.0 / r.interval_n
-                WHEN 'yearly' THEN 1.0 / (12.0 * r.interval_n) END)
+                WHEN 'daily' THEN 365.25 / r.interval_n
+                WHEN 'weekly' THEN 52.1775 / r.interval_n
+                WHEN 'monthly' THEN 12.0 / r.interval_n
+                WHEN 'yearly' THEN 1.0 / r.interval_n END)
          FROM subscriptions s JOIN recurring_rules r ON r.id = s.rule_id
          JOIN accounts a ON a.id = r.account_id JOIN users u ON u.id = s.user_id
          WHERE s.user_id = $1 AND s.cancelled_at IS NULL AND r.status = 'active'",
@@ -373,7 +380,8 @@ pub async fn subscription_monthly_total(state: &AppState, user_id: Uuid) -> AppR
     .bind(user_id)
     .fetch_one(&state.db)
     .await?;
-    Ok(total.unwrap_or(0.0).round() as i64)
+    let yearly = total.unwrap_or(0.0);
+    Ok(((yearly / 12.0).round() as i64, yearly.round() as i64))
 }
 
 pub fn routes() -> Router<AppState> {

@@ -58,7 +58,7 @@ export function WhatIfCard({ forecast, days, min }: { forecast: Forecast; days: 
     <Card className="mt-4">
       <CardTitle>What if…?</CardTitle>
       <p className="mb-3 text-sm text-muted">Try a purchase, a windfall, a cancelled bill or a price change and see how the next {days} days move. Nothing here is saved.</p>
-      <form onSubmit={addOneOff} noValidate className="grid gap-3 sm:grid-cols-6">
+      <form onSubmit={addOneOff} noValidate className="grid grid-cols-1 gap-3 sm:grid-cols-6">
         <div className="sm:col-span-2"><Field label="One-off on"><DateField required data-missing="Pick the day it would happen." value={date} onChange={setDate} /></Field></div>
         <div className="sm:col-span-2"><Field label={`Amount (${cur})`}><AmountInput currency={cur} required data-missing="How much would it be?" value={amount} onChange={(e) => setAmount(e.target.value)} placeholder="0.00" /></Field></div>
         <div className="sm:col-span-2"><Field label="Money"><Select value={dir} onChange={(e) => setDir(e.target.value as "in" | "out")}><option value="out">Going out</option><option value="in">Coming in</option></Select></Field></div>
@@ -66,7 +66,7 @@ export function WhatIfCard({ forecast, days, min }: { forecast: Forecast; days: 
         <div className="flex items-end sm:col-span-2"><Button type="submit" variant="soft" className="w-full">Add one-off</Button></div>
       </form>
       {rules.length > 0 && (
-        <div className="mt-3 grid gap-3 sm:grid-cols-2">
+        <div className="mt-3 grid grid-cols-1 gap-3 sm:grid-cols-2">
           <div className="flex items-end gap-2">
             <div className="min-w-0 flex-1"><Field label="Skip a scheduled item"><Select value={skipPick} onChange={(e) => setSkipPick(e.target.value)}><option value="">Choose…</option>{rules.map((r) => <option key={r.rule_id} value={r.rule_id!}>{r.label}</option>)}</Select></Field></div>
             <Button variant="soft" disabled={!skipPick || skips.includes(skipPick)} onClick={() => { setSkips([...skips, skipPick]); setSkipPick(""); setResult(null); }}>Skip</Button>
@@ -92,7 +92,7 @@ export function WhatIfCard({ forecast, days, min }: { forecast: Forecast; days: 
       <ErrorNote message={error} />
       <div className="mt-3"><Button onClick={run} disabled={busy || count === 0}>{busy ? "Working it out…" : "Show the effect"}</Button></div>
       {result && (
-        <div className="mt-4 grid gap-3 sm:grid-cols-3" role="status">
+        <div className="mt-4 grid grid-cols-1 gap-3 sm:grid-cols-3" role="status">
           <div className="rounded-xl bg-surface-2 p-3"><p className="text-xs text-muted">Balance in {days} days</p><p className="text-lg font-semibold"><Money minor={result.scenario.series.at(-1)?.expected_minor ?? 0} currency={cur} /></p><p className="text-xs">{diff(result.end_diff_minor)} vs now</p></div>
           <div className="rounded-xl bg-surface-2 p-3"><p className="text-xs text-muted">Lowest point</p><p className="text-lg font-semibold"><Money minor={result.scenario.lowest?.expected_minor ?? 0} currency={cur} /></p><p className="text-xs">{diff(result.lowest_diff_minor)} vs now</p></div>
           <div className="rounded-xl bg-surface-2 p-3"><p className="text-xs text-muted">Safe to spend this week</p><p className="text-lg font-semibold"><Money minor={result.scenario.safe_to_spend.week_minor} currency={cur} /></p><p className="text-xs">{diff(result.safe_to_spend_diff_minor)} vs now</p></div>

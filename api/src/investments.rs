@@ -13,6 +13,7 @@ use sqlx::FromRow;
 use uuid::Uuid;
 
 use crate::{
+    accounts::SIGNED_AMOUNT,
     auth::AuthUser,
     error::{AppError, AppResult},
     recurring::{insert_rule, run_due, NewRule},
@@ -52,43 +53,46 @@ struct PlansResp {
     monthly_total_minor: i64,
 }
 
-const SELECT: &str = "SELECT p.id, p.kind, p.name, p.notes, p.account_id, p.rule_id, a.currency,
-        (a.opening_balance_minor + COALESCE((SELECT SUM(CASE t.transfer_dir WHEN 'in' THEN t.amount_minor ELSE -t.amount_minor END)
+fn select() -> String {
+    format!("SELECT p.id, p.kind, p.name, p.notes, p.account_id, p.rule_id, a.currency,
+        (a.opening_balance_minor + COALESCE((SELECT SUM({SIGNED_AMOUNT})
             FROM transactions t WHERE t.account_id = a.id AND t.deleted_at IS NULL), 0))::bigint AS invested_minor,
         r.amount_minor AS instalment_minor, r.frequency, r.interval_n,
         CASE WHEN r.status = 'active' THEN r.next_run_on END AS next_instalment_on,
         fa.name AS from_account_name, p.maturity_on,
         CASE WHEN p.closed_at IS NOT NULL THEN 'closed' WHEN r.id IS NULL OR r.status = 'ended' THEN 'ended' ELSE 'active' END AS status,
-        CASE WHEN p.closed_at IS NOT NULL OR r.id IS NULL OR r.status <> 'active' THEN 0
+        CASE WHEN p.closed_at IS NOT NULL OR r.id IS NULL OR r.status <> 'active' OR p.kind = 'fd' THEN 0
              ELSE ROUND(r.amount_minor::float8 * CASE r.frequency
                 WHEN 'daily' THEN 30.4375 / r.interval_n WHEN 'weekly' THEN 4.348125 / r.interval_n
                 WHEN 'monthly' THEN 1.0 / r.interval_n ELSE 1.0 / (12.0 * r.interval_n) END)::bigint END AS monthly_equivalent_minor
      FROM investment_plans p
      JOIN accounts a ON a.id = p.account_id
      LEFT JOIN recurring_rules r ON r.id = p.rule_id
-     LEFT JOIN accounts fa ON fa.id = r.account_id";
+     LEFT JOIN accounts fa ON fa.id = r.account_id")
+}
 
 async fn list(State(state): State<AppState>, user: AuthUser) -> AppResult<Json<PlansResp>> {
     let items = sqlx::query_as::<_, PlanOut>(&format!(
-        "{SELECT} WHERE p.user_id = $1 ORDER BY (p.closed_at IS NOT NULL), p.created_at"
+        "{} WHERE p.user_id = $1 ORDER BY (p.closed_at IS NOT NULL), p.created_at",
+        select()
     ))
     .bind(user.id)
     .fetch_all(&state.db)
     .await?;
-    let (invested_total_minor, monthly_total_minor): (i64, i64) = sqlx::query_as(
+    let (invested_total_minor, monthly_total_minor): (i64, i64) = sqlx::query_as(&format!(
         "SELECT COALESCE(SUM(convert_minor(x.invested, x.currency, u.base_currency)), 0)::bigint,
                 COALESCE(SUM(convert_minor(x.monthly, x.currency, u.base_currency)), 0)::bigint
          FROM (SELECT a.currency,
-                  (a.opening_balance_minor + COALESCE((SELECT SUM(CASE t.transfer_dir WHEN 'in' THEN t.amount_minor ELSE -t.amount_minor END)
+                  (a.opening_balance_minor + COALESCE((SELECT SUM({SIGNED_AMOUNT})
                       FROM transactions t WHERE t.account_id = a.id AND t.deleted_at IS NULL), 0))::bigint AS invested,
-                  CASE WHEN p.closed_at IS NOT NULL OR r.id IS NULL OR r.status <> 'active' THEN 0
+                  CASE WHEN p.closed_at IS NOT NULL OR r.id IS NULL OR r.status <> 'active' OR p.kind = 'fd' THEN 0
                        ELSE ROUND(r.amount_minor::float8 * CASE r.frequency
                           WHEN 'daily' THEN 30.4375 / r.interval_n WHEN 'weekly' THEN 4.348125 / r.interval_n
                           WHEN 'monthly' THEN 1.0 / r.interval_n ELSE 1.0 / (12.0 * r.interval_n) END)::bigint END AS monthly
                FROM investment_plans p JOIN accounts a ON a.id = p.account_id LEFT JOIN recurring_rules r ON r.id = p.rule_id
                WHERE p.user_id = $1) x
          CROSS JOIN users u WHERE u.id = $1",
-    )
+    ))
     .bind(user.id)
     .fetch_one(&state.db)
     .await?;
@@ -244,7 +248,7 @@ async fn create(
 
 async fn load(state: &AppState, uid: Uuid, id: Uuid) -> AppResult<PlanOut> {
     Ok(
-        sqlx::query_as::<_, PlanOut>(&format!("{SELECT} WHERE p.id = $1 AND p.user_id = $2"))
+        sqlx::query_as::<_, PlanOut>(&format!("{} WHERE p.id = $1 AND p.user_id = $2", select()))
             .bind(id)
             .bind(uid)
             .fetch_one(&state.db)

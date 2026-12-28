@@ -448,6 +448,10 @@ async fn apply(
         .bind(&to)
         .execute(&mut *tx)
         .await?;
+        sqlx::query("SELECT rebalance_splits($1)")
+            .bind(user.id)
+            .execute(&mut *tx)
+            .await?;
         accounts_changed = sqlx::query(&format!(
             "UPDATE accounts SET opening_balance_minor = {acct_fn}(opening_balance_minor, currency, $2),
                 credit_limit_minor = {acct_fn}(credit_limit_minor, currency, $2), currency = $2
@@ -480,6 +484,9 @@ async fn apply(
         .bind(&to)
         .execute(&mut *tx)
         .await?;
+    }
+    if req.mode == "relabel" && from != to {
+        crate::accounts::relabel_goals(&mut tx, user.id, &from, &to, None).await?;
     }
     sqlx::query("UPDATE users SET base_currency = $2 WHERE id = $1")
         .bind(user.id)

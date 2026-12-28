@@ -1,7 +1,8 @@
 "use client";
 import { useState } from "react";
 import { useApi } from "@/lib/hooks";
-import { Card, ErrorNote, Loading, PageHeader, Segmented } from "@/components/ui";
+import { Card, ErrorNote, PageHeader, Segmented, Empty } from "@/components/ui";
+import { CardListSkeleton } from "@/components/skeletons";
 
 interface Ev { id: number; email: string | null; event: string; ip: string | null; created_at: string }
 
@@ -23,9 +24,9 @@ export default function Activity() {
         <Segmented label="Filter" value={kind} onChange={setKind} options={[{ value: "all", label: "Everything" }, { value: "admin", label: "Admin actions" }, { value: "failed", label: "Failures" }]} />
       </div>
       {ev.error && <ErrorNote message={ev.error} />}
-      {!ev.data ? <Loading /> : (
+      {!ev.data ? <CardListSkeleton rows={8} /> : (
         <Card className="!p-2">
-          {ev.data.length === 0 ? <p className="p-4 text-sm text-muted">Nothing here yet.</p> : (
+          {ev.data.length === 0 ? <Empty title="Nothing here yet" hint="Sign-ins and changes to accounts are listed as they happen." /> : (
             <ul className="divide-y divide-border text-sm">
               {ev.data.map((e) => (
                 <li key={e.id} className="flex flex-col gap-0.5 px-3 py-2.5 sm:flex-row sm:items-center sm:justify-between">

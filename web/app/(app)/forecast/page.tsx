@@ -6,7 +6,8 @@ import { useApi } from "@/lib/hooks";
 import { fmtDate, formatMoney, minorDigits, minorToInput, parseAmount } from "@/lib/format";
 import { useSession } from "@/components/session";
 import { WhatIfCard } from "@/components/whatif-card";
-import { AmountInput, Card, CardTitle, Empty, ErrorNote, Field, Loading, Money, PageHeader, Segmented } from "@/components/ui";
+import { AmountInput, Card, CardTitle, Empty, ErrorNote, Field, Money, PageHeader, Segmented, Figure } from "@/components/ui";
+import { StatsSkeleton } from "@/components/skeletons";
 
 const KEY = "fin.forecast.min";
 
@@ -41,11 +42,11 @@ export default function ForecastPage() {
     <>
       <PageHeader title="Forecast" />
       <ErrorNote message={error} />
-      <div className="mb-4 grid gap-3 sm:grid-cols-2">
+      <div className="mb-4 grid grid-cols-1 gap-3 sm:grid-cols-2">
         <Segmented label="Horizon" value={days} onChange={setDays} options={[{ value: "30", label: "30 days" }, { value: "60", label: "60 days" }, { value: "90", label: "90 days" }]} />
         <Field label="Warn me if my balance dips below"><AmountInput currency={cur} value={minText} onChange={(e) => changeMin(e.target.value)} placeholder="0.00" /></Field>
       </div>
-      {loading && !data && <Loading />}
+      {loading && !data && <StatsSkeleton n={3} chart rows={4} />}
       {data && (
         <>
           {data.first_breach ? (
@@ -59,10 +60,10 @@ export default function ForecastPage() {
           ) : (
             <p className="mb-4 rounded-2xl bg-income/10 px-4 py-3 text-sm text-income">Smooth sailing: your balance stays above {fmt(data.min_balance_minor)} for the next {data.days} days.</p>
           )}
-          <div className="mb-4 grid gap-4 sm:grid-cols-3">
-            <Card><p className="text-sm text-muted">Safe to spend this week</p><p className="mt-1 text-3xl font-semibold"><Money minor={data.safe_to_spend.week_minor} currency={cur} /></p><p className="mt-1 text-xs text-muted">About <Money minor={data.safe_to_spend.per_day_minor} currency={cur} /> a day, after <Money minor={data.safe_to_spend.committed_minor} currency={cur} /> of bills{data.safe_to_spend.goals_minor > 0 && <> and <Money minor={data.safe_to_spend.goals_minor} currency={cur} /> for goals</>}. Expected income isn’t counted until it lands.</p></Card>
-            <Card><p className="text-sm text-muted">Spendable now</p><p className="mt-1 text-2xl font-semibold"><Money minor={data.start_balance_minor} currency={cur} /></p><p className="mt-1 text-xs text-muted">Bank, cash, wallet and savings accounts.</p></Card>
-            <Card><p className="text-sm text-muted">Lowest point</p><p className="mt-1 text-2xl font-semibold"><Money minor={data.lowest?.expected_minor ?? 0} currency={cur} /></p><p className="mt-1 text-xs text-muted">{data.lowest ? fmtDate(data.lowest.date) : "-"}</p></Card>
+          <div className="mb-4 grid grid-cols-1 gap-4 sm:grid-cols-3">
+            <Card><p className="text-sm text-muted">Safe to spend this week</p><Figure><Money minor={data.safe_to_spend.week_minor} currency={cur} /></Figure><p className="mt-1 text-xs text-muted">About <Money minor={data.safe_to_spend.per_day_minor} currency={cur} /> a day, after <Money minor={data.safe_to_spend.committed_minor} currency={cur} /> of bills{data.safe_to_spend.goals_minor > 0 && <> and <Money minor={data.safe_to_spend.goals_minor} currency={cur} /> for goals</>}. Expected income isn’t counted until it lands.</p></Card>
+            <Card><p className="text-sm text-muted">Spendable now</p><Figure size="md"><Money minor={data.start_balance_minor} currency={cur} /></Figure><p className="mt-1 text-xs text-muted">Bank, cash, wallet and savings accounts.</p></Card>
+            <Card><p className="text-sm text-muted">Lowest point</p><Figure size="md"><Money minor={data.lowest?.expected_minor ?? 0} currency={cur} /></Figure><p className="mt-1 text-xs text-muted">{data.lowest ? fmtDate(data.lowest.date) : "-"}</p></Card>
           </div>
           <Card>
             <CardTitle>Projected balance</CardTitle>
