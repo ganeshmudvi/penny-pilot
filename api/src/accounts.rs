@@ -169,6 +169,38 @@ struct UpdateAccount {
     currency_mode: Option<String>,
 }
 
+/// Goals carry their own currency. When a label is corrected without converting, they are corrected with it (all goals
+/// in the old currency, or only those tracking one account), so progress stays the same.
+pub async fn relabel_goals(
+    conn: &mut sqlx::PgConnection,
+    user_id: Uuid,
+    from: &str,
+    to: &str,
+    account: Option<Uuid>,
+) -> AppResult<()> {
+    sqlx::query(
+        "UPDATE goal_contributions c SET amount_minor = relabel_minor(c.amount_minor, $2, $3)
+         FROM goals g WHERE g.id = c.goal_id AND g.user_id = $1 AND g.currency = $2 AND ($4::uuid IS NULL OR g.account_id = $4)",
+    )
+    .bind(user_id)
+    .bind(from)
+    .bind(to)
+    .bind(account)
+    .execute(&mut *conn)
+    .await?;
+    sqlx::query(
+        "UPDATE goals SET target_minor = GREATEST(1, relabel_minor(target_minor, $2, $3)), currency = $3
+         WHERE user_id = $1 AND currency = $2 AND ($4::uuid IS NULL OR account_id = $4)",
+    )
+    .bind(user_id)
+    .bind(from)
+    .bind(to)
+    .bind(account)
+    .execute(&mut *conn)
+    .await?;
+    Ok(())
+}
+
 async fn change_account_currency(
     state: &AppState,
     user_id: Uuid,
@@ -280,6 +312,13 @@ async fn change_account_currency(
     .bind(&to)
     .execute(&mut *tx)
     .await?;
+    sqlx::query("SELECT rebalance_splits($1)")
+        .bind(user_id)
+        .execute(&mut *tx)
+        .await?;
+    if mode == "relabel" {
+        relabel_goals(&mut tx, user_id, &from, &to, Some(id)).await?;
+    }
     sqlx::query(&format!(
         "UPDATE accounts SET opening_balance_minor = {f}(opening_balance_minor, currency, $3),
             credit_limit_minor = {f}(credit_limit_minor, currency, $3), currency = $3
@@ -312,19 +351,20 @@ async fn reconcile(
     Json(req): Json<Reconcile>,
 ) -> AppResult<Json<Account>> {
     check_opening(Some(req.balance_minor))?;
-    let as_of = req.as_of.unwrap_or_else(|| chrono::Utc::now().date_naive());
+    let mut tx = state.db.begin().await?;
     let sql = format!(
         "UPDATE accounts a SET opening_balance_minor = $3 - COALESCE(
             (SELECT SUM({SIGNED_AMOUNT})::bigint FROM transactions t
-             WHERE t.account_id = a.id AND t.deleted_at IS NULL AND t.occurred_on <= $4), 0)
+             WHERE t.account_id = a.id AND t.deleted_at IS NULL AND t.occurred_on <= COALESCE($4,
+                (SELECT (now() AT TIME ZONE u.timezone)::date FROM users u WHERE u.id = a.user_id))), 0)
          WHERE a.id = $1 AND a.user_id = $2"
     );
     let done = sqlx::query(&sql)
         .bind(id)
         .bind(user.id)
         .bind(req.balance_minor)
-        .bind(as_of)
-        .execute(&state.db)
+        .bind(req.as_of)
+        .execute(&mut *tx)
         .await?;
     if done.rows_affected() == 0 {
         return Err(AppError::NotFound);
@@ -332,9 +372,10 @@ async fn reconcile(
     check_opening(
         sqlx::query_scalar::<_, i64>("SELECT opening_balance_minor FROM accounts WHERE id = $1")
             .bind(id)
-            .fetch_optional(&state.db)
+            .fetch_optional(&mut *tx)
             .await?,
     )?;
+    tx.commit().await?;
     let acc = fetch_accounts(&state, user.id, Some(id))
         .await?
         .into_iter()

@@ -75,9 +75,9 @@ async fn overview(State(s): State<AppState>, user: AuthUser) -> AppResult<Json<O
         .fetch_one(&s.db)
         .await?;
     let income: i64 = sqlx::query_scalar(
-        "SELECT COALESCE(SUM(convert_minor(amount_minor, currency, $2)), 0)::bigint FROM transactions
+        "SELECT COALESCE(SUM(convert_minor(amount_minor, currency, $2)), 0)::bigint FROM txn_flow
          WHERE user_id = $1 AND kind = 'income' AND deleted_at IS NULL
-           AND occurred_on >= date_trunc('month', CURRENT_DATE)::date AND occurred_on <= CURRENT_DATE",
+           AND occurred_on >= date_trunc('month', (SELECT (now() AT TIME ZONE timezone)::date FROM users WHERE id = $1))::date AND occurred_on <= (SELECT (now() AT TIME ZONE timezone)::date FROM users WHERE id = $1)",
     )
     .bind(user.id)
     .bind(&base)
@@ -85,7 +85,7 @@ async fn overview(State(s): State<AppState>, user: AuthUser) -> AppResult<Json<O
     .await?;
     let assigned: i64 = sqlx::query_scalar(
         "SELECT COALESCE(SUM(m.amount_minor), 0)::bigint FROM envelope_moves m JOIN envelopes e ON e.id = m.envelope_id
-         WHERE e.user_id = $1 AND m.made_on >= date_trunc('month', CURRENT_DATE)::date",
+         WHERE e.user_id = $1 AND m.made_on >= date_trunc('month', (SELECT (now() AT TIME ZONE timezone)::date FROM users WHERE id = $1))::date",
     )
     .bind(user.id)
     .fetch_one(&s.db)
@@ -229,6 +229,7 @@ async fn allocate(
         ));
     }
     check_date(b.made_on)?;
+    let (today, _) = crate::insights::today_for(&s, user.id).await?;
     // Lock the envelope so two simultaneous moves can't both pass the balance check.
     let mut tx = s.db.begin().await?;
     let locked: Option<Uuid> =
@@ -259,8 +260,8 @@ async fn allocate(
         .note
         .map(|n| n.trim().chars().take(200).collect::<String>())
         .filter(|n| !n.is_empty());
-    sqlx::query("INSERT INTO envelope_moves (envelope_id, amount_minor, made_on, note) VALUES ($1,$2,COALESCE($3, CURRENT_DATE),$4)")
-        .bind(id).bind(b.amount_minor).bind(b.made_on).bind(note)
+    sqlx::query("INSERT INTO envelope_moves (envelope_id, amount_minor, made_on, note) VALUES ($1,$2,$3,$4)")
+        .bind(id).bind(b.amount_minor).bind(b.made_on.unwrap_or(today)).bind(note)
         .execute(&mut *tx).await?;
     tx.commit().await?;
     Ok(Json(fetch(&s, user.id, Some(id)).await?.remove(0)))
@@ -283,6 +284,7 @@ async fn transfer(
             "Pick two different envelopes and an amount above zero.".into(),
         ));
     }
+    let (today, _) = crate::insights::today_for(&s, user.id).await?;
     // Lock both envelopes in a fixed (id) order so concurrent moves can't deadlock or overdraw.
     let mut tx = s.db.begin().await?;
     let locked: Vec<Uuid> = sqlx::query_scalar(
@@ -316,8 +318,8 @@ async fn transfer(
         ));
     }
     for (id, amt) in [(b.from, -b.amount_minor), (b.to, b.amount_minor)] {
-        sqlx::query("INSERT INTO envelope_moves (envelope_id, amount_minor, note) VALUES ($1,$2,'Moved between envelopes')")
-            .bind(id).bind(amt).execute(&mut *tx).await?;
+        sqlx::query("INSERT INTO envelope_moves (envelope_id, amount_minor, made_on, note) VALUES ($1,$2,$3,'Moved between envelopes')")
+            .bind(id).bind(amt).bind(today).execute(&mut *tx).await?;
     }
     tx.commit().await?;
     overview(State(s), user).await

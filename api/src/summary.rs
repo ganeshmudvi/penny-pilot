@@ -86,7 +86,7 @@ pub async fn build(state: &AppState, user_id: Uuid, first: NaiveDate) -> AppResu
                 "SELECT COALESCE(SUM(convert_minor(amount_minor, currency, $4)) FILTER (WHERE kind = 'income'), 0)::bigint,
                         COALESCE(SUM(convert_minor(amount_minor, currency, $4)) FILTER (WHERE kind = 'expense'), 0)::bigint,
                         count(*)::bigint
-                 FROM transactions WHERE user_id = $1 AND deleted_at IS NULL AND kind IN ('income','expense')
+                 FROM txn_flow WHERE user_id = $1 AND deleted_at IS NULL AND kind IN ('income','expense')
                    AND occurred_on BETWEEN $2 AND $3",
             )
             .bind(user_id)
@@ -154,7 +154,7 @@ pub async fn build(state: &AppState, user_id: Uuid, first: NaiveDate) -> AppResu
         expense_minor: expense,
         net_minor: income - expense,
         savings_rate_pct: (income > 0)
-            .then(|| ((income - expense) as i128 * 100 / income as i128) as i64),
+            .then(|| ((income - expense) as i128 * 100 / income as i128).min(100) as i64),
         previous_income_minor: p_income,
         previous_expense_minor: p_expense,
         transactions: count,
@@ -182,8 +182,9 @@ async fn get_summary(
             .ok()
             .filter(|d| (1970..=2100).contains(&d.year()))
             .ok_or_else(|| AppError::BadRequest("month must be YYYY-MM".into()))?,
-        None => chrono::Utc::now()
-            .date_naive()
+        None => crate::insights::today_for(&state, user.id)
+            .await?
+            .0
             .with_day(1)
             .expect("valid date"),
     };

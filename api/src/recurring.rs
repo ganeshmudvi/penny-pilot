@@ -13,7 +13,7 @@ use uuid::Uuid;
 use crate::{
     auth::AuthUser,
     error::{AppError, AppResult},
-    reports::subscription_monthly_total,
+    reports::subscription_totals,
     txns::{create_txn, NewTxn},
     AppState,
 };
@@ -198,6 +198,16 @@ async fn post_occurrence(
     Ok(txn_id)
 }
 
+/// How many days from its due date an entry can be and still count as that payment. Narrow for frequent rules, so one
+/// payment can't be mistaken for a neighbouring occurrence.
+fn match_window(frequency: &str, interval: i32) -> i32 {
+    match (frequency, interval) {
+        ("daily", _) => 0,
+        ("weekly", 1) => 2,
+        _ => 3,
+    }
+}
+
 /// A transfer's due occurrence when the money already left the source account as an ordinary expense (typically an
 /// imported SIP debit): that entry becomes the "out" half and the "in" half is added, rather than a second debit.
 async fn adopt_existing_transfer(
@@ -210,11 +220,7 @@ async fn adopt_existing_transfer(
     let Some(to) = rule.to_account_id else {
         return Ok(false);
     };
-    let window: i32 = match (rule.frequency.as_str(), rule.interval_n) {
-        ("daily", _) => 0,
-        ("weekly", 1) => 2,
-        _ => 3,
-    };
+    let window = match_window(&rule.frequency, rule.interval_n);
     let found: Option<(Uuid, String, Option<String>, NaiveDate)> = sqlx::query_as(
         "SELECT t.id, t.currency, t.payee, t.occurred_on FROM transactions t
          WHERE t.user_id = $1 AND t.account_id = $2 AND t.kind = 'expense' AND t.amount_minor = $3
@@ -279,12 +285,7 @@ async fn adopt_existing(
     if rule.kind == "transfer" {
         return adopt_existing_transfer(conn, rule, occ_id, due, amount).await;
     }
-    // Narrow windows for frequent rules, so one payment can't be mistaken for a neighbouring occurrence.
-    let window: i32 = match (rule.frequency.as_str(), rule.interval_n) {
-        ("daily", _) => 0,
-        ("weekly", 1) => 2,
-        _ => 3,
-    };
+    let window = match_window(&rule.frequency, rule.interval_n);
     let found: Option<Uuid> = sqlx::query_scalar(
         "SELECT t.id FROM transactions t
          WHERE t.user_id = $1 AND t.account_id = $2 AND t.kind = $3 AND t.amount_minor = $4
@@ -848,6 +849,10 @@ async fn update_rule(
         .bind(&note)
         .execute(&mut *tx)
         .await?;
+        sqlx::query("SELECT rebalance_splits($1)")
+            .bind(user.id)
+            .execute(&mut *tx)
+            .await?;
     }
     tx.commit().await?;
     Ok(Json(load_rule(&state, user.id, id).await?))
@@ -1015,7 +1020,10 @@ async fn confirm_occurrence(
         .await?;
     // The amount typed now wins, then any amount set for this date alone, then the rule's.
     let amount = amount_override.or(occ_amount).unwrap_or(rule.amount_minor);
-    post_occurrence(&mut tx, &rule, id, due, amount).await?;
+    // The charge may have arrived with a statement since this was generated: link it instead of adding a second one.
+    if !adopt_existing(&mut tx, &rule, id, due, amount).await? {
+        post_occurrence(&mut tx, &rule, id, due, amount).await?;
+    }
     tx.commit().await?;
     Ok(Json(serde_json::json!({ "ok": true })))
 }
@@ -1132,12 +1140,49 @@ pub async fn project(state: &AppState, user_id: Uuid, days: i64) -> AppResult<Ve
         .into_iter()
         .map(|(r, d, st, a)| ((r, d), (st, a)))
         .collect();
+    // Money already recorded for a due date (paid early, or imported) isn't still to come. The same matching as the worker
+    // uses to adopt an entry, each entry standing in for one date only.
+    let since = pending
+        .iter()
+        .map(|p| p.2)
+        .chain(rules.iter().map(|r| r.next_run_on))
+        .min()
+        .unwrap_or(today);
+    let mut paid: Vec<(Uuid, String, i64, NaiveDate)> = sqlx::query_as(
+        "SELECT account_id, kind, amount_minor, occurred_on FROM transactions
+         WHERE user_id = $1 AND deleted_at IS NULL AND recurring_rule_id IS NULL AND kind <> 'transfer'
+           AND occurred_on BETWEEN $2::date - 3 AND $3::date + 3",
+    )
+    .bind(user_id)
+    .bind(since)
+    .bind(horizon)
+    .fetch_all(&state.db)
+    .await?;
+    let mut already_paid = |rule: &Rule, due: NaiveDate, amount: i64| -> bool {
+        let window = match_window(&rule.frequency, rule.interval_n) as i64;
+        let kind = if rule.kind == "transfer" {
+            "expense"
+        } else {
+            rule.kind.as_str()
+        };
+        let hit = paid
+            .iter()
+            .enumerate()
+            .filter(|(_, p)| p.0 == rule.account_id && p.1 == kind && p.2 == amount)
+            .map(|(i, p)| (i, (p.3 - due).num_days().abs()))
+            .filter(|(_, gap)| *gap <= window)
+            .min_by_key(|(_, gap)| *gap);
+        hit.map(|(i, _)| paid.swap_remove(i)).is_some()
+    };
     for (occ_id, rule_id, due, over) in pending {
         let rule = match rules.iter().find(|r| r.id == rule_id) {
             Some(r) => r.clone(),
             None => load_rule(state, user_id, rule_id).await?,
         };
         let amount = over.unwrap_or(rule.amount_minor);
+        if already_paid(&rule, due, amount) {
+            continue;
+        }
         raw.push(Raw {
             date: due.max(today),
             rule,
@@ -1159,12 +1204,16 @@ pub async fn project(state: &AppState, user_id: Uuid, days: i64) -> AppResult<Ve
         {
             guard += 1;
             let mark = marks.get(&(rule.id, d));
-            if d >= today && !mark.is_some_and(|m| m.0 == "skipped") {
+            let amount = mark.and_then(|m| m.1).unwrap_or(rule.amount_minor);
+            if d >= today
+                && !mark.is_some_and(|m| m.0 == "skipped")
+                && !already_paid(rule, d, amount)
+            {
                 raw.push(Raw {
                     date: d,
                     rule: rule.clone(),
                     occurrence_id: None,
-                    amount: mark.and_then(|m| m.1).unwrap_or(rule.amount_minor),
+                    amount,
                     pending: false,
                 });
             }
@@ -1283,9 +1332,8 @@ async fn list_subscriptions(
     .bind(user.id)
     .fetch_all(&state.db)
     .await?;
-    let monthly_total_minor = subscription_monthly_total(&state, user.id).await?;
-    // Totals are in the base currency; the monthly equivalents are defined so that 12x is the yearly cost.
-    let yearly_total_minor = monthly_total_minor * 12;
+    // Each rounded once from the exact figure, so a yearly plan's yearly total is its real price.
+    let (monthly_total_minor, yearly_total_minor) = subscription_totals(&state, user.id).await?;
     let saved_yearly_total_minor: i64 = sqlx::query_scalar(
         "SELECT COALESCE(SUM(convert_minor(ROUND(r.amount_minor::float8 * CASE r.frequency
                 WHEN 'daily' THEN 365.25 / r.interval_n WHEN 'weekly' THEN 52.1775 / r.interval_n
@@ -1831,7 +1879,7 @@ pub(crate) async fn suggestions(
             .any(|(acct, amt, _)| *acct == s.account_id && *amt == s.amount_minor)
     };
 
-    let today = chrono::Utc::now().date_naive();
+    let (today, _) = crate::insights::today_for(&state, user.id).await?;
     let mut out: Vec<Suggestion> = vec![];
     // One group per account and exact amount. A subscription on a credit card is found the same way as one on a bank account.
     let mut by_amount: HashMap<(Uuid, i64), Vec<Hist>> = HashMap::new();

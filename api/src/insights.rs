@@ -22,7 +22,7 @@ use crate::{
 
 const SPENDABLE: &str = "('bank','cash','wallet','savings')";
 
-async fn today_for(state: &AppState, uid: Uuid) -> AppResult<(NaiveDate, String)> {
+pub(crate) async fn today_for(state: &AppState, uid: Uuid) -> AppResult<(NaiveDate, String)> {
     Ok(sqlx::query_as(
         "SELECT (now() AT TIME ZONE timezone)::date, base_currency FROM users WHERE id = $1",
     )
@@ -267,10 +267,11 @@ async fn compute(
     // Spendable accounts (not credit cards: their cost reaches the bank when the bill is paid).
     let accts = sqlx::query_as::<_, (Uuid, i64, String)>(&format!(
         "SELECT a.id, a.opening_balance_minor + COALESCE(SUM({SIGNED_AMOUNT}), 0)::bigint, a.currency
-         FROM accounts a LEFT JOIN transactions t ON t.account_id = a.id AND t.deleted_at IS NULL
+         FROM accounts a LEFT JOIN transactions t ON t.account_id = a.id AND t.deleted_at IS NULL AND t.occurred_on <= $2
          WHERE a.user_id = $1 AND NOT a.archived AND a.type IN {SPENDABLE} GROUP BY a.id"
     ))
     .bind(uid)
+    .bind(today)
     .fetch_all(&state.db)
     .await?;
     let spendable: std::collections::HashSet<Uuid> = accts.iter().map(|a| a.0).collect();
@@ -297,7 +298,13 @@ async fn compute(
         "SELECT SUM(convert_minor(t.amount_minor, t.currency, $2))::bigint, MIN(t.occurred_on)
          FROM transactions t JOIN accounts a ON a.id = t.account_id
          WHERE t.user_id = $1 AND t.deleted_at IS NULL AND t.kind = 'expense' AND t.recurring_rule_id IS NULL
-           AND NOT a.archived AND a.type IN {SPENDABLE} AND t.occurred_on > $3 - 90 AND t.occurred_on <= $3"
+           AND NOT a.archived AND a.type IN {SPENDABLE} AND t.occurred_on > $3 - 90 AND t.occurred_on <= $3
+           -- A bill that is now a recurring rule is already in the schedule, even where it was entered by hand before.
+           AND NOT EXISTS (SELECT 1 FROM recurring_rules r WHERE r.user_id = t.user_id AND r.status = 'active' AND r.kind <> 'income'
+                AND r.account_id = t.account_id AND r.amount_minor = t.amount_minor
+                AND (r.frequency IN ('daily','weekly') OR LEAST(
+                     abs(extract(day FROM t.occurred_on) - extract(day FROM r.next_run_on)),
+                     31 - abs(extract(day FROM t.occurred_on) - extract(day FROM r.next_run_on))) <= 3))"
     ))
     .bind(uid)
     .bind(&base)
@@ -305,7 +312,7 @@ async fn compute(
     .fetch_one(&state.db)
     .await?;
     let window = first_day
-        .map(|d| (today - d).num_days().clamp(14, 90))
+        .map(|d| ((today - d).num_days() + 1).clamp(14, 90))
         .unwrap_or(90);
     let daily = spent.unwrap_or(0) / window;
 
@@ -330,6 +337,32 @@ async fn compute(
                 rule_id: Some(i.rule_id),
             });
         }
+    }
+    // Entries already recorded with a later date move the balance on that date, not now. A transfer between two spendable
+    // accounts changes nothing overall.
+    let dated = sqlx::query_as::<_, (NaiveDate, String, Option<String>, i64)>(&format!(
+        "SELECT t.occurred_on, t.kind, t.payee, convert_minor({SIGNED_AMOUNT}, t.currency, $2)
+         FROM transactions t JOIN accounts a ON a.id = t.account_id
+         WHERE t.user_id = $1 AND t.deleted_at IS NULL AND NOT a.archived AND a.type IN {SPENDABLE}
+           AND t.occurred_on > $3 AND t.occurred_on <= $4 AND convert_minor(t.amount_minor, t.currency, $2) IS NOT NULL
+           AND NOT EXISTS (SELECT 1 FROM transactions o JOIN accounts oa ON oa.id = o.account_id
+                WHERE o.transfer_pair_id = t.transfer_pair_id AND o.id <> t.id AND o.deleted_at IS NULL
+                  AND NOT oa.archived AND oa.type IN {SPENDABLE})"
+    ))
+    .bind(uid)
+    .bind(&base)
+    .bind(today)
+    .bind(today + Duration::days(days))
+    .fetch_all(&state.db)
+    .await?;
+    for (date, kind, payee, delta_minor) in dated {
+        flow.push(ForecastItem {
+            date,
+            label: payee.unwrap_or_else(|| "Entry with a later date".into()),
+            kind,
+            delta_minor,
+            rule_id: None,
+        });
     }
     for sk in &wi.skip {
         flow.retain(|f| !(f.rule_id == Some(sk.rule_id) && sk.date.is_none_or(|d| d == f.date)));
@@ -532,7 +565,7 @@ async fn totals(
     let (inc, exp): (i64, i64) = sqlx::query_as(
         "SELECT COALESCE(SUM(convert_minor(amount_minor, currency, $2)) FILTER (WHERE kind='income'),0)::bigint,
                 COALESCE(SUM(convert_minor(amount_minor, currency, $2)) FILTER (WHERE kind='expense'),0)::bigint
-         FROM transactions WHERE user_id = $1 AND deleted_at IS NULL AND occurred_on BETWEEN $3 AND $4",
+         FROM txn_flow WHERE user_id = $1 AND deleted_at IS NULL AND occurred_on BETWEEN $3 AND $4",
     )
     .bind(uid)
     .bind(base)
@@ -651,13 +684,25 @@ fn money(minor: i64, base: &str, digits: i32) -> String {
     let v = (minor as f64 / 10f64.powi(digits)).round() as i64;
     let raw = v.abs().to_string();
     let mut grouped = String::new();
+    // Rupees are grouped in lakhs and crores, as everywhere else in the app: 98,94,663.
+    let rupees = base == "INR";
     for (i, ch) in raw.chars().enumerate() {
-        if i > 0 && (raw.len() - i).is_multiple_of(3) {
+        let left = raw.len() - i;
+        let comma = if rupees && left > 3 {
+            (left - 3).is_multiple_of(2)
+        } else {
+            left.is_multiple_of(3)
+        };
+        if i > 0 && comma {
             grouped.push(',');
         }
         grouped.push(ch);
     }
-    format!("{base} {}{grouped}", if v < 0 { "-" } else { "" })
+    let sign = if v < 0 { "-" } else { "" };
+    if rupees {
+        return format!("{sign}₹{grouped}");
+    }
+    format!("{base} {sign}{grouped}")
 }
 
 async fn insights(State(state): State<AppState>, user: AuthUser) -> AppResult<Json<InsightsResp>> {
@@ -676,6 +721,19 @@ async fn insights(State(state): State<AppState>, user: AuthUser) -> AppResult<Js
     let prior_to = first.pred_opt().unwrap();
     let mut out: Vec<Insight> = vec![];
 
+    // Months of history behind the average: someone two months in is compared with one month, not with a third of it.
+    let started: Option<NaiveDate> = sqlx::query_scalar(
+        "SELECT MIN(occurred_on) FROM transactions WHERE user_id = $1 AND deleted_at IS NULL",
+    )
+    .bind(user.id)
+    .fetch_one(&state.db)
+    .await?;
+    let history = started
+        .map_or(3, |d| {
+            (first.year() - d.year()) as i64 * 12 + first.month() as i64 - d.month() as i64
+        })
+        .clamp(1, 3);
+
     // 1. Category spending versus the recent average, scaled to how far into the month we are.
     #[derive(FromRow)]
     struct Cat {
@@ -687,9 +745,9 @@ async fn insights(State(state): State<AppState>, user: AuthUser) -> AppResult<Js
     let cats = sqlx::query_as::<_, Cat>(
         "SELECT t.category_id, c.name,
                 COALESCE(SUM(convert_minor(t.amount_minor, t.currency, $2)) FILTER (WHERE t.occurred_on >= $3), 0)::bigint AS mtd,
-                (COALESCE(SUM(convert_minor(t.amount_minor, t.currency, $2)) FILTER (WHERE t.occurred_on BETWEEN $4 AND $5), 0) / 3)::bigint AS avg
+                (COALESCE(SUM(convert_minor(t.amount_minor, t.currency, $2)) FILTER (WHERE t.occurred_on BETWEEN $4 AND $5), 0) / $6)::bigint AS avg
          FROM txn_cat t JOIN categories c ON c.id = t.category_id
-         WHERE t.user_id = $1 AND t.deleted_at IS NULL AND t.kind = 'expense' AND t.occurred_on >= $4
+         WHERE t.user_id = $1 AND t.deleted_at IS NULL AND t.kind = 'expense' AND t.occurred_on BETWEEN $4 AND $7
          GROUP BY t.category_id, c.name",
     )
     .bind(user.id)
@@ -697,6 +755,8 @@ async fn insights(State(state): State<AppState>, user: AuthUser) -> AppResult<Js
     .bind(first)
     .bind(prior_from)
     .bind(prior_to)
+    .bind(history)
+    .bind(today)
     .fetch_all(&state.db)
     .await?;
     let min_signal = 50 * 10i64.pow(digits as u32); // ignore anything under 50 units of base currency
@@ -722,7 +782,7 @@ async fn insights(State(state): State<AppState>, user: AuthUser) -> AppResult<Js
                     tone: "watch",
                     title: format!("{} is running high", c.name),
                     detail: format!(
-                        "{} so far this month, about {}% above your usual pace (3-month average {} a month).",
+                        "{} so far this month, about {}% above your usual pace ({history}-month average {} a month).",
                         money(c.mtd, &base, digits),
                         ((ratio - 1.0) * 100.0).round(),
                         money(c.avg, &base, digits)
@@ -737,7 +797,7 @@ async fn insights(State(state): State<AppState>, user: AuthUser) -> AppResult<Js
                     title: format!("{} is below your usual", c.name),
                     detail: format!(
                         "{} so far, versus about {} by now in a typical month.",
-                        money(c.mtd, &base, digits),
+                        money(c.mtd.max(0), &base, digits),
                         money(expected_so_far, &base, digits)
                     ),
                     link,
@@ -775,7 +835,7 @@ async fn insights(State(state): State<AppState>, user: AuthUser) -> AppResult<Js
             FROM transactions p WHERE p.user_id = t.user_id AND lower(p.payee) = lower(t.payee) AND p.kind = 'expense'
               AND p.deleted_at IS NULL AND p.occurred_on < $3 AND p.occurred_on >= $3 - 365
          ) h ON h.n >= 3
-         WHERE t.user_id = $1 AND t.deleted_at IS NULL AND t.kind = 'expense' AND t.payee IS NOT NULL AND t.occurred_on >= $3
+         WHERE t.user_id = $1 AND t.deleted_at IS NULL AND t.kind = 'expense' AND t.payee IS NOT NULL AND t.occurred_on BETWEEN $3 AND $5
            AND convert_minor(t.amount_minor, t.currency, $2) >= h.typical * 3 AND convert_minor(t.amount_minor, t.currency, $2) >= $4
          ORDER BY convert_minor(t.amount_minor, t.currency, $2) DESC LIMIT 3",
     )
@@ -783,6 +843,7 @@ async fn insights(State(state): State<AppState>, user: AuthUser) -> AppResult<Js
     .bind(&base)
     .bind(first)
     .bind(min_signal)
+    .bind(today)
     .fetch_all(&state.db)
     .await?;
     for b in big {
