@@ -364,7 +364,11 @@ async fn main() {
         .merge(adminapp::routes())
         .merge(summary::routes())
         .merge(tokens::routes())
-        .layer(middleware::from_fn_with_state(state.clone(), cache::layer));
+        .layer(middleware::from_fn_with_state(state.clone(), cache::layer))
+        .layer(middleware::from_fn_with_state(
+            state.clone(),
+            guard::admin_area,
+        ));
 
     let cors = CorsLayer::new()
         .allow_origin(

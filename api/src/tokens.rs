@@ -207,6 +207,7 @@ pub async fn purge(state: &AppState) -> AppResult<()> {
     // Housekeeping for the other short-lived tables (kept a week so the hourly send caps still see recent rows).
     for q in [
         "DELETE FROM sessions WHERE expires_at < now() - interval '7 days' OR revoked_at < now() - interval '7 days'",
+        "DELETE FROM known_devices WHERE last_used_at < now() - interval '365 days'",
         "DELETE FROM password_resets WHERE expires_at < now() - interval '7 days'",
         "DELETE FROM email_verifications WHERE expires_at < now() - interval '7 days'",
         "DELETE FROM two_factor_disables WHERE expires_at < now() - interval '7 days'",

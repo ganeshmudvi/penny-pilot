@@ -357,6 +357,10 @@ async fn reset_password(
         .bind(hash)
         .execute(&state.db)
         .await?;
+    sqlx::query("DELETE FROM known_devices WHERE user_id = $1")
+        .bind(id)
+        .execute(&state.db)
+        .await?;
     sqlx::query("UPDATE sessions SET revoked_at = now() WHERE user_id = $1 AND revoked_at IS NULL")
         .bind(id)
         .execute(&state.db)

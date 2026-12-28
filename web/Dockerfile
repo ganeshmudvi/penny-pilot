@@ -19,7 +19,7 @@ RUN useradd --system --uid 10001 --no-create-home app
 COPY --from=build --chown=app /app/.next/standalone ./
 COPY --from=build --chown=app /app/.next/static ./.next/static
 COPY --from=build --chown=app /app/public ./public
-COPY --from=build --chown=app /app/brotli.mjs ./
+COPY --from=build --chown=app /app/preload.mjs ./
 USER app
 EXPOSE 3000
-CMD ["node", "--import", "./brotli.mjs", "server.js"]
+CMD ["node", "--import", "./preload.mjs", "server.js"]
