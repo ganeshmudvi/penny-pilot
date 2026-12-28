@@ -171,7 +171,7 @@ async fn list_users(
     .await?;
     let items = sqlx::query_as::<_, UserRow>(&format!(
         "{USER_SELECT} WHERE $1::text IS NULL OR u.email ILIKE $1 OR u.display_name ILIKE $1
-         ORDER BY u.created_at DESC LIMIT $2 OFFSET $3"
+         ORDER BY u.created_at DESC, u.id LIMIT $2 OFFSET $3"
     ))
     .bind(&pat)
     .bind(q.limit.unwrap_or(50).clamp(1, 200))

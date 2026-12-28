@@ -37,6 +37,19 @@ services:
       timeout: 3s
       retries: 10
 
+  # Cache for the pages that add up a lot of entries. Holds nothing that isn't in the database: never written to disk,
+  # gone on restart, and the app carries on without it if it is down.
+  redis:
+    image: redis:7-alpine
+    restart: unless-stopped
+    command: ["redis-server", "--save", "", "--appendonly", "no", "--maxmemory", "64mb", "--maxmemory-policy", "allkeys-lru"]
+    networks: [private]
+    healthcheck:
+      test: ["CMD", "redis-cli", "ping"]
+      interval: 10s
+      timeout: 3s
+      retries: 5
+
   api:
     image: ghcr.io/ganeshmudvi/penny-pilot-api:0.1.0-alpha.1
     restart: unless-stopped
@@ -92,6 +105,9 @@ services:
       S3_SECRET_KEY: CHANGE_ME_S3_SECRET_KEY
       # S3_REGION: us-east-1
       # RECEIPT_QUOTA_MB: "500"
+
+      # --- Cache (blank = off) ---
+      REDIS_URL: redis://redis:6379     # Redis 7 or newer; needs a version after 0.1.0-alpha.5
 
       # --- Optional extras ---
       MARKET_STOCK_API_KEY: ""          # Alpha Vantage key for stock prices

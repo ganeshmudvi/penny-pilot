@@ -281,3 +281,14 @@ export function PageHeader({ title, action }: { title: string; action?: React.Re
     </div>
   );
 }
+
+/** Loads the next part of a list from useMore. Gone once everything is shown. */
+export function MoreButton({ list }: { list: { hasMore: boolean; loading: boolean; error: string | null; more: () => void } }) {
+  if (!list.hasMore) return null;
+  return (
+    <div className="mt-3">
+      <ErrorNote message={list.error} />
+      <Button variant="soft" className="w-full" disabled={list.loading} onClick={list.more}>{list.loading ? "Loading…" : "Show more"}</Button>
+    </div>
+  );
+}

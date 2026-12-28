@@ -17,6 +17,47 @@ export function useAllLoaded(...sources: { data: unknown; error: string | null }
   return loaded || now;
 }
 
+/** `value` once it has stopped changing for a moment, so typing in a search box sends one request rather than one a letter. */
+export function useDebounced<T>(value: T, ms = 250): T {
+  const [settled, setSettled] = useState(value);
+  useEffect(() => {
+    const t = setTimeout(() => setSettled(value), ms);
+    return () => clearTimeout(t);
+  }, [value, ms]);
+  return settled;
+}
+
+/**
+ * The rest of a long list whose first page (`size` items) comes from useApi. `next` fetches the page after the items
+ * already shown. When the first page is loaded afresh the later ones are let go, since they may be out of date too.
+ */
+export function useMore<T extends { id: string | number }>(first: T[] | null, size: number, next: (shown: T[]) => Promise<T[]>) {
+  const [st, setSt] = useState<{ first: T[] | null; extra: T[]; last: number }>({ first: null, extra: [], last: 0 });
+  const [loading, setLoading] = useState(false);
+  const [failed, setFailed] = useState<{ first: T[] | null; message: string } | null>(null);
+  const mine = st.first === first;
+  const items = useMemo(() => {
+    if (!first || !mine) return first ?? [];
+    const seen = new Set(first.map((x) => x.id));
+    return [...first, ...st.extra.filter((x) => !seen.has(x.id))];
+  }, [first, mine, st.extra]);
+  const hasMore = first !== null && (mine ? st.last : first.length) >= size;
+
+  async function more() {
+    setLoading(true);
+    setFailed(null);
+    try {
+      const page = await next(items);
+      setSt((s) => ({ first, extra: [...(s.first === first ? s.extra : []), ...page], last: page.length }));
+    } catch (e) {
+      setFailed({ first, message: errMsg(e, "Couldn’t load more. Try again.") });
+    } finally {
+      setLoading(false);
+    }
+  }
+  return { items, hasMore, loading, more, error: failed?.first === first ? failed.message : null };
+}
+
 /**
  * GET `path` and keep it fresh. Stale-while-revalidate: the last result for a path paints immediately while a
  * fresh one loads. Changing `path` swaps to that path's cached data (or nothing) and shows loading, so one path's

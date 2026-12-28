@@ -30,6 +30,8 @@ async function forward(req: Request): Promise<Response> {
     const value = req.headers.get(name);
     if (value) headers.set(name, value);
   }
+  // The API is next door: compressing here only to unpack it again would cost time, not save it.
+  headers.set("accept-encoding", "identity");
   if (!headers.has("x-forwarded-proto")) headers.set("x-forwarded-proto", url.protocol.replace(":", ""));
 
   const hasBody = req.method !== "GET" && req.method !== "HEAD";

@@ -681,7 +681,7 @@ paths:
         '200': { description: Receipts }
     post:
       tags: [Transactions]
-      summary: Attach a receipt (raw JPEG, PNG, WebP or PDF body, up to 6 MB; ?name= sets the file name)
+      summary: Attach a receipt (raw JPEG, PNG, WebP or PDF body, up to 6 MB; ?name= sets the file name). JPEG and PNG photos are stored as WebP
       parameters: [{ $ref: '#/components/parameters/Id' }]
       requestBody: { required: true, content: { application/octet-stream: { schema: { type: string, format: binary } } } }
       responses:
@@ -781,7 +781,10 @@ paths:
   /imports:
     get:
       tags: [Import]
-      summary: Import history
+      summary: Import history, newest first
+      parameters:
+        - { name: limit, in: query, schema: { type: integer, default: 100, maximum: 200 } }
+        - { name: offset, in: query, schema: { type: integer, default: 0 } }
       responses:
         '200': { description: Batches }
     post:

@@ -1,7 +1,8 @@
 "use client";
 import { useState } from "react";
-import { useApi } from "@/lib/hooks";
-import { Card, ErrorNote, PageHeader, Segmented, Empty } from "@/components/ui";
+import { api } from "@/lib/api";
+import { useApi, useMore } from "@/lib/hooks";
+import { Card, ErrorNote, MoreButton, PageHeader, Segmented, Empty } from "@/components/ui";
 import { CardListSkeleton } from "@/components/skeletons";
 
 interface Ev { id: number; email: string | null; event: string; ip: string | null; created_at: string }
@@ -14,9 +15,13 @@ const LABELS: Record<string, string> = {
 };
 const label = (e: string) => (e.startsWith("admin:") ? `Admin: ${e.slice(6).replace(/_/g, " ")}` : (LABELS[e] ?? e.replace(/_/g, " ")));
 
+const PAGE = 50;
+
 export default function Activity() {
   const [kind, setKind] = useState<"all" | "admin" | "failed">("all");
-  const ev = useApi<Ev[]>(`/admin/audit?limit=100${kind === "all" ? "" : `&kind=${kind}`}`);
+  const path = `/admin/audit?limit=${PAGE}${kind === "all" ? "" : `&kind=${kind}`}`;
+  const ev = useApi<Ev[]>(path);
+  const events = useMore(ev.data, PAGE, (shown) => api<Ev[]>(`${path}&before=${shown[shown.length - 1].id}`));
   return (
     <>
       <PageHeader title="Activity" />
@@ -26,9 +31,9 @@ export default function Activity() {
       {ev.error && <ErrorNote message={ev.error} />}
       {!ev.data ? <CardListSkeleton rows={8} /> : (
         <Card className="!p-2">
-          {ev.data.length === 0 ? <Empty title="Nothing here yet" hint="Sign-ins and changes to accounts are listed as they happen." /> : (
+          {events.items.length === 0 ? <Empty title="Nothing here yet" hint="Sign-ins and changes to accounts are listed as they happen." /> : (
             <ul className="divide-y divide-border text-sm">
-              {ev.data.map((e) => (
+              {events.items.map((e) => (
                 <li key={e.id} className="flex flex-col gap-0.5 px-3 py-2.5 sm:flex-row sm:items-center sm:justify-between">
                   <span><span className="font-medium">{label(e.event)}</span> <span className="text-muted">{e.email ?? ""}</span></span>
                   <span className="text-xs text-muted">{new Date(e.created_at).toLocaleString()}{e.ip ? ` · ${e.ip}` : ""}</span>
@@ -36,6 +41,7 @@ export default function Activity() {
               ))}
             </ul>
           )}
+          <MoreButton list={events} />
         </Card>
       )}
     </>

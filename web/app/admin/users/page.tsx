@@ -1,9 +1,9 @@
 "use client";
 import { useState } from "react";
 import { api } from "@/lib/api";
-import { useApi } from "@/lib/hooks";
+import { useApi, useDebounced, useMore } from "@/lib/hooks";
 import { checkForm } from "@/lib/validate";
-import { Button, Card, ErrorNote, Field, Input, Modal, PageHeader, Empty } from "@/components/ui";
+import { Button, Card, ErrorNote, Field, Input, Modal, MoreButton, PageHeader, Empty } from "@/components/ui";
 import { CardListSkeleton } from "@/components/skeletons";
 
 interface U {
@@ -19,9 +19,14 @@ function Badge({ children, tone = "muted" }: { children: React.ReactNode; tone?:
   return <span className={`rounded-full px-2 py-0.5 text-xs font-medium ${c}`}>{children}</span>;
 }
 
+const PAGE = 50;
+
 export default function People() {
   const [q, setQ] = useState("");
-  const list = useApi<{ total: number; items: U[] }>(`/admin/users?limit=100${q.trim() ? `&q=${encodeURIComponent(q.trim())}` : ""}`);
+  const search = useDebounced(q.trim());
+  const path = `/admin/users?limit=${PAGE}${search ? `&q=${encodeURIComponent(search)}` : ""}`;
+  const list = useApi<{ total: number; items: U[] }>(path);
+  const people = useMore(list.data?.items ?? null, PAGE, async (shown) => (await api<{ items: U[] }>(`${path}&offset=${shown.length}`)).items);
   const [sel, setSel] = useState<U | null>(null);
   const [adding, setAdding] = useState(false);
   const [secret, setSecret] = useState<{ who: string; pw: string } | null>(null);
@@ -33,9 +38,9 @@ export default function People() {
       {list.error && <ErrorNote message={list.error} />}
       {!list.data ? <CardListSkeleton rows={5} /> : (
         <Card className="!px-2 !py-0">
-          {list.data.items.length === 0 ? <Empty title="No one matches that" hint="Try part of a name or an email address." /> : (
+          {people.items.length === 0 ? <Empty title="No one matches that" hint="Try part of a name or an email address." /> : (
             <ul className="divide-y divide-border">
-              {list.data.items.map((u) => (
+              {people.items.map((u) => (
                 <li key={u.id} className="py-2">
                   <button className="flex min-h-14 w-full items-center justify-between gap-3 rounded-xl px-3 py-2.5 text-left hover:bg-surface-2" onClick={() => setSel(u)}>
                     <span className="min-w-0">
@@ -52,6 +57,7 @@ export default function People() {
               ))}
             </ul>
           )}
+          <MoreButton list={people} />
           <p className="px-3 py-2 text-xs text-muted">{list.data.total} {list.data.total === 1 ? "person" : "people"}</p>
         </Card>
       )}

@@ -48,30 +48,26 @@ pub struct Status {
     pub period_end: NaiveDate,
 }
 
-async fn spent(
-    pool: &PgPool,
-    user_id: Uuid,
-    category: Option<Uuid>,
-    base: &str,
-    from: NaiveDate,
-    to: NaiveDate,
-    only_recurring: bool,
-) -> Result<i64, sqlx::Error> {
-    sqlx::query_scalar(
-        "SELECT COALESCE(SUM(convert_minor(t.amount_minor, t.currency, $2)), 0)::bigint FROM txn_cat t
-         WHERE t.user_id = $1 AND t.kind = 'expense' AND t.deleted_at IS NULL AND t.occurred_on BETWEEN $3 AND $4
-           AND (NOT $6 OR t.recurring_rule_id IS NOT NULL)
-           AND ($5::uuid IS NULL OR t.category_id = $5
-                OR t.category_id IN (SELECT id FROM categories WHERE parent_id = $5))",
-    )
-    .bind(user_id)
-    .bind(base)
-    .bind(from)
-    .bind(to)
-    .bind(category)
-    .bind(only_recurring)
-    .fetch_one(pool)
-    .await
+/// One day's spending in one category, in the base currency.
+#[derive(sqlx::FromRow)]
+struct DaySpend {
+    category_id: Option<Uuid>,
+    parent_id: Option<Uuid>,
+    day: NaiveDate,
+    total: i64,
+    /// The part of `total` that came from recurring rules.
+    recurring: i64,
+}
+
+/// Total and recurring spending between two dates, in a category and its subcategories (None = everything).
+/// `days` is sorted by day.
+fn spent(days: &[DaySpend], category: Option<Uuid>, from: NaiveDate, to: NaiveDate) -> (i64, i64) {
+    let start = days.partition_point(|d| d.day < from);
+    days[start..]
+        .iter()
+        .take_while(|d| d.day <= to)
+        .filter(|d| category.is_none() || d.category_id == category || d.parent_id == category)
+        .fold((0, 0), |(t, r), d| (t + d.total, r + d.recurring))
 }
 
 /// How many earlier periods a rollover can reach back through.
@@ -97,29 +93,56 @@ pub async fn statuses(
     .bind(user_id)
     .fetch_all(pool)
     .await?;
-    let mut out = Vec::with_capacity(rows.len());
-    for (id, category_id, category_name, amount, period, rollover, created) in rows {
-        let (start, end) = bounds(&period, on, first_day);
-        let mut carried = 0i64;
-        if rollover {
-            // Walk forward from the first period the budget existed in (at most MAX_CARRY_PERIODS back).
+    // The periods each budget needs: the current one, and for rollover the earlier ones it can carry money from.
+    let periods: Vec<_> = rows
+        .iter()
+        .map(|(_, _, _, _, period, rollover, created)| {
+            let current = bounds(period, on, first_day);
             let mut earlier = vec![];
-            let mut s = start;
-            for _ in 0..MAX_CARRY_PERIODS {
-                let (ps, pe) = bounds(&period, s - Duration::days(1), first_day);
-                if pe < created {
+            let mut s = current.0;
+            while *rollover && earlier.len() < MAX_CARRY_PERIODS {
+                let (ps, pe) = bounds(period, s - Duration::days(1), first_day);
+                if pe < *created {
                     break;
                 }
                 earlier.push((ps, pe));
                 s = ps;
             }
-            for (ps, pe) in earlier.into_iter().rev() {
-                let used = spent(pool, user_id, category_id, &base, ps, pe, false).await?;
-                carried = (amount + carried - used).max(0);
-            }
-        }
-        let spent_now = spent(pool, user_id, category_id, &base, start, end, false).await?;
-        let recurring_now = spent(pool, user_id, category_id, &base, start, end, true).await?;
+            earlier.reverse();
+            (current, earlier)
+        })
+        .collect();
+    let first = periods
+        .iter()
+        .map(|(cur, earlier)| earlier.first().unwrap_or(cur).0)
+        .min();
+    let last = periods.iter().map(|(cur, _)| cur.1).max();
+    let (Some(first), Some(last)) = (first, last) else {
+        return Ok(vec![]);
+    };
+    // All spending behind every budget in one query, however many budgets and periods there are.
+    let days: Vec<DaySpend> = sqlx::query_as(
+        "SELECT t.category_id, c.parent_id, t.occurred_on AS day,
+                COALESCE(SUM(convert_minor(t.amount_minor, t.currency, $2)), 0)::bigint AS total,
+                COALESCE(SUM(convert_minor(t.amount_minor, t.currency, $2)) FILTER (WHERE t.recurring_rule_id IS NOT NULL), 0)::bigint AS recurring
+         FROM txn_cat t LEFT JOIN categories c ON c.id = t.category_id
+         WHERE t.user_id = $1 AND t.kind = 'expense' AND t.deleted_at IS NULL AND t.occurred_on BETWEEN $3 AND $4
+         GROUP BY t.category_id, c.parent_id, t.occurred_on ORDER BY t.occurred_on",
+    )
+    .bind(user_id)
+    .bind(&base)
+    .bind(first)
+    .bind(last)
+    .fetch_all(pool)
+    .await?;
+    let mut out = Vec::with_capacity(rows.len());
+    for ((id, category_id, category_name, amount, period, rollover, _), ((start, end), earlier)) in
+        rows.into_iter().zip(periods)
+    {
+        let carried = earlier.into_iter().fold(0i64, |carried, (ps, pe)| {
+            (amount + carried - spent(&days, category_id, ps, pe).0).max(0)
+        });
+        let (spent_minor, recurring_spent_minor) = spent(&days, category_id, start, end);
         out.push(Status {
             id,
             category_id,
@@ -128,8 +151,8 @@ pub async fn statuses(
             period,
             rollover,
             carried_minor: carried,
-            spent_minor: spent_now,
-            recurring_spent_minor: recurring_now,
+            spent_minor,
+            recurring_spent_minor,
             upcoming_committed_minor: 0,
             period_start: start,
             period_end: end,
@@ -144,6 +167,31 @@ mod tests {
 
     fn d(y: i32, m: u32, day: u32) -> NaiveDate {
         NaiveDate::from_ymd_opt(y, m, day).unwrap()
+    }
+
+    #[test]
+    fn spending_by_category_and_dates() {
+        let (food, snacks, rent) = (Uuid::new_v4(), Uuid::new_v4(), Uuid::new_v4());
+        let row = |category, parent_id, day, total, recurring| DaySpend {
+            category_id: category,
+            parent_id,
+            day,
+            total,
+            recurring,
+        };
+        let days = [
+            row(Some(food), None, d(2026, 1, 31), 100, 0),
+            row(Some(food), None, d(2026, 2, 1), 200, 0),
+            row(Some(snacks), Some(food), d(2026, 2, 14), 30, 0),
+            row(Some(rent), None, d(2026, 2, 28), 900, 900),
+            row(None, None, d(2026, 2, 28), 5, 0),
+            row(Some(food), None, d(2026, 3, 1), 400, 0),
+        ];
+        let feb = |c| spent(&days, c, d(2026, 2, 1), d(2026, 2, 28));
+        assert_eq!(feb(Some(food)), (230, 0));
+        assert_eq!(feb(Some(snacks)), (30, 0));
+        assert_eq!(feb(Some(rent)), (900, 900));
+        assert_eq!(feb(None), (1135, 900));
     }
 
     #[test]

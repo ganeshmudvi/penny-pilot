@@ -5,6 +5,7 @@ mod alerts;
 mod analytics;
 mod auth;
 mod budgets;
+mod cache;
 mod emails;
 mod envelopes;
 mod error;
@@ -17,6 +18,7 @@ mod mailer;
 mod market;
 mod oauth;
 mod pdfstmt;
+mod photo;
 mod planning;
 mod receipts;
 mod recurring;
@@ -40,7 +42,7 @@ use axum::{
     Json, Router,
 };
 use sqlx::postgres::PgPoolOptions;
-use tower_http::{cors::CorsLayer, trace::TraceLayer};
+use tower_http::{compression::CompressionLayer, cors::CorsLayer, trace::TraceLayer};
 
 #[derive(Clone)]
 pub struct Config {
@@ -82,6 +84,8 @@ fn is_private_origin(origin: &str) -> bool {
 #[derive(Clone)]
 pub struct AppState {
     pub db: sqlx::PgPool,
+    /// Some when REDIS_URL is set.
+    pub cache: Option<Arc<cache::Cache>>,
     pub config: Arc<Config>,
     pub dummy_hash: Arc<String>,
     pub http: reqwest::Client,
@@ -253,8 +257,15 @@ async fn main() {
         .await
         .expect("run migrations");
 
+    let cache = cache::Cache::from_env()
+        .await
+        .unwrap_or_else(|e| panic!("{e}"))
+        .map(Arc::new);
+    tracing::info!("cache: {}", if cache.is_some() { "Redis" } else { "off" });
+
     let state = AppState {
         db: db.clone(),
+        cache: cache.clone(),
         config: Arc::new(config.clone()),
         dummy_hash: Arc::new(auth::make_dummy_hash().await),
         http: reqwest::Client::builder()
@@ -268,7 +279,7 @@ async fn main() {
     if let Err(e) = auth::bootstrap_admin(&state).await {
         tracing::error!("admin bootstrap failed: {e}");
     }
-    fx::spawn_refresher(db.clone(), state.http.clone());
+    fx::spawn_refresher(db.clone(), state.http.clone(), cache.clone());
     if let Some(s3) = &state.config.s3 {
         match s3.ensure_bucket(&state.http).await {
             Ok(()) => tracing::info!("receipt storage: S3 bucket ready"),
@@ -315,7 +326,7 @@ async fn main() {
     // Background worker: recurring generation + reminders. Runs once at startup (catch-up) then every minute.
     tokio::spawn(async move {
         loop {
-            match recurring::run_due(&db).await {
+            match recurring::run_due(&db, cache.as_deref()).await {
                 Ok(n) if n > 0 => {
                     tracing::info!("generated {n} recurring occurrences");
                     alerts::budget_alerts_for_all(&db).await;
@@ -352,7 +363,8 @@ async fn main() {
         .merge(twofa::routes())
         .merge(adminapp::routes())
         .merge(summary::routes())
-        .merge(tokens::routes());
+        .merge(tokens::routes())
+        .layer(middleware::from_fn_with_state(state.clone(), cache::layer));
 
     let cors = CorsLayer::new()
         .allow_origin(
@@ -383,6 +395,8 @@ async fn main() {
         .layer(middleware::from_fn(reject_nul))
         .layer(middleware::from_fn_with_state(state.clone(), guard::edge))
         .layer(cors)
+        // For programs that call the API directly. Browsers come through the web app, which compresses for them.
+        .layer(CompressionLayer::new())
         .layer(TraceLayer::new_for_http())
         .with_state(state);
 

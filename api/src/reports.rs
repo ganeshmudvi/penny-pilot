@@ -83,14 +83,22 @@ async fn list_budgets(
             .await?
             .into_iter()
             .collect();
+        // No stored rate for a currency: leave that item out rather than failing the page.
+        let converted = crate::fx::convert_all(
+            &state.db,
+            &base,
+            items.iter().map(|i| (i.amount_minor, i.currency.clone())),
+        )
+        .await?;
         for b in rows
             .iter_mut()
             .filter(|b| b.period_start <= today && today <= b.period_end)
         {
             let mut total = 0i64;
-            for it in items
+            for (it, amount) in items
                 .iter()
-                .filter(|i| i.kind == "expense" && i.date >= today && i.date <= b.period_end)
+                .zip(&converted)
+                .filter(|(i, _)| i.kind == "expense" && i.date >= today && i.date <= b.period_end)
             {
                 let matches = match b.category_id {
                     None => true,
@@ -103,14 +111,7 @@ async fn list_budgets(
                     }
                 };
                 if matches {
-                    // No stored rate for a currency: leave that item out rather than failing the page.
-                    let conv: Option<i64> = sqlx::query_scalar("SELECT convert_minor($1, $2, $3)")
-                        .bind(it.amount_minor)
-                        .bind(&it.currency)
-                        .bind(&base)
-                        .fetch_one(&state.db)
-                        .await?;
-                    total += conv.unwrap_or(0);
+                    total += amount.unwrap_or(0);
                 }
             }
             b.upcoming_committed_minor = total;
@@ -250,13 +251,11 @@ async fn dashboard(
     // Each account's balance is converted into the base currency at the latest stored rate.
     let mut net_balance_minor: i64 = 0;
     let mut unconverted_count: i64 = 0;
-    for a in accounts.iter().filter(|a| !a.archived) {
-        let converted: Option<i64> = sqlx::query_scalar("SELECT convert_minor($1, $2, $3)")
-            .bind(a.balance_minor)
-            .bind(&a.currency)
-            .bind(&base)
-            .fetch_one(&state.db)
-            .await?;
+    let balances = accounts
+        .iter()
+        .filter(|a| !a.archived)
+        .map(|a| (a.balance_minor, a.currency.clone()));
+    for converted in crate::fx::convert_all(&state.db, &base, balances).await? {
         match converted {
             Some(c) => net_balance_minor += c,
             None => unconverted_count += 1,

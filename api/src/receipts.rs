@@ -97,6 +97,7 @@ async fn upload(
             "Receipts can be JPEG, PNG or WebP photos, or PDFs. That file looks like something else.".into(),
         ));
     };
+    let (body, ctype) = crate::photo::shrink(body, ctype).await;
     let n: i64 = sqlx::query_scalar("SELECT count(*) FROM receipts WHERE transaction_id = $1")
         .bind(txn)
         .fetch_one(&s.db)
@@ -129,6 +130,14 @@ async fn upload(
         "receipt".to_string()
     } else {
         name.trim().to_string()
+    };
+    let name = match name.rsplit_once('.') {
+        Some((stem, ext))
+            if ctype == "image/webp" && ["jpg", "jpeg", "png"].contains(&&*ext.to_lowercase()) =>
+        {
+            format!("{stem}.webp")
+        }
+        _ => name,
     };
     // Where the bytes go is decided here, by RECEIPTS_STORAGE; each row remembers its own home.
     let (storage, key, data): (&str, Option<String>, Option<&[u8]>) = match &s.config.s3 {
