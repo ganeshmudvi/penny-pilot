@@ -8,9 +8,12 @@
 //!   pp:v:{user}   changes after every request from that user that isn't a plain read, and when a bill of theirs is posted
 //!   pp:c:{user}:{epoch}:{version}:{slot}:{path}
 //!
+//! It also holds `pp:rl:{bucket}:{ip}`, the count of recent sign-in attempts that all copies of the API share (guard.rs).
+//!
 //! `slot` is the current quarter of an hour. Every timezone's midnight falls on one, so "today" can't go stale either.
 
 use std::{
+    future::Future,
     sync::atomic::{AtomicI64, Ordering},
     time::Duration,
 };
@@ -69,6 +72,21 @@ fn cacheable(path: &str) -> bool {
     CACHED.contains(&path.strip_prefix("/api/v1").unwrap_or(path))
 }
 
+/// What Redis answered, or None if it failed or took too long.
+async fn in_time<T>(ask: impl Future<Output = redis::RedisResult<T>>) -> Option<T> {
+    match tokio::time::timeout(PATIENCE, ask).await {
+        Ok(Ok(v)) => Some(v),
+        Ok(Err(e)) => {
+            tracing::warn!("redis: {e}");
+            None
+        }
+        Err(_) => {
+            tracing::warn!("redis: no answer in time");
+            None
+        }
+    }
+}
+
 impl Cache {
     /// None when REDIS_URL is blank. A bad address stops the start-up, like any other wrong setting.
     pub async fn from_env() -> Result<Option<Self>, String> {
@@ -95,17 +113,27 @@ impl Cache {
 
     async fn run<T: redis::FromRedisValue>(&self, cmd: redis::Cmd) -> Option<T> {
         let mut conn = self.conn.clone();
-        match tokio::time::timeout(PATIENCE, cmd.query_async(&mut conn)).await {
-            Ok(Ok(v)) => Some(v),
-            Ok(Err(e)) => {
-                tracing::warn!("cache: {e}");
-                None
-            }
-            Err(_) => {
-                tracing::warn!("cache: no answer in time");
-                None
-            }
-        }
+        in_time(cmd.query_async(&mut conn)).await
+    }
+
+    /// Adds one to a count shared by every copy of the API and returns it. The count starts over `secs` after its first
+    /// hit. None when Redis can't say.
+    pub async fn count(&self, name: &str, secs: u64) -> Option<u32> {
+        let mut conn = self.conn.clone();
+        // One transaction, so a count can never be left without an end time and block someone for good.
+        let mut pipe = redis::pipe();
+        pipe.atomic();
+        pipe.cmd("SET")
+            .arg(name)
+            .arg(0)
+            .arg("EX")
+            .arg(secs)
+            .arg("NX")
+            .ignore();
+        pipe.cmd("INCR").arg(name);
+        in_time(pipe.query_async::<(u32,)>(&mut conn))
+            .await
+            .map(|c| c.0)
     }
 
     fn pause(&self, secs: i64) {

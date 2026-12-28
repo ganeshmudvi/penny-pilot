@@ -47,7 +47,7 @@ services:
   redis:
     image: redis:7-alpine
     restart: unless-stopped
-    command: ["redis-server", "--save", "", "--appendonly", "no", "--maxmemory", "64mb", "--maxmemory-policy", "allkeys-lru"]
+    command: ["redis-server", "--save", "", "--appendonly", "no", "--maxmemory", "256mb", "--maxmemory-policy", "allkeys-lru"]
     networks: [private]
     healthcheck:
       test: ["CMD", "redis-cli", "ping"]
@@ -62,6 +62,8 @@ services:
       db:
         condition: service_healthy
       rustfs:
+        condition: service_healthy
+      redis:
         condition: service_healthy
     networks: [private, edge]
     # Everything else (sign-in providers, SMTP, admin, AI, market keys) comes from api/.env; entries below win.

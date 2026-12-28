@@ -1,4 +1,4 @@
-//! Edge protections: real client address, a small per-IP rate limiter, and shared concurrency caps for heavy work.
+//! Edge protections: real client address, a per-IP rate limiter, and shared concurrency caps for heavy work.
 
 use std::{
     collections::HashMap,
@@ -52,6 +52,22 @@ fn allow(ip: &str, bucket: &'static str, limit: u32, now: Instant) -> bool {
     e.1 <= limit
 }
 
+/// True while this address is within its allowance. Counted here first, then across every copy of the API when Redis is
+/// set, so running more copies or restarting one doesn't hand out more attempts. If Redis can't be reached, the count
+/// kept here still applies.
+async fn within_limit(state: &AppState, ip: &str, bucket: &'static str) -> bool {
+    if !allow(ip, bucket, LIMIT_PER_WINDOW, Instant::now()) {
+        return false;
+    }
+    let Some(redis) = &state.cache else {
+        return true;
+    };
+    redis
+        .count(&format!("pp:rl:{bucket}:{ip}"), WINDOW.as_secs())
+        .await
+        .is_none_or(|n| n <= LIMIT_PER_WINDOW)
+}
+
 /// Which limiter bucket a request falls into, if any.
 fn bucket_for(method: &Method, path: &str) -> Option<&'static str> {
     let p = path.strip_prefix("/api/v1").unwrap_or(path);
@@ -90,7 +106,7 @@ pub(crate) async fn edge(State(state): State<AppState>, mut req: Request, next: 
             .insert(HeaderName::from_static(CLIENT_IP_HEADER), v);
     }
     if let Some(bucket) = bucket_for(req.method(), req.uri().path()) {
-        if !ip.is_empty() && !allow(&ip, bucket, LIMIT_PER_WINDOW, Instant::now()) {
+        if !ip.is_empty() && !within_limit(&state, &ip, bucket).await {
             return (
                 StatusCode::TOO_MANY_REQUESTS,
                 [(axum::http::header::RETRY_AFTER, "60")],

@@ -2,7 +2,7 @@
 
 A self-hosted personal finance tracker. Keep your accounts, transactions, budgets, goals and bills in one place that you run yourself, on a phone-friendly web app you can install to your home screen.
 
-Rust (Axum + SQLx) API · PostgreSQL · Next.js PWA · RustFS (S3-compatible) for receipts · Redis (optional cache) · Docker Compose
+Rust (Axum + SQLx) API · PostgreSQL · Next.js PWA · RustFS (S3-compatible) for receipts · Redis (cache) · Docker Compose
 
 ## Features
 
@@ -62,7 +62,7 @@ cp api/.env.example api/.env
 | `api` | The Rust API. Runs database migrations on start |
 | `db` | PostgreSQL 16 |
 | `rustfs` | S3-compatible storage for receipt files |
-| `redis` | Cache for the heavier pages. Optional, kept in memory only |
+| `redis` | Cache for the heavier pages, and the shared sign-in rate limit. Kept in memory only, so there is nothing to back up |
 
 Only `web` is reachable from outside. `db`, `rustfs`, `redis` and `api` share an internal network with no outside access, and `api` and `web` share a second one. To put it on the internet, terminate HTTPS in front of `web` and set `COOKIE_SECURE=true`, `ALLOW_PRIVATE_ORIGINS=false` and `WEB_ORIGIN=https://your.domain` in `.env`.
 
@@ -113,7 +113,7 @@ Two files, two audiences:
 | `MARKET_STOCK_API_KEY` | Alpha Vantage key for stock prices. Mutual funds and crypto need no key |
 | `AI_BASE_URL`, `AI_API_KEY`, `AI_MODEL` | OpenAI-compatible endpoint for opt-in AI summaries |
 | `RECEIPTS_STORAGE`, `S3_*`, `RECEIPT_QUOTA_MB` | `s3` (default in Docker) stores receipts in RustFS or any S3-compatible bucket; `db` keeps them in Postgres. Each receipt remembers where it was saved, so you can switch at any time |
-| `REDIS_URL` | Address of a Redis 7+ server used as a cache, e.g. `redis://redis:6379`. Blank turns the cache off; if Redis goes down, the app keeps working from the database |
+| `REDIS_URL` | Address of a Redis 7+ server, e.g. `redis://redis:6379`. Used as a cache and to share the sign-in rate limit between copies of the API, so set it if you run more than one. Blank turns it off; if Redis goes down, the app keeps working from the database and each copy limits sign-ins on its own |
 | `TRUST_PROXY` | Set `true` when the API sits behind a proxy that sets `X-Forwarded-For` (Docker Compose does). Otherwise every visitor looks like the proxy and shares one rate limit |
 | `FX_API_URL` | Override the exchange-rate source (default [Frankfurter](https://frankfurter.dev)) |
 
