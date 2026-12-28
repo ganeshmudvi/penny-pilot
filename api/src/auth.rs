@@ -25,6 +25,7 @@ const SESSION_DAYS: i64 = 30;
 const MAX_FAILURES: i32 = 5;
 const LOCK_MINUTES: i64 = 15;
 
+#[derive(Clone, Copy)]
 pub struct AuthUser {
     pub id: Uuid,
 }
@@ -36,6 +37,10 @@ impl FromRequestParts<AppState> for AuthUser {
         parts: &mut Parts,
         state: &AppState,
     ) -> Result<Self, Self::Rejection> {
+        // Already established for this request by the cache layer.
+        if let Some(user) = parts.extensions.get::<AuthUser>() {
+            return Ok(*user);
+        }
         let bearer = parts
             .headers
             .get(axum::http::header::AUTHORIZATION)

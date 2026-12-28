@@ -130,6 +130,27 @@ pub async fn refresh_rates(pool: &PgPool, http: &reqwest::Client) -> AppResult<u
     Ok(stored)
 }
 
+/// Converts many amounts into `base` in one query, in order. None where no rate is stored for the currency.
+pub async fn convert_all(
+    pool: &PgPool,
+    base: &str,
+    amounts: impl Iterator<Item = (i64, String)>,
+) -> Result<Vec<Option<i64>>, sqlx::Error> {
+    let (minor, currency): (Vec<i64>, Vec<String>) = amounts.unzip();
+    if minor.is_empty() {
+        return Ok(vec![]);
+    }
+    sqlx::query_scalar(
+        "SELECT convert_minor(x.minor, x.currency, $3)
+         FROM unnest($1::bigint[], $2::text[]) WITH ORDINALITY AS x(minor, currency, n) ORDER BY x.n",
+    )
+    .bind(minor)
+    .bind(currency)
+    .bind(base)
+    .fetch_all(pool)
+    .await
+}
+
 /// Refreshes when rates are older than a day (or only the built-in USD row exists).
 pub async fn refresh_if_stale(pool: &PgPool, http: &reqwest::Client) -> AppResult<Option<usize>> {
     let fresh: bool = sqlx::query_scalar(
@@ -145,12 +166,19 @@ pub async fn refresh_if_stale(pool: &PgPool, http: &reqwest::Client) -> AppResul
 }
 
 /// Background loop: check hourly, refresh once a day; retry sooner after a failure.
-pub fn spawn_refresher(pool: PgPool, http: reqwest::Client) {
+pub fn spawn_refresher(
+    pool: PgPool,
+    http: reqwest::Client,
+    cache: Option<std::sync::Arc<crate::cache::Cache>>,
+) {
     tokio::spawn(async move {
         loop {
             let wait = match refresh_if_stale(&pool, &http).await {
                 Ok(Some(n)) => {
                     tracing::info!("refreshed {n} exchange rates");
+                    if let Some(c) = &cache {
+                        c.renew_all().await;
+                    }
                     Duration::from_secs(3600)
                 }
                 Ok(None) => Duration::from_secs(3600),

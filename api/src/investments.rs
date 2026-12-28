@@ -242,7 +242,7 @@ async fn create(
     .fetch_one(&state.db)
     .await?;
     // Instalments already due (a plan that started earlier) post now, matching entries you imported.
-    run_due(&state.db).await?;
+    run_due(&state.db, state.cache.as_deref()).await?;
     Ok(Json(load(&state, user.id, plan_id).await?))
 }
 

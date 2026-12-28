@@ -325,7 +325,7 @@ async fn adopt_existing(
 
 /// Generates every due occurrence for every active rule. Safe to run concurrently or repeatedly:
 /// rows are claimed with SKIP LOCKED and (rule_id, due_on) is unique. Catches up after downtime.
-pub async fn run_due(pool: &PgPool) -> AppResult<usize> {
+pub async fn run_due(pool: &PgPool, cache: Option<&crate::cache::Cache>) -> AppResult<usize> {
     let due: Vec<(Uuid, NaiveDate)> = sqlx::query_as(
         "SELECT r.id, (now() AT TIME ZONE u.timezone)::date
          FROM recurring_rules r JOIN users u ON u.id = r.user_id
@@ -419,6 +419,10 @@ pub async fn run_due(pool: &PgPool) -> AppResult<usize> {
             .execute(&mut *tx)
             .await?;
         tx.commit().await?;
+        // Whoever's request or timer brought us here, it is the rule's owner whose figures changed.
+        if let Some(c) = cache {
+            c.renew_user(rule.user_id).await;
+        }
     }
     Ok(generated_total)
 }
@@ -688,7 +692,7 @@ async fn create_rule(
 ) -> AppResult<Json<Rule>> {
     let id = insert_rule(&state, user.id, req).await?;
     // Run the generator now so a rule starting today/in the past takes effect immediately.
-    run_due(&state.db).await?;
+    run_due(&state.db, state.cache.as_deref()).await?;
     Ok(Json(load_rule(&state, user.id, id).await?))
 }
 
@@ -1174,10 +1178,31 @@ pub async fn project(state: &AppState, user_id: Uuid, days: i64) -> AppResult<Ve
             .min_by_key(|(_, gap)| *gap);
         hit.map(|(i, _)| paid.swap_remove(i)).is_some()
     };
+    // Items still waiting can belong to rules that have since been paused or have ended.
+    let inactive: Vec<Uuid> = pending
+        .iter()
+        .map(|p| p.1)
+        .filter(|id| !rules.iter().any(|r| r.id == *id))
+        .collect();
+    let inactive = if inactive.is_empty() {
+        vec![]
+    } else {
+        sqlx::query_as::<_, Rule>(&format!(
+            "{RULE_SELECT} WHERE r.user_id = $1 AND r.id = ANY($2)"
+        ))
+        .bind(user_id)
+        .bind(&inactive)
+        .fetch_all(&state.db)
+        .await?
+    };
     for (occ_id, rule_id, due, over) in pending {
-        let rule = match rules.iter().find(|r| r.id == rule_id) {
-            Some(r) => r.clone(),
-            None => load_rule(state, user_id, rule_id).await?,
+        let Some(rule) = rules
+            .iter()
+            .chain(&inactive)
+            .find(|r| r.id == rule_id)
+            .cloned()
+        else {
+            continue;
         };
         let amount = over.unwrap_or(rule.amount_minor);
         if already_paid(&rule, due, amount) {
@@ -1364,7 +1389,7 @@ async fn create_subscription(
         ));
     }
     let id = insert_rule(&state, user.id, req).await?;
-    run_due(&state.db).await?;
+    run_due(&state.db, state.cache.as_deref()).await?;
     run_reminders(&state.db).await?;
     Ok(Json(load_rule(&state, user.id, id).await?))
 }
@@ -1536,139 +1561,6 @@ pub fn routes() -> Router<AppState> {
         .route("/notifications", get(list_notifications))
         .route("/notifications/read-all", post(read_all_notifications))
         .route("/notifications/{id}/read", post(read_notification))
-}
-
-#[cfg(test)]
-mod tests {
-    #[test]
-    fn payee_key_ignores_bank_decoration() {
-        assert_eq!(
-            payee_key("UPI-NETFLIX-402938@okaxis"),
-            payee_key("NETFLIX.COM 77123")
-        );
-        assert_eq!(payee_key("Spotify India"), "spotify");
-        assert_eq!(payee_key("12345"), "12345");
-    }
-
-    fn ds(s: &str) -> NaiveDate {
-        NaiveDate::parse_from_str(s, "%Y-%m-%d").unwrap()
-    }
-
-    fn hist(day: &str, amt: i64) -> Hist {
-        Hist {
-            payee: "x".into(),
-            occurred_on: NaiveDate::parse_from_str(day, "%Y-%m-%d").unwrap(),
-            amount_minor: amt,
-            currency: "INR".into(),
-            account_id: Uuid::nil(),
-            account_name: "Bank".into(),
-            category_id: None,
-            category_name: None,
-        }
-    }
-
-    #[test]
-    fn two_months_on_the_same_day_is_enough_but_drift_and_weekly_are_not() {
-        let two = [hist("2026-10-05", 64900), hist("2026-11-05", 64900)];
-        let sg = judge(&two, "k".into(), "x".into(), ds("2026-11-20")).unwrap();
-        assert_eq!(sg.next_on, ds("2026-12-05"));
-        // Always ahead of today, even when a month was never imported.
-        assert!(
-            judge(&two, "k".into(), "x".into(), ds("2027-01-20"))
-                .unwrap()
-                .next_on
-                > ds("2027-01-20")
-        );
-        let drifting = [
-            hist("2026-08-02", 64900),
-            hist("2026-09-12", 64900),
-            hist("2026-10-20", 64900),
-            hist("2026-11-30", 64900),
-        ];
-        assert!(judge(&drifting, "k".into(), "x".into(), ds("2026-12-01")).is_none());
-        let one = [hist("2026-11-05", 64900)];
-        assert!(judge(&one, "k".into(), "x".into(), ds("2026-12-01")).is_none());
-        let close = [hist("2026-11-05", 64900), hist("2026-11-15", 64900)];
-        assert!(judge(&close, "k".into(), "x".into(), ds("2026-12-01")).is_none());
-        let weekly = [
-            hist("2026-11-02", 5000),
-            hist("2026-11-09", 5000),
-            hist("2026-11-16", 5000),
-        ];
-        assert!(judge(&weekly, "k".into(), "x".into(), ds("2026-12-01")).is_none());
-        let month_end = [
-            hist("2026-09-30", 19900),
-            hist("2026-11-01", 19900),
-            hist("2026-11-30", 19900),
-        ];
-        assert!(judge(&month_end, "k".into(), "x".into(), ds("2026-12-01")).is_some());
-    }
-
-    #[test]
-    fn first_run_snaps_to_anchor() {
-        use super::*;
-        let d = |y, m, dd| NaiveDate::from_ymd_opt(y, m, dd).unwrap();
-        // Start on the 20th, due on the 5th: first run is the 5th of next month.
-        assert_eq!(
-            first_run_on("monthly", 5, false, d(2026, 1, 20)),
-            d(2026, 2, 5)
-        );
-        // Start before the anchor in the same month.
-        assert_eq!(
-            first_run_on("monthly", 25, false, d(2026, 1, 20)),
-            d(2026, 1, 25)
-        );
-        // Last day of month.
-        assert_eq!(
-            first_run_on("monthly", 1, true, d(2026, 2, 10)),
-            d(2026, 2, 28)
-        );
-        assert_eq!(
-            first_run_on("weekly", 1, false, d(2026, 2, 10)),
-            d(2026, 2, 10)
-        );
-        assert_eq!(
-            first_run_on("yearly", 15, false, d(2026, 3, 20)),
-            d(2027, 3, 15)
-        );
-    }
-
-    use super::*;
-
-    fn d(y: i32, m: u32, day: u32) -> NaiveDate {
-        NaiveDate::from_ymd_opt(y, m, day).unwrap()
-    }
-
-    #[test]
-    fn monthly_31st_falls_back_then_returns() {
-        let feb = next_date("monthly", 1, 31, false, d(2027, 1, 31));
-        assert_eq!(feb, d(2027, 2, 28));
-        assert_eq!(next_date("monthly", 1, 31, false, feb), d(2027, 3, 31));
-    }
-
-    #[test]
-    fn last_day_and_leap_year() {
-        assert_eq!(
-            next_date("monthly", 1, 1, true, d(2028, 1, 31)),
-            d(2028, 2, 29)
-        );
-        assert_eq!(
-            next_date("yearly", 1, 29, false, d(2028, 2, 29)),
-            d(2029, 2, 28)
-        );
-    }
-
-    #[test]
-    fn weekly_and_quarterly() {
-        assert_eq!(
-            next_date("weekly", 2, 1, false, d(2027, 1, 1)),
-            d(2027, 1, 15)
-        );
-        assert_eq!(
-            next_date("monthly", 3, 15, false, d(2027, 11, 15)),
-            d(2028, 2, 15)
-        );
-    }
 }
 
 // ---------- Price history (REC-14) ----------
@@ -1932,4 +1824,137 @@ async fn dismiss_suggestion(
         .execute(&state.db)
         .await?;
     Ok(Json(serde_json::json!({ "ok": true })))
+}
+
+#[cfg(test)]
+mod tests {
+    #[test]
+    fn payee_key_ignores_bank_decoration() {
+        assert_eq!(
+            payee_key("UPI-NETFLIX-402938@okaxis"),
+            payee_key("NETFLIX.COM 77123")
+        );
+        assert_eq!(payee_key("Spotify India"), "spotify");
+        assert_eq!(payee_key("12345"), "12345");
+    }
+
+    fn ds(s: &str) -> NaiveDate {
+        NaiveDate::parse_from_str(s, "%Y-%m-%d").unwrap()
+    }
+
+    fn hist(day: &str, amt: i64) -> Hist {
+        Hist {
+            payee: "x".into(),
+            occurred_on: NaiveDate::parse_from_str(day, "%Y-%m-%d").unwrap(),
+            amount_minor: amt,
+            currency: "INR".into(),
+            account_id: Uuid::nil(),
+            account_name: "Bank".into(),
+            category_id: None,
+            category_name: None,
+        }
+    }
+
+    #[test]
+    fn two_months_on_the_same_day_is_enough_but_drift_and_weekly_are_not() {
+        let two = [hist("2026-10-05", 64900), hist("2026-11-05", 64900)];
+        let sg = judge(&two, "k".into(), "x".into(), ds("2026-11-20")).unwrap();
+        assert_eq!(sg.next_on, ds("2026-12-05"));
+        // Always ahead of today, even when a month was never imported.
+        assert!(
+            judge(&two, "k".into(), "x".into(), ds("2027-01-20"))
+                .unwrap()
+                .next_on
+                > ds("2027-01-20")
+        );
+        let drifting = [
+            hist("2026-08-02", 64900),
+            hist("2026-09-12", 64900),
+            hist("2026-10-20", 64900),
+            hist("2026-11-30", 64900),
+        ];
+        assert!(judge(&drifting, "k".into(), "x".into(), ds("2026-12-01")).is_none());
+        let one = [hist("2026-11-05", 64900)];
+        assert!(judge(&one, "k".into(), "x".into(), ds("2026-12-01")).is_none());
+        let close = [hist("2026-11-05", 64900), hist("2026-11-15", 64900)];
+        assert!(judge(&close, "k".into(), "x".into(), ds("2026-12-01")).is_none());
+        let weekly = [
+            hist("2026-11-02", 5000),
+            hist("2026-11-09", 5000),
+            hist("2026-11-16", 5000),
+        ];
+        assert!(judge(&weekly, "k".into(), "x".into(), ds("2026-12-01")).is_none());
+        let month_end = [
+            hist("2026-09-30", 19900),
+            hist("2026-11-01", 19900),
+            hist("2026-11-30", 19900),
+        ];
+        assert!(judge(&month_end, "k".into(), "x".into(), ds("2026-12-01")).is_some());
+    }
+
+    #[test]
+    fn first_run_snaps_to_anchor() {
+        use super::*;
+        let d = |y, m, dd| NaiveDate::from_ymd_opt(y, m, dd).unwrap();
+        // Start on the 20th, due on the 5th: first run is the 5th of next month.
+        assert_eq!(
+            first_run_on("monthly", 5, false, d(2026, 1, 20)),
+            d(2026, 2, 5)
+        );
+        // Start before the anchor in the same month.
+        assert_eq!(
+            first_run_on("monthly", 25, false, d(2026, 1, 20)),
+            d(2026, 1, 25)
+        );
+        // Last day of month.
+        assert_eq!(
+            first_run_on("monthly", 1, true, d(2026, 2, 10)),
+            d(2026, 2, 28)
+        );
+        assert_eq!(
+            first_run_on("weekly", 1, false, d(2026, 2, 10)),
+            d(2026, 2, 10)
+        );
+        assert_eq!(
+            first_run_on("yearly", 15, false, d(2026, 3, 20)),
+            d(2027, 3, 15)
+        );
+    }
+
+    use super::*;
+
+    fn d(y: i32, m: u32, day: u32) -> NaiveDate {
+        NaiveDate::from_ymd_opt(y, m, day).unwrap()
+    }
+
+    #[test]
+    fn monthly_31st_falls_back_then_returns() {
+        let feb = next_date("monthly", 1, 31, false, d(2027, 1, 31));
+        assert_eq!(feb, d(2027, 2, 28));
+        assert_eq!(next_date("monthly", 1, 31, false, feb), d(2027, 3, 31));
+    }
+
+    #[test]
+    fn last_day_and_leap_year() {
+        assert_eq!(
+            next_date("monthly", 1, 1, true, d(2028, 1, 31)),
+            d(2028, 2, 29)
+        );
+        assert_eq!(
+            next_date("yearly", 1, 29, false, d(2028, 2, 29)),
+            d(2029, 2, 28)
+        );
+    }
+
+    #[test]
+    fn weekly_and_quarterly() {
+        assert_eq!(
+            next_date("weekly", 2, 1, false, d(2027, 1, 1)),
+            d(2027, 1, 15)
+        );
+        assert_eq!(
+            next_date("monthly", 3, 15, false, d(2027, 11, 15)),
+            d(2028, 2, 15)
+        );
+    }
 }

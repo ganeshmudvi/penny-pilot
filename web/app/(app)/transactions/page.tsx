@@ -3,7 +3,7 @@ import { DateField } from "@/components/date-field";
 import { useSearchParams } from "next/navigation";
 import { Suspense, useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { api, errMsg, type Account, type Category, type Txn, type TxnList } from "@/lib/api";
-import { useApi } from "@/lib/hooks";
+import { useApi, useDebounced } from "@/lib/hooks";
 import { fmtDate } from "@/lib/format";
 import { useSession } from "@/components/session";
 import { Button, Card, Empty, ErrorNote, Input, Modal, PageHeader, Select } from "@/components/ui";
@@ -38,7 +38,7 @@ function Transactions() {
   const params = useSearchParams();
   const [initial] = useState(() => filtersFrom(params));
   const [filters, setFilters] = useState<Filters>(initial);
-  const [debounced, setDebounced] = useState<Filters>(initial);
+  const debounced = useDebounced(filters);
   const [items, setItems] = useState<Txn[]>([]);
   const [cursor, setCursor] = useState<string | null>(null);
   const [loading, setLoading] = useState(true);
@@ -48,11 +48,6 @@ function Transactions() {
   const [offering, setOffering] = useState(false);
   // Deleted here and already gone from the list, before the server has confirmed it.
   const [removed, setRemoved] = useState<Set<string>>(new Set());
-
-  useEffect(() => {
-    const t = setTimeout(() => setDebounced(filters), 250);
-    return () => clearTimeout(t);
-  }, [filters]);
 
   const query = useMemo(() => {
     const p = new URLSearchParams();

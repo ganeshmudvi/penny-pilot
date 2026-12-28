@@ -37,20 +37,18 @@ async fn base_factors(
     base: &str,
     currencies: impl Iterator<Item = String>,
 ) -> AppResult<HashMap<String, Option<i64>>> {
-    let mut out = HashMap::new();
-    for c in currencies {
-        if out.contains_key(&c) {
-            continue;
-        }
-        // Value of 10^9 minor units, which keeps four-plus digits of precision after scaling back down.
-        let f: Option<i64> = sqlx::query_scalar("SELECT convert_minor(1000000000, $1, $2)")
-            .bind(&c)
-            .bind(base)
-            .fetch_one(&state.db)
-            .await?;
-        out.insert(c, f);
-    }
-    Ok(out)
+    let codes: Vec<String> = currencies
+        .collect::<std::collections::HashSet<_>>()
+        .into_iter()
+        .collect();
+    // Value of 10^9 minor units, which keeps four-plus digits of precision after scaling back down.
+    let factors = crate::fx::convert_all(
+        &state.db,
+        base,
+        codes.iter().map(|c| (1_000_000_000, c.clone())),
+    )
+    .await?;
+    Ok(codes.into_iter().zip(factors).collect())
 }
 
 fn scale(amount: i64, factor: Option<i64>) -> i64 {
@@ -828,13 +826,19 @@ async fn insights(State(state): State<AppState>, user: AuthUser) -> AppResult<Js
         occurred_on: NaiveDate,
     }
     let big = sqlx::query_as::<_, Big>(
-        "SELECT t.id, t.payee, convert_minor(t.amount_minor, t.currency, $2) AS amount, h.typical::bigint AS typical, t.occurred_on
+        "WITH history AS (
+            -- Each payee charged this month, worked out once rather than for every one of its charges.
+            SELECT lower(p.payee) AS payee, COUNT(*) AS n,
+                   percentile_cont(0.5) WITHIN GROUP (ORDER BY convert_minor(p.amount_minor, p.currency, $2)) AS typical
+            FROM transactions p
+            WHERE p.user_id = $1 AND p.kind = 'expense' AND p.deleted_at IS NULL AND p.occurred_on < $3 AND p.occurred_on >= $3 - 365
+              AND lower(p.payee) IN (SELECT lower(m.payee) FROM transactions m
+                   WHERE m.user_id = $1 AND m.kind = 'expense' AND m.deleted_at IS NULL AND m.occurred_on BETWEEN $3 AND $5)
+            GROUP BY lower(p.payee)
+         )
+         SELECT t.id, t.payee, convert_minor(t.amount_minor, t.currency, $2) AS amount, h.typical::bigint AS typical, t.occurred_on
          FROM transactions t
-         JOIN LATERAL (
-            SELECT percentile_cont(0.5) WITHIN GROUP (ORDER BY convert_minor(p.amount_minor, p.currency, $2)) AS typical, COUNT(*) AS n
-            FROM transactions p WHERE p.user_id = t.user_id AND lower(p.payee) = lower(t.payee) AND p.kind = 'expense'
-              AND p.deleted_at IS NULL AND p.occurred_on < $3 AND p.occurred_on >= $3 - 365
-         ) h ON h.n >= 3
+         JOIN history h ON h.payee = lower(t.payee) AND h.n >= 3
          WHERE t.user_id = $1 AND t.deleted_at IS NULL AND t.kind = 'expense' AND t.payee IS NOT NULL AND t.occurred_on BETWEEN $3 AND $5
            AND convert_minor(t.amount_minor, t.currency, $2) >= h.typical * 3 AND convert_minor(t.amount_minor, t.currency, $2) >= $4
          ORDER BY convert_minor(t.amount_minor, t.currency, $2) DESC LIMIT 3",
