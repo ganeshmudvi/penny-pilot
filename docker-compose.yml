@@ -3,9 +3,9 @@ name: penny-pilot
 # First: cp .env.example .env and set the passwords (compose reads the root .env; the app's own settings live in api/.env).
 # Dev (db and object storage published on localhost for `cargo run`):
 #   docker compose -f docker-compose.yml -f docker-compose.dev.yml up -d db rustfs
-# Full stack (db, rustfs, redis, api, web, lb): docker compose up -d --build
+# Full stack (db, rustfs, redis, api, web, lb, backup): docker compose up -d --build
 #
-# Networks: `private` is internal (no outside access): db, rustfs, redis and api talk here and nothing else can reach them.
+# Networks: `private` is internal (no outside access): db, rustfs, redis, api and backup talk here and nothing else can reach them.
 # `edge` is the exposed side: only lb (published on 3000), web and api sit on it.
 # web never touches db or storage.
 services:
@@ -92,12 +92,16 @@ services:
       ALLOW_PRIVATE_ORIGINS: ${ALLOW_PRIVATE_ORIGINS:-true}
       # Behind web (and usually a reverse proxy), so forwarded client IPs can be trusted.
       TRUST_PROXY: ${TRUST_PROXY:-true}
+      LOG_FORMAT: ${LOG_FORMAT:-json}
+      # Blank: no traces or metrics are sent anywhere.
+      OTEL_EXPORTER_OTLP_ENDPOINT: ${OTEL_EXPORTER_OTLP_ENDPOINT:-}
 
   web:
     build: ./web
     environment:
       # Where the web server forwards /api/v1. Read at start-up: change it and restart, no rebuild.
       API_URL: ${API_URL:-http://lb:8080}
+      OTEL_EXPORTER_OTLP_ENDPOINT: ${OTEL_EXPORTER_OTLP_ENDPOINT:-}
     restart: unless-stopped
     depends_on:
       api:
@@ -124,6 +128,50 @@ services:
       retries: 3
     ports:
       - "3000:3000"
+
+  # A backup every day, restored into a scratch database to prove that it works. See "Backups" in the README.
+  backup:
+    build: ./ops/backup
+    restart: unless-stopped
+    depends_on:
+      db:
+        condition: service_healthy
+      rustfs:
+        condition: service_healthy
+    networks: [private, edge]
+    # For a second place to keep them: BACKUP_REMOTE and its RCLONE_CONFIG_... settings.
+    env_file:
+      - path: .env.backup
+        required: false
+    environment:
+      PGHOST: db
+      PGUSER: fin
+      PGPASSWORD: ${POSTGRES_PASSWORD}
+      PGDATABASE: fintracker
+      BACKUP_HOUR: ${BACKUP_HOUR:-2}
+      BACKUP_KEEP_DAYS: ${BACKUP_KEEP_DAYS:-14}
+      RECEIPTS_STORAGE: ${RECEIPTS_STORAGE:-s3}
+      S3_ENDPOINT: http://rustfs:9000
+      S3_BUCKET: ${S3_BUCKET:-fin-receipts}
+      S3_ACCESS_KEY: ${S3_ACCESS_KEY}
+      S3_SECRET_KEY: ${S3_SECRET_KEY}
+    # An ordinary folder, so that removing the app's volumes doesn't remove the backups.
+    volumes:
+      - ${BACKUP_DIR:-./backups}:/backups
+
+  # Optional: traces, metrics and logs with a dashboard of response times, on http://localhost:3001 (admin / admin).
+  #   docker compose --profile monitoring up -d     with OTEL_EXPORTER_OTLP_ENDPOINT=http://monitoring:4318 in .env
+  # For looking around: it keeps nothing when it is recreated.
+  monitoring:
+    image: grafana/otel-lgtm:0.44.0
+    profiles: [monitoring]
+    restart: unless-stopped
+    networks: [edge]
+    ports:
+      - "127.0.0.1:3001:3000"
+    volumes:
+      - ./ops/monitoring/dashboards.yaml:/otel-lgtm/grafana/conf/provisioning/dashboards/penny-pilot.yaml:ro
+      - ./ops/monitoring/penny-pilot.json:/etc/penny-pilot/penny-pilot.json:ro
 
 configs:
   haproxy:

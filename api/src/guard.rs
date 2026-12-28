@@ -317,6 +317,7 @@ async fn identify(
     let user = AuthUser::from_request_parts(&mut parts, state).await.ok();
     if let Some(u) = user {
         parts.extensions.insert(u);
+        crate::observe::is_from(u.id);
     }
     (Request::from_parts(parts, body), Ok(user))
 }

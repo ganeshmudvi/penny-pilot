@@ -8,16 +8,17 @@ use std::{sync::Arc, time::Duration};
 
 use sqlx::{PgExecutor, PgPool};
 use tokio::sync::{watch, Semaphore};
+use tracing::Instrument;
 use uuid::Uuid;
 
 use crate::{
-    alerts, analytics, emails, error::AppError, fx, receipts, recurring, reset, summary, tokens,
-    twofa, AppState,
+    alerts, analytics, emails, error::AppError, fx, latency, receipts, recurring, reset, summary,
+    tokens, twofa, AppState,
 };
 
 /// Things that happen by the clock, and how many seconds apart. Each is one row that is put back after every run, so
 /// only one copy does it each time.
-const REGULAR: [(&str, i64); 8] = [
+const REGULAR: [(&str, i64); 9] = [
     // Posts what is due and adds reminders.
     ("recurring", 60),
     ("digests", 120),
@@ -28,6 +29,8 @@ const REGULAR: [(&str, i64); 8] = [
     ("exchange rates", 3600),
     ("cleanup", 3600),
     ("prune", 3600),
+    // Tells administrators when the app is slow or failing, or a backup is overdue.
+    ("watch", 300),
 ];
 
 /// One copy does this many at a time.
@@ -133,6 +136,7 @@ async fn work(state: AppState, job: &Job) -> JobResult {
         "reports" => analytics::plan_reports(&state).await?,
         "receipt cleanup" => receipts::sweep(&state).await?,
         "cleanup" => tokens::purge(&state).await?,
+        "watch" => latency::watch(&state).await?,
         "exchange rates" => {
             if let Some(n) = fx::refresh_if_stale(&state.db, &state.http).await? {
                 tracing::info!("refreshed {n} exchange rates");
@@ -148,9 +152,13 @@ async fn work(state: AppState, job: &Job) -> JobResult {
             )
             .execute(&state.db)
             .await?;
-            sqlx::query("DELETE FROM idempotency_keys WHERE started_at < now() - interval '1 day'")
-                .execute(&state.db)
-                .await?;
+            for q in [
+                "DELETE FROM idempotency_keys WHERE started_at < now() - interval '1 day'",
+                "DELETE FROM request_stats WHERE slot < now() - interval '14 days'",
+                "DELETE FROM backup_runs WHERE finished_at < now() - interval '1 year'",
+            ] {
+                sqlx::query(q).execute(&state.db).await?;
+            }
         }
         _ => return Err(unknown()),
     }
@@ -199,7 +207,7 @@ async fn run(state: AppState, me: Uuid, job: Job) {
         // In a task of its own, so that a panic is an error like any other.
         let mut task = tokio::spawn({
             let job = job.clone();
-            async move { work(state, &job).await }
+            async move { work(state, &job).await }.in_current_span()
         });
         match tokio::time::timeout(MAX_RUN, &mut task).await {
             Ok(Ok(r)) => r,
@@ -285,10 +293,19 @@ pub async fn worker(state: AppState, mut stop: watch::Receiver<bool>) {
         let wait = match claim(&state.db, me).await {
             Ok(Some(job)) => {
                 let state = state.clone();
-                tokio::spawn(async move {
-                    run(state, me, job).await;
-                    drop(slot);
-                });
+                let span = tracing::info_span!(
+                    "job",
+                    otel.name = format!("job: {}", job.kind),
+                    kind = job.kind,
+                    job = job.id
+                );
+                tokio::spawn(
+                    async move {
+                        run(state, me, job).await;
+                        drop(slot);
+                    }
+                    .instrument(span),
+                );
                 continue;
             }
             Ok(None) => IDLE,

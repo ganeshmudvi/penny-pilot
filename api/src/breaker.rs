@@ -11,6 +11,8 @@ use std::{
     time::{Duration, Instant},
 };
 
+use tracing::Instrument;
+
 const TRIP_AFTER: u32 = 5;
 const REST: Duration = Duration::from_secs(30);
 /// Redis is next door and asked all the time, so finding out soon that it's back is cheap.
@@ -115,7 +117,18 @@ pub async fn send(
     if !admit(service) {
         return Err(CallError::Resting);
     }
-    let res = req.send().await;
+    let span = tracing::info_span!(
+        "call",
+        otel.name = service,
+        otel.kind = "client",
+        http.response.status_code = tracing::field::Empty,
+        otel.status_code = tracing::field::Empty,
+    );
+    let res = req.send().instrument(span.clone()).await;
+    match &res {
+        Ok(r) => span.record("http.response.status_code", r.status().as_u16()),
+        Err(_) => span.record("otel.status_code", "ERROR"),
+    };
     report(
         service,
         res.as_ref().is_ok_and(|r| {

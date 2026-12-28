@@ -15,6 +15,15 @@ concurrency:
 jobs:
   api:
     runs-on: ubuntu-latest
+    # For the integration tests, which make a database each.
+    services:
+      db:
+        image: postgres:16
+        env: { POSTGRES_PASSWORD: test }
+        ports: ["5432:5432"]
+        options: --health-cmd pg_isready --health-interval 2s --health-timeout 3s --health-retries 15
+    env:
+      TEST_DATABASE_URL: postgres://postgres:test@localhost:5432/postgres
     defaults:
       run:
         working-directory: api
@@ -56,12 +65,23 @@ jobs:
       - uses: docker/build-push-action@v7
         with:
           context: api
-          push: false
+          load: true
+          tags: ghcr.io/ganeshmudvi/penny-pilot-api:0.0.1-test
           cache-from: type=gha,scope=api
           cache-to: type=gha,scope=api,mode=max
       - uses: docker/build-push-action@v7
         with:
           context: web
-          push: false
+          load: true
+          tags: ghcr.io/ganeshmudvi/penny-pilot-web:0.0.1-test
           cache-from: type=gha,scope=web
           cache-to: type=gha,scope=web,mode=max
+      - uses: docker/build-push-action@v7
+        with:
+          context: ops/backup
+          load: true
+          tags: ghcr.io/ganeshmudvi/penny-pilot-backup:0.0.1-test
+          cache-from: type=gha,scope=backup
+          cache-to: type=gha,scope=backup,mode=max
+      # Installs it, uses it, upgrades it, breaks it, and restores it from a backup.
+      - run: ops/test-stack.sh

@@ -929,6 +929,15 @@ paths:
       responses:
         '200': { description: Overview }
         '403': { $ref: '#/components/responses/Error' }
+  /admin/latency:
+    get:
+      tags: [System]
+      summary: How fast requests were answered, over all copies of the API (administrators only)
+      parameters:
+        - { name: hours, in: query, description: 'How far back, 1 to 168', schema: { type: integer, default: 24 } }
+      responses:
+        '200': { description: 'Requests, server errors, p50, p95 and p99 in ms, and the slowest routes' }
+        '403': { $ref: '#/components/responses/Error' }
   /admin/users:
     get:
       tags: [System]

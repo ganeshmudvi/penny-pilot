@@ -64,8 +64,9 @@ cp api/.env.example api/.env
 | `db` | PostgreSQL 16 |
 | `rustfs` | S3-compatible storage for receipt files |
 | `redis` | Cache for the heavier pages, and the shared rate limits for sign-ins and heavy jobs. Kept in memory only, so there is nothing to back up |
+| `backup` | A checked backup of the database and receipts every day, in `./backups` |
 
-Only `lb` is reachable from outside. `db`, `rustfs`, `redis` and `api` share an internal network with no outside access, and `lb`, `web` and `api` share a second one. To put it on the internet, terminate HTTPS in front of `lb` and set `COOKIE_SECURE=true`, `ALLOW_PRIVATE_ORIGINS=false` and `WEB_ORIGIN=https://your.domain` in `.env`.
+Only `lb` is reachable from outside. `db`, `rustfs`, `redis`, `api` and `backup` share an internal network with no outside access, and `lb`, `web`, `api` and `backup` share a second one. To put it on the internet, terminate HTTPS in front of `lb` and set `COOKIE_SECURE=true`, `ALLOW_PRIVATE_ORIGINS=false` and `WEB_ORIGIN=https://your.domain` in `.env`.
 
 ## Development
 
@@ -87,6 +88,8 @@ cd api && cargo fmt --check && cargo clippy --all-targets -- -D warnings && carg
 cd web && npm run lint && npx tsc --noEmit && npm run build
 ```
 
+`cargo test` includes integration tests (`api/src/apitests.rs`) that send requests to the whole API with a real Postgres. Each makes an empty database for itself on the server in `TEST_DATABASE_URL`, or else `DATABASE_URL`, and drops it afterwards; your own database isn't touched. `ops/test-stack.sh` tries the published setup from end to end in about three minutes: install, upgrade, two broken versions that must be rolled back, and a restore. CI runs both.
+
 ### Repository layout
 
 | Path | Contents |
@@ -96,13 +99,14 @@ cd web && npm run lint && npx tsc --noEmit && npm run build
 | `docs/` | Setup guides (sign-in providers) |
 | `docker-compose.yml` | The full stack |
 | `haproxy.cfg` | The load balancer's settings |
+| `ops/` | Backups, deploys, the stack test and the monitoring dashboard |
 | `docker-compose.dev.yml` | Dev override that publishes the database and storage on localhost |
 
 ## Configuration
 
 Two files, two audiences:
 
-- **Root `.env`**: read by Docker Compose. Holds the three passwords, plus optional `WEB_ORIGIN`, `COOKIE_SECURE`, `ALLOW_PRIVATE_ORIGINS`, `TRUST_PROXY`, `RECEIPTS_STORAGE` and `S3_BUCKET` overrides, and `API_REPLICAS` and `WEB_REPLICAS`.
+- **Root `.env`**: read by Docker Compose. Holds the three passwords, plus optional `WEB_ORIGIN`, `COOKIE_SECURE`, `ALLOW_PRIVATE_ORIGINS`, `TRUST_PROXY`, `RECEIPTS_STORAGE` and `S3_BUCKET` overrides, `API_REPLICAS` and `WEB_REPLICAS`, and the backup, log and monitoring settings below.
 - **`api/.env`**: read by the API. Every variable is documented in `api/.env.example`.
 
 | Setting | What it does |
@@ -119,6 +123,10 @@ Two files, two audiences:
 | `TRUST_PROXY` | Set `true` when the API sits behind a proxy that sets `X-Forwarded-For` (Docker Compose does). Otherwise every visitor looks like the proxy and shares one rate limit |
 | `DB_MAX_CONNECTIONS` | Database connections each copy of the API may hold, 10 unless set |
 | `APP_ROLE` | What a copy of the API does: `all` (default), `api` (requests only) or `worker` (background jobs only) |
+| `LOG_FORMAT` | `json` (default in Docker) or `text` |
+| `P95_ALERT_MS` | Administrators are told when 1 request in 20 takes longer than this, 1000 unless set |
+| `OTEL_EXPORTER_OTLP_ENDPOINT` | Where to send traces and metrics, e.g. `http://collector:4318`. Blank sends nothing. Set it on both `api` and `web` |
+| `BACKUP_HOUR`, `BACKUP_KEEP_DAYS`, `BACKUP_DIR`, `BACKUP_REMOTE` | See [Backups](#backups) |
 | `FX_API_URL` | Override the exchange-rate source (default [Frankfurter](https://frankfurter.dev)) |
 
 Quote values that contain spaces, for example `SMTP_FROM="Penny Pilot <noreply@example.com>"`.
@@ -145,13 +153,65 @@ Open **Import**, choose the account, then drop in the file. Penny Pilot detects 
 
 Exchange rates are stored in Postgres, refreshed daily, and kept if a refresh fails. Conversion is exact decimal math in SQL and respects each currency's minor units (JPY 0, USD 2, KWD 3). Changing your base currency offers *Convert* (apply today's rate to everything), *Relabel* (same numbers, new currency) or *Keep* (leave accounts as they are). History is converted at today's rate, not each transaction's own date.
 
-## Backups and upgrades
+## Backups
 
-- Data lives in two Docker volumes: `pgdata` (everything except receipt files) and `rustfsdata` (receipt files). `docker compose down -v` deletes both.
-- Back up Postgres: `docker compose exec -T db pg_dump -U fin -Fc fintracker > penny-pilot-$(date +%F).dump`. Restore into an empty database with `pg_restore -U fin -d fintracker --clean --if-exists`.
-- Back up receipts by copying the `rustfsdata` volume while the stack is stopped, or mirror the bucket with any S3 tool.
-- Migrations are forward-only and run when the API starts, so take a dump before upgrading.
+The `backup` service makes a backup every day at `BACKUP_HOUR` (UTC, 2 unless set), and the first one as soon as it starts. Each is restored into a scratch database and compared, table by table, before it is kept, so a backup in the folder is one that works. **Admin, Overview** shows the last one, and administrators are told, in the app and by email, when there hasn't been a good one for 26 hours.
+
+They are in `./backups` (`BACKUP_DIR`), outside Docker's volumes: `db/` has one file per day, `receipts/` the receipt files. They are kept for `BACKUP_KEEP_DAYS` (14), and never fewer than the last three. They hold everything people have entered, unencrypted, and what someone deletes stays in them until they expire.
+
+```bash
+docker compose exec backup backup now     # one right away
+docker compose exec backup backup list    # what there is
+```
+
+**Keep a copy somewhere else.** Backups on the same machine are lost with it. Set `BACKUP_REMOTE` to any place [rclone](https://rclone.org/overview/) knows and every backup is copied there too. With the repository's `docker-compose.yml` these go in a file called `.env.backup`:
+
+```bash
+BACKUP_REMOTE=offsite:my-bucket/penny-pilot
+RCLONE_CONFIG_OFFSITE_TYPE=s3
+RCLONE_CONFIG_OFFSITE_PROVIDER=Other
+RCLONE_CONFIG_OFFSITE_ENDPOINT=https://s3.example.com
+RCLONE_CONFIG_OFFSITE_ACCESS_KEY_ID=
+RCLONE_CONFIG_OFFSITE_SECRET_ACCESS_KEY=
+```
+
+**Restoring** puts the database and receipts back as they were. What was entered since is no longer in the app; the database it replaces is kept under another name, which the command tells you.
+
+```bash
+docker compose stop web api
+docker compose run --rm --no-deps backup restore 20261228T020000Z.dump
+docker compose restart redis
+docker compose up -d
+```
+
+On a new machine, copy the `backups` folder there, start the stack once, and do the same.
+
+## Upgrades
+
+With the published images, in the folder that has `docker-compose.yml`:
+
+```bash
+ops/deploy.sh 0.1.0-alpha.6
+```
+
+It fetches the version, makes a backup, starts it, and watches it for a minute. If it doesn't start, stops answering, keeps restarting or fails more than five requests, the version before is put back and the command fails. Expect some seconds without service while containers are replaced. The version in use is `PENNY_PILOT_VERSION` in `.env`; to go back later, deploy the older version the same way.
+
+Going back works because the database only gains things in an upgrade, and the version before ignores what it doesn't know. A test holds new migrations to that. Versions up to 0.1.0-alpha.5 are the exception: they refuse to start on a newer database, so going back to one also needs the backup made before the upgrade. The command then prints the steps.
+
+- `docker compose down -v` deletes the data: `pgdata` (everything except receipt files) and `rustfsdata` (receipt files).
 - Changing `POSTGRES_PASSWORD` after the first start does not change the password inside the existing volume; change it in Postgres too.
+
+## Logs and monitoring
+
+- **Logs.** The API writes one JSON line per event to standard output, and one for every request: route, status, time taken, person's id and request id. Requests over two seconds are warnings, server errors are errors. The browser gets the same id in `X-Request-Id`, so a report from someone can be found in the logs. Routes appear as patterns and people as ids; amounts, names, searches and email addresses are left out.
+- **Response times.** **Admin, Overview** shows the 95th percentile over all copies for the last day and week, and the slowest routes. Administrators are told when it stays over `P95_ALERT_MS` for 15 minutes, or 5% of requests fail.
+- **Traces and metrics.** With `OTEL_EXPORTER_OTLP_ENDPOINT` set, both go to any OpenTelemetry collector over HTTP. A trace follows a request from the web server through the API to its database queries and calls to other services. To look around locally, a Grafana with a ready-made dashboard comes with the repository, on http://localhost:3001 (admin / admin):
+
+  ```bash
+  OTEL_EXPORTER_OTLP_ENDPOINT=http://monitoring:4318 docker compose --profile monitoring up -d
+  ```
+
+- **Time limits.** Every wait ends: requests after 60 seconds (180 for statements and receipts), database queries after 45, waiting for a lock after 10, calls to other services after 20. The web server and the browser wait slightly longer than the API, so people see its message rather than a broken connection.
 
 ## Security notes
 

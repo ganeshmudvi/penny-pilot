@@ -41,6 +41,17 @@ impl From<sqlx::Error> for AppError {
             sqlx::Error::Database(db) if db.is_foreign_key_violation() => {
                 AppError::BadRequest("referenced item is invalid or still in use".into())
             }
+            // The limits in main.rs: took too long, or waited too long for someone else's change. Or two changes wanted
+            // each other's rows, and this one was asked to step back. All may well work a moment later.
+            sqlx::Error::Database(db)
+                if matches!(
+                    db.code().as_deref(),
+                    Some("57014" | "55P03" | "40P01" | "40001")
+                ) =>
+            {
+                tracing::warn!("the database gave up: {db}");
+                AppError::Busy
+            }
             _ => AppError::Internal(e.to_string()),
         }
     }

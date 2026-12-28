@@ -16,10 +16,15 @@ const FORWARD = [
   "user-agent",
   "x-forwarded-for",
   "x-forwarded-proto",
+  // Given out by the load balancer; the same id is in the API's logs.
+  "x-request-id",
 ];
 
 // The body is re-framed by the runtime, and fetch() already decoded any compression.
 const DROP_RESPONSE = ["content-encoding", "content-length", "transfer-encoding", "connection"];
+
+// A little longer than the API gives its slowest requests (see `run` in guard.rs), so that its own answer comes first.
+const PATIENCE = 185_000;
 
 async function forward(req: Request): Promise<Response> {
   const base = (process.env.API_URL ?? "http://127.0.0.1:8080").replace(/\/+$/, "");
@@ -35,6 +40,9 @@ async function forward(req: Request): Promise<Response> {
   if (!headers.has("x-forwarded-proto")) headers.set("x-forwarded-proto", url.protocol.replace(":", ""));
 
   const hasBody = req.method !== "GET" && req.method !== "HEAD";
+  // Until the answer starts. A long download may take as long as it needs.
+  const late = new AbortController();
+  const timer = setTimeout(() => late.abort(), PATIENCE);
   let upstream: Response;
   try {
     upstream = await fetch(`${base}${url.pathname}${url.search}`, {
@@ -46,10 +54,22 @@ async function forward(req: Request): Promise<Response> {
       // Hand sign-in redirects back to the browser rather than following them here.
       redirect: "manual",
       cache: "no-store",
-      signal: req.signal,
+      signal: AbortSignal.any([req.signal, late.signal]),
     } as RequestInit);
-  } catch {
+  } catch (e) {
+    if (!req.signal.aborted) {
+      console.error(JSON.stringify({
+        message: late.signal.aborted ? "the API took too long" : "the API can't be reached",
+        // Without the query, which can hold what someone searched for.
+        path: url.pathname, method: req.method, request_id: headers.get("x-request-id"), error: String((e as Error)?.cause ?? e),
+      }));
+    }
+    if (late.signal.aborted) {
+      return Response.json({ error: { code: "timeout", message: "That took too long, so we stopped waiting. Please try again in a moment." } }, { status: 504 });
+    }
     return Response.json({ error: { code: "bad_gateway", message: "The server can't be reached right now. Please try again shortly." } }, { status: 502 });
+  } finally {
+    clearTimeout(timer);
   }
 
   const out = new Headers();

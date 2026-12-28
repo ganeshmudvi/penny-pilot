@@ -1041,13 +1041,13 @@ pub async fn bootstrap_admin(state: &AppState) -> AppResult<()> {
                 .execute(&mut *tx)
                 .await?;
             tx.commit().await?;
-            tracing::info!("{email} is now an administrator (ADMIN_EMAIL)");
+            tracing::info!("the ADMIN_EMAIL account is now an administrator");
         }
         return Ok(());
     }
     if password.len() < 8 {
         tracing::warn!(
-            "default admin {email} not created: ADMIN_PASSWORD must be at least 8 characters"
+            "default admin (ADMIN_EMAIL) not created: ADMIN_PASSWORD must be at least 8 characters"
         );
         return Ok(());
     }
@@ -1104,7 +1104,7 @@ pub async fn bootstrap_admin(state: &AppState) -> AppResult<()> {
     seed_categories(&mut tx, id).await?;
     tx.commit().await?;
     tracing::info!(
-        "created the default admin {email}; a password change is required at first sign-in"
+        "created the default admin (ADMIN_EMAIL); a password change is required at first sign-in"
     );
     Ok(())
 }
