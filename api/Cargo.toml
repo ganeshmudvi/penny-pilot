@@ -39,5 +39,12 @@ opentelemetry_sdk = { version = "0.33", default-features = false, features = ["t
 opentelemetry-otlp = { version = "0.33", default-features = false, features = ["http-proto", "trace", "metrics", "reqwest-blocking-client", "reqwest-rustls"] }
 tracing-opentelemetry = { version = "0.34", default-features = false, features = ["tracing-log"] }
 
+# For a small image. Measured no slower at reading statements, and 2 ms slower at signing in.
+[profile.release]
+opt-level = "z"
+lto = "fat"
+codegen-units = 1
+strip = true
+
 [dev-dependencies]
 tower = { version = "0.5", features = ["util"] }
