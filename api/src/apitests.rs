@@ -797,7 +797,7 @@ fn administrators_hear_about_trouble_once() {
         db.execute("INSERT INTO request_stats VALUES (now(), 'GET /slow', 5000, 200, 0)")
             .await
             .unwrap();
-        db.execute("INSERT INTO backup_runs (started_at, finished_at, ok, detail) VALUES (now(), now(), FALSE, 'disk full')")
+        db.execute("INSERT INTO backup_runs (started_at, finished_at, ok, detail) VALUES (now(), now() - interval '2 hours', FALSE, 'disk full')")
             .await
             .unwrap();
         latency::watch(&app.state).await.unwrap();

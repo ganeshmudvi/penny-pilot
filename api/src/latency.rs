@@ -248,9 +248,10 @@ pub async fn watch(s: &AppState) -> AppResult<()> {
         t.add(band, n, e);
     }
     let mut found: Vec<(&str, String)> = trouble(&t, alert_ms()).into_iter().collect();
-    // Only where backups run at all. They are daily; a day and a bit allows for a slow one.
+    // Only where backups run at all, and a new one has had time to try again. They are daily; a day and a bit allows for a
+    // slow one.
     let overdue: bool = sqlx::query_scalar(
-        "SELECT EXISTS (SELECT 1 FROM backup_runs) AND NOT EXISTS
+        "SELECT EXISTS (SELECT 1 FROM backup_runs WHERE finished_at < now() - interval '1 hour') AND NOT EXISTS
            (SELECT 1 FROM backup_runs WHERE ok AND finished_at > now() - interval '26 hours')",
     )
     .fetch_one(&s.db)

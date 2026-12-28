@@ -149,7 +149,7 @@ newest() { find "$DIR/db" -name '*.dump' 2>/dev/null | sort | tail -1; }
 
 daily() {
   trap 'exit 0' TERM INT
-  local due last
+  local due last failed=0
   while :; do
     # The last time it should have happened.
     due=$(date -u -d "today $HOUR:00" +%s)
@@ -160,8 +160,12 @@ daily() {
     elif ! pg_isready -q || [[ $(sql -c "SELECT to_regclass('public.users') IS NOT NULL" 2>/dev/null) != t ]]; then
       # A new installation, or the database is starting.
       sleep 15 & wait $!
-    elif ! now; then
-      sleep 3600 & wait $!
+    elif now; then
+      failed=0
+    else
+      # Soon at first: an upgrade may have been changing the tables just then.
+      failed=$((failed + 1))
+      sleep $((failed < 4 ? 120 : 3600)) & wait $!
     fi
   done
 }
@@ -200,8 +204,8 @@ ALTER DATABASE "$old" WITH ALLOW_CONNECTIONS true;
 SQL
   cat <<TEXT
 Done. The database is as it was at $(basename "$file" .dump).
-What it replaced is kept as "$old". Once all is well, remove it with:
-  docker compose exec db psql -U $PGUSER -d postgres -c 'DROP DATABASE "$old"'
+What it replaced is kept as "$old". Once all is well, remove it from this container with:
+  psql -d postgres -c 'DROP DATABASE "$old"'
 TEXT
 }
 

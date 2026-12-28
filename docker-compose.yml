@@ -138,6 +138,9 @@ services:
         condition: service_healthy
       rustfs:
         condition: service_healthy
+      # So that an upgrade has finished with the tables.
+      api:
+        condition: service_healthy
     networks: [private, edge]
     # For a second place to keep them: BACKUP_REMOTE and its RCLONE_CONFIG_... settings.
     env_file:
