@@ -8,7 +8,7 @@
 //!   pp:v:{user}   changes after every request from that user that isn't a plain read, and when a bill of theirs is posted
 //!   pp:c:{user}:{epoch}:{version}:{slot}:{path}
 //!
-//! It also holds `pp:rl:{bucket}:{ip}`, the count of recent sign-in attempts that all copies of the API share (guard.rs).
+//! It also holds `pp:tb:{bucket}:{who}`, the sign-in and heavy-work limits that all copies of the API share (guard.rs).
 //!
 //! `slot` is the current quarter of an hour. Every timezone's midnight falls on one, so "today" can't go stale either.
 
@@ -53,6 +53,28 @@ const PATIENCE: Duration = Duration::from_millis(250);
 const PAUSE_SECS: i64 = 10;
 const MAX_BODY: usize = 1024 * 1024;
 const X_CACHE: HeaderName = HeaderName::from_static("x-cache");
+
+/// The same sums as `guard::take`, done inside Redis so that two copies of the API can't both take the last token, and by
+/// Redis's clock so theirs needn't agree. A bucket is dropped once it is full.
+const TAKE: &str = r"
+local t = redis.call('TIME')
+local now = t[1] * 1000 + math.floor(t[2] / 1000)
+local refill = tonumber(ARGV[1])
+local from_empty = refill * tonumber(ARGV[2])
+local full_at = tonumber(redis.call('GET', KEYS[1]) or 0)
+full_at = math.min(math.max(full_at, now), now + from_empty) + refill
+local wait = full_at - now - from_empty
+if wait > 0 then return wait end
+redis.call('SET', KEYS[1], string.format('%.0f', full_at), 'PX', full_at - now)
+return 0";
+const RETURN: &str = r"
+local left = redis.call('PTTL', KEYS[1]) - tonumber(ARGV[1])
+if left > 0 then
+  local full_at = redis.call('GET', KEYS[1]) - ARGV[1]
+  redis.call('SET', KEYS[1], string.format('%.0f', full_at), 'PX', left)
+else
+  redis.call('DEL', KEYS[1])
+end";
 
 pub struct Cache {
     conn: ConnectionManager,
@@ -116,24 +138,18 @@ impl Cache {
         in_time(cmd.query_async(&mut conn)).await
     }
 
-    /// Adds one to a count shared by every copy of the API and returns it. The count starts over `secs` after its first
-    /// hit. None when Redis can't say.
-    pub async fn count(&self, name: &str, secs: u64) -> Option<u32> {
-        let mut conn = self.conn.clone();
-        // One transaction, so a count can never be left without an end time and block someone for good.
-        let mut pipe = redis::pipe();
-        pipe.atomic();
-        pipe.cmd("SET")
-            .arg(name)
-            .arg(0)
-            .arg("EX")
-            .arg(secs)
-            .arg("NX")
-            .ignore();
-        pipe.cmd("INCR").arg(name);
-        in_time(pipe.query_async::<(u32,)>(&mut conn))
-            .await
-            .map(|c| c.0)
+    /// Takes a token from a bucket shared by every copy of the API (see guard.rs): 0 when there was one, otherwise how long
+    /// (ms) until there is. None when Redis can't say.
+    pub async fn take_token(&self, name: &str, refill_ms: i64, burst: u32) -> Option<i64> {
+        let mut cmd = redis::cmd("EVAL");
+        cmd.arg(TAKE).arg(1).arg(name).arg(refill_ms).arg(burst);
+        self.run(cmd).await
+    }
+
+    pub async fn return_token(&self, name: &str, refill_ms: i64) {
+        let mut cmd = redis::cmd("EVAL");
+        cmd.arg(RETURN).arg(1).arg(name).arg(refill_ms);
+        self.run::<()>(cmd).await;
     }
 
     fn pause(&self, secs: i64) {

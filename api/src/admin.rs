@@ -226,7 +226,7 @@ async fn delete_account(
             .await?;
     if let Some(h) = hash {
         let ok = match req.password {
-            Some(p) => auth::check_password_guarded(&state, user.id, p, h).await?,
+            Some(p) => auth::check_password_guarded(&state, &headers, user.id, p, h).await?,
             None => false,
         };
         if !ok {

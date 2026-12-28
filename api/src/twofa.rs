@@ -301,7 +301,7 @@ async fn disable(
         .bind(user.id)
         .fetch_one(&state.db)
         .await?;
-    if !auth::check_password_guarded(&state, user.id, req.password, hash).await? {
+    if !auth::check_password_guarded(&state, &headers, user.id, req.password, hash).await? {
         auth::log_event(
             &state,
             Some(user.id),
@@ -339,7 +339,7 @@ async fn lost(
     if let Some((id, Some(hash), true)) = row {
         // Wrong passwords feed the same lockout as sign-in. Every outcome (wrong password, locked, no mail
         // server, hourly cap) answers identically, so this can't be used to probe the account.
-        match auth::check_password_guarded(&state, id, req.password, hash).await {
+        match auth::check_password_guarded(&state, &headers, id, req.password, hash).await {
             Ok(true) => {
                 if send_disable_link(&state, id).await.is_ok() {
                     auth::log_event(&state, Some(id), &email, "2fa_disable_link", &headers).await;

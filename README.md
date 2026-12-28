@@ -62,7 +62,7 @@ cp api/.env.example api/.env
 | `api` | The Rust API. Runs database migrations on start |
 | `db` | PostgreSQL 16 |
 | `rustfs` | S3-compatible storage for receipt files |
-| `redis` | Cache for the heavier pages, and the shared sign-in rate limit. Kept in memory only, so there is nothing to back up |
+| `redis` | Cache for the heavier pages, and the shared rate limits for sign-ins and heavy jobs. Kept in memory only, so there is nothing to back up |
 
 Only `web` is reachable from outside. `db`, `rustfs`, `redis` and `api` share an internal network with no outside access, and `api` and `web` share a second one. To put it on the internet, terminate HTTPS in front of `web` and set `COOKIE_SECURE=true`, `ALLOW_PRIVATE_ORIGINS=false` and `WEB_ORIGIN=https://your.domain` in `.env`.
 
@@ -113,7 +113,7 @@ Two files, two audiences:
 | `MARKET_STOCK_API_KEY` | Alpha Vantage key for stock prices. Mutual funds and crypto need no key |
 | `AI_BASE_URL`, `AI_API_KEY`, `AI_MODEL` | OpenAI-compatible endpoint for opt-in AI summaries |
 | `RECEIPTS_STORAGE`, `S3_*`, `RECEIPT_QUOTA_MB` | `s3` (default in Docker) stores receipts in RustFS or any S3-compatible bucket; `db` keeps them in Postgres. Each receipt remembers where it was saved, so you can switch at any time |
-| `REDIS_URL` | Address of a Redis 7+ server, e.g. `redis://redis:6379`. Used as a cache and to share the sign-in rate limit between copies of the API, so set it if you run more than one. Blank turns it off; if Redis goes down, the app keeps working from the database and each copy limits sign-ins on its own |
+| `REDIS_URL` | Address of a Redis 7+ server, e.g. `redis://redis:6379`. Used as a cache and to share the sign-in and heavy-job rate limits between copies of the API, so set it if you run more than one. Blank turns it off; if Redis goes down, the app keeps working from the database and each copy applies those limits on its own |
 | `TRUST_PROXY` | Set `true` when the API sits behind a proxy that sets `X-Forwarded-For` (Docker Compose does). Otherwise every visitor looks like the proxy and shares one rate limit |
 | `FX_API_URL` | Override the exchange-rate source (default [Frankfurter](https://frankfurter.dev)) |
 
@@ -137,7 +137,10 @@ Exchange rates are stored in Postgres, refreshed daily, and kept if a refresh fa
 
 ## Security notes
 
-- Every query is scoped to the signed-in user. Sessions are HttpOnly cookies, state-changing requests with a foreign `Origin` are rejected, and requests are rate limited per address (20 sign-in attempts, 40 heavy jobs and 600 requests in all per minute).
+- Every query is scoped to the signed-in user. Sessions are HttpOnly cookies, state-changing requests with a foreign `Origin` are rejected, and requests are rate limited.
+- Rate limits are token buckets that fill steadily: 600 requests at once and 600 a minute after that, and 40 heavy jobs (imports, exports, receipts, AI) at once and 40 a minute after that. Signed-in people are counted by account and everyone else by address, so people sharing an office network or VPN don't use up each other's limit.
+- Sign-in attempts are counted by address: 20 at once, then 10 a minute. Successful sign-ins don't count. A refused request gets a `429` whose `Retry-After` says how many seconds to wait.
+- Five wrong passwords or codes pause sign-in to an account for 15 minutes. Browsers that have signed in to it before are remembered by a cookie for a year and have their own count, so a stranger guessing at the account can't lock its owner out. On a new device, the owner can reset the password by email instead of waiting.
 - Money is stored as integer minor units; no floats touch stored amounts.
 - The web app sends HSTS and a report-only Content-Security-Policy. Switch the policy to enforcing once you have checked your pages for violations.
 - Keep `.env` files and your own statements out of version control (the repository's `.gitignore` already does).

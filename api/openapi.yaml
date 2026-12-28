@@ -4,6 +4,8 @@ info:
   version: 0.1.0
   description: |
     JSON API behind the Penny Pilot web app. Authentication is an HttpOnly session cookie (`__Host-sid` over HTTPS, `sid` over plain HTTP).
+    Signing in also sets `__Host-dev` (`dev` over plain HTTP), which marks a browser that has signed in before. Keep it: wrong passwords from other devices then can't lock this one out.
+    A `429` answer from a rate limit has a `Retry-After` header with the seconds to wait.
     State-changing requests must come from the configured web origin (CSRF guard).
     Money is always an integer in minor units (cents, paise, yen) in the account's currency.
 servers:
@@ -53,7 +55,7 @@ paths:
     post:
       tags: [Auth]
       security: []
-      summary: Sign in with email and password (5 failures lock the account for 15 minutes)
+      summary: Sign in with email and password (5 failures pause sign-in for 15 minutes; browsers that signed in before have their own count)
       requestBody: { required: true, content: { application/json: { schema: { $ref: '#/components/schemas/LoginRequest' } } } }
       responses:
         '200': { description: Signed in, content: { application/json: { schema: { $ref: '#/components/schemas/Profile' } } } }
@@ -81,7 +83,7 @@ paths:
         - { name: id, in: path, required: true, schema: { type: string } }
         - { name: link, in: query, required: false, schema: { type: string, enum: ['1'] }, description: Link the provider to the signed-in account instead of signing in }
       responses:
-        '303': { description: Redirect to the provider, or to /login?error=... on failure }
+        '303': { description: 'Redirect to the provider, or to /login?error=... on failure' }
   /auth/oauth/{id}/callback:
     get:
       tags: [Auth]
@@ -92,7 +94,7 @@ paths:
         - { name: code, in: query, schema: { type: string } }
         - { name: state, in: query, schema: { type: string } }
       responses:
-        '303': { description: Redirect to / on success, /settings?linked=... after linking, /login?error=... on failure }
+        '303': { description: 'Redirect to / on success, /settings?linked=... after linking, /login?error=... on failure' }
   /me:
     get:
       tags: [Auth]
@@ -1016,7 +1018,7 @@ paths:
     post:
       tags: [Auth]
       security: []
-      summary: Sign in from a mobile or API client. Returns a 15-minute access token and a 60-day rotating refresh token (or two_factor_required, then repeat with code). Send the access token as `Authorization: Bearer ...`.
+      summary: 'Sign in from a mobile or API client. Returns a 15-minute access token and a 60-day rotating refresh token (or two_factor_required, then repeat with code). Send the access token as `Authorization: Bearer ...`.'
       requestBody: { required: true, content: { application/json: { schema: { type: object, required: [email, password], properties: { email: { type: string }, password: { type: string }, code: { type: string }, device_name: { type: string } } } } } }
       responses:
         '200': { description: Tokens and profile }
