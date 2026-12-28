@@ -5,6 +5,8 @@ use lettre::{
     AsyncTransport, Message, Tokio1Executor,
 };
 
+use tracing::Instrument;
+
 use crate::jobs::{JobError, JobResult};
 
 const SERVICE: &str = "the mail server";
@@ -79,7 +81,8 @@ impl MailConfig {
         if let (Some(u), Some(p)) = (&self.username, &self.password) {
             builder = builder.credentials(Credentials::new(u.clone(), p.clone()));
         }
-        let res = builder.build().send(msg).await;
+        let span = tracing::info_span!("call", otel.name = SERVICE, otel.kind = "client");
+        let res = builder.build().send(msg).instrument(span).await;
         // A flat refusal of one message (a wrong address) isn't an outage.
         crate::breaker::report(
             SERVICE,

@@ -26,6 +26,7 @@ use axum::{
     response::{IntoResponse, Response},
 };
 use redis::aio::{ConnectionManager, ConnectionManagerConfig};
+use tracing::Instrument;
 use uuid::Uuid;
 
 use crate::{auth::AuthUser, breaker, AppState};
@@ -234,11 +235,14 @@ pub async fn layer(State(state): State<AppState>, req: Request, next: Next) -> R
 
     if !read {
         // In its own task, so a browser that hangs up can't stop the version moving on after the change was saved.
-        let task = tokio::spawn(async move {
-            let res = next.run(req).await;
-            cache.renew_user(user.id).await;
-            res
-        });
+        let task = tokio::spawn(
+            async move {
+                let res = next.run(req).await;
+                cache.renew_user(user.id).await;
+                res
+            }
+            .in_current_span(),
+        );
         return task
             .await
             .unwrap_or_else(|_| StatusCode::INTERNAL_SERVER_ERROR.into_response());

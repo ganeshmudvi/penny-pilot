@@ -15,6 +15,7 @@ use axum::{
     Json,
 };
 use sha2::{Digest, Sha256};
+use tracing::Instrument;
 use uuid::Uuid;
 
 use crate::{auth::AuthUser, error::AppError, AppState};
@@ -186,30 +187,32 @@ pub async fn layer(State(state): State<AppState>, req: Request, next: Next) -> R
 
     let req = Request::from_parts(parts, Body::from(body));
     // In its own task, so that it is finished and noted down even when the sender has hung up.
-    let task = tokio::spawn(async move {
-        let res = tokio::spawn(next.run(req))
-            .await
-            .unwrap_or_else(|_| StatusCode::INTERNAL_SERVER_ERROR.into_response());
-        if !res.status().is_success() {
-            let freed = sqlx::query("DELETE FROM idempotency_keys WHERE user_id = $1 AND key = $2")
-                .bind(user.id)
-                .bind(&key)
-                .execute(&state.db)
-                .await;
-            if let Err(e) = freed {
-                tracing::error!("idempotency key not freed: {e}");
+    let task = tokio::spawn(
+        async move {
+            let res = tokio::spawn(next.run(req).in_current_span())
+                .await
+                .unwrap_or_else(|_| StatusCode::INTERNAL_SERVER_ERROR.into_response());
+            if !res.status().is_success() {
+                let freed =
+                    sqlx::query("DELETE FROM idempotency_keys WHERE user_id = $1 AND key = $2")
+                        .bind(user.id)
+                        .bind(&key)
+                        .execute(&state.db)
+                        .await;
+                if let Err(e) = freed {
+                    tracing::error!("idempotency key not freed: {e}");
+                }
+                return res;
             }
-            return res;
-        }
-        let (parts, body) = res.into_parts();
-        let Ok(bytes) = to_bytes(body, usize::MAX).await else {
-            return StatusCode::INTERNAL_SERVER_ERROR.into_response();
-        };
-        let plain = parts
-            .headers
-            .get(header::CONTENT_TYPE)
-            .is_none_or(|v| v.as_bytes().starts_with(b"application/json"));
-        let saved = sqlx::query(
+            let (parts, body) = res.into_parts();
+            let Ok(bytes) = to_bytes(body, usize::MAX).await else {
+                return StatusCode::INTERNAL_SERVER_ERROR.into_response();
+            };
+            let plain = parts
+                .headers
+                .get(header::CONTENT_TYPE)
+                .is_none_or(|v| v.as_bytes().starts_with(b"application/json"));
+            let saved = sqlx::query(
             "UPDATE idempotency_keys SET status = $3, body = $4 WHERE user_id = $1 AND key = $2",
         )
         .bind(user.id)
@@ -218,11 +221,13 @@ pub async fn layer(State(state): State<AppState>, req: Request, next: Next) -> R
         .bind((plain && bytes.len() <= MAX_ANSWER).then_some(&bytes[..]))
         .execute(&state.db)
         .await;
-        if let Err(e) = saved {
-            tracing::error!("idempotent answer not saved: {e}");
+            if let Err(e) = saved {
+                tracing::error!("idempotent answer not saved: {e}");
+            }
+            Response::from_parts(parts, Body::from(bytes))
         }
-        Response::from_parts(parts, Body::from(bytes))
-    });
+        .in_current_span(),
+    );
     task.await
         .unwrap_or_else(|_| StatusCode::INTERNAL_SERVER_ERROR.into_response())
 }

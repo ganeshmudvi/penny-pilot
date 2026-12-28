@@ -12,6 +12,7 @@ export class ApiError extends Error {
 export const apiCache = new Map<string, unknown>();
 
 const OFFLINE_MSG = "Can't reach the server. Check your connection and try again.";
+const LATE_MSG = "The server is taking too long to answer. Please try again in a moment.";
 const SERVER_MSG = "The server tripped over its own shoelaces. Give it a moment and try again.";
 const GARBLED_MSG = "The server sent back something we couldn't read. Try again in a moment.";
 
@@ -34,6 +35,24 @@ const unsettled = new Map<string, { key: string; at: number }>();
 /** After this, the same details again are more likely a second entry than a second try. */
 const SAME_TRY = 10 * 60_000;
 
+/** How long to wait for an answer to begin: a little longer than the server gives itself, so its own message comes first. */
+const PATIENCE = 70_000;
+/** For files going up or statements being read. */
+const LONG_PATIENCE = 190_000;
+class Late extends Error {}
+
+async function within(ms: number, url: string, init: RequestInit): Promise<Response> {
+  const stop = new AbortController();
+  const timer = setTimeout(() => stop.abort(new Late()), ms);
+  const cancel = () => stop.abort(init.signal?.reason);
+  init.signal?.addEventListener("abort", cancel);
+  try {
+    return await fetch(url, { ...init, signal: stop.signal });
+  } finally {
+    clearTimeout(timer);
+  }
+}
+
 const pause = (ms: number) => new Promise((done) => setTimeout(done, ms));
 
 /**
@@ -54,13 +73,16 @@ async function send(path: string, init: RequestInit): Promise<Response> {
     headers.set("Idempotency-Key", before && Date.now() - before.at < SAME_TRY ? before.key : uuid());
   }
   const key = headers.get("Idempotency-Key");
+  const patience = init.body instanceof Blob || /^\/imports\//.test(path) ? LONG_PATIENCE : PATIENCE;
   const waits = once ? [] : [400, 1200];
   for (let i = 0; ; i++) {
     let res: Response | null = null;
     let error: unknown;
-    try { res = await fetch(url, { credentials: "same-origin", ...init, headers }); } catch (e) { error = e; }
+    try { res = await within(patience, url, { credentials: "same-origin", ...init, headers }); } catch (e) { error = e; }
     const away = !res || [502, 503, 504].includes(res.status);
-    const again = i < waits.length && away && !init.signal?.aborted && navigator.onLine !== false;
+    // Having waited that long once, trying again is for the person to decide.
+    const late = error instanceof Late || res?.status === 504;
+    const again = i < waits.length && away && !late && !init.signal?.aborted && navigator.onLine !== false;
     if (again) {
       await pause(waits[i]);
       continue;
@@ -82,8 +104,8 @@ export async function apiFetch(path: string, init: RequestInit = {}): Promise<Re
   let res: Response;
   try {
     res = await send(path, init);
-  } catch {
-    throw new ApiError(OFFLINE_MSG, 0);
+  } catch (e) {
+    throw new ApiError(e instanceof Late ? LATE_MSG : OFFLINE_MSG, 0);
   }
   if (res.status === 401 && !path.startsWith("/auth/") && typeof window !== "undefined") redirectToLogin();
   return res;

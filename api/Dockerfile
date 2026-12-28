@@ -18,7 +18,7 @@ RUN apt-get update \
     && useradd --system --uid 10001 --no-create-home app
 COPY --from=build /app/target/release/fin-api /usr/local/bin/fin-api
 USER app
-ENV BIND_ADDR=0.0.0.0:8080 RUST_LOG=info
+ENV BIND_ADDR=0.0.0.0:8080 RUST_LOG=info LOG_FORMAT=json
 EXPOSE 8080
 HEALTHCHECK --interval=10s --timeout=3s --retries=5 CMD curl -fs http://localhost:8080/health || exit 1
 CMD ["fin-api"]
