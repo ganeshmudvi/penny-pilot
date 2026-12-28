@@ -21,6 +21,9 @@ pub enum AppError {
     Conflict(String),
     #[error("too many attempts, try again later")]
     TooManyRequests,
+    /// More work than the database can take right now.
+    #[error("busy")]
+    Busy,
     #[error("internal error")]
     Internal(String),
 }
@@ -31,6 +34,7 @@ impl From<sqlx::Error> for AppError {
     fn from(e: sqlx::Error) -> Self {
         match &e {
             sqlx::Error::RowNotFound => AppError::NotFound,
+            sqlx::Error::PoolTimedOut => AppError::Busy,
             sqlx::Error::Database(db) if db.is_unique_violation() => {
                 AppError::Conflict("already exists".into())
             }
@@ -65,6 +69,7 @@ impl IntoResponse for AppError {
             AppError::NotFound => (StatusCode::NOT_FOUND, "not_found"),
             AppError::Conflict(_) => (StatusCode::CONFLICT, "conflict"),
             AppError::TooManyRequests => (StatusCode::TOO_MANY_REQUESTS, "rate_limited"),
+            AppError::Busy => (StatusCode::SERVICE_UNAVAILABLE, "busy"),
             AppError::Internal(detail) => {
                 tracing::error!("internal error: {detail}");
                 (StatusCode::INTERNAL_SERVER_ERROR, "internal")
@@ -72,6 +77,7 @@ impl IntoResponse for AppError {
         };
         let message = match &self {
             AppError::Internal(_) => "Something went wrong on our side. Please try again in a moment.".to_string(),
+            AppError::Busy => "We're very busy right now. Please try again in a moment.".to_string(),
             AppError::NoSession => "Please sign in to continue.".to_string(),
             AppError::Unauthorized => "Those details don't match an account. Check the email and password and try again.".to_string(),
             AppError::TooManyRequests => "Too many failed attempts. For your security, sign-in is paused for 15 minutes. Try again then.".to_string(),

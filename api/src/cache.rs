@@ -28,7 +28,7 @@ use axum::{
 use redis::aio::{ConnectionManager, ConnectionManagerConfig};
 use uuid::Uuid;
 
-use crate::{auth::AuthUser, AppState};
+use crate::{auth::AuthUser, breaker, AppState};
 
 /// Reads worth keeping: each adds up many entries and has no side effects.
 const CACHED: [&str; 10] = [
@@ -96,7 +96,12 @@ fn cacheable(path: &str) -> bool {
 
 /// What Redis answered, or None if it failed or took too long.
 async fn in_time<T>(ask: impl Future<Output = redis::RedisResult<T>>) -> Option<T> {
-    match tokio::time::timeout(PATIENCE, ask).await {
+    if !breaker::admit(breaker::REDIS) {
+        return None;
+    }
+    let answer = tokio::time::timeout(PATIENCE, ask).await;
+    breaker::report(breaker::REDIS, matches!(answer, Ok(Ok(_))));
+    match answer {
         Ok(Ok(v)) => Some(v),
         Ok(Err(e)) => {
             tracing::warn!("redis: {e}");
@@ -157,13 +162,27 @@ impl Cache {
     }
 
     /// Gives `name` a new version, which abandons everything cached under the old one. If that fails, the cache stays off
-    /// until everything in it has expired: slower is fine, out of date isn't.
+    /// here until everything in it has expired: slower is fine, out of date isn't. Other copies of the API may still be
+    /// reading it, so it is tried again until it works.
     async fn renew(&self, name: &str) {
-        let mut cmd = redis::cmd("SET");
-        cmd.arg(name).arg(Uuid::new_v4().simple().to_string());
-        if self.run::<()>(cmd).await.is_none() {
-            self.pause(SLOT_SECS);
+        async fn set(mut conn: ConnectionManager, name: &str) -> bool {
+            let mut cmd = redis::cmd("SET");
+            cmd.arg(name).arg(Uuid::new_v4().simple().to_string());
+            in_time(cmd.query_async::<()>(&mut conn)).await.is_some()
         }
+        if set(self.conn.clone(), name).await {
+            return;
+        }
+        self.pause(SLOT_SECS);
+        let (conn, name, until) = (self.conn.clone(), name.to_string(), now() + SLOT_SECS);
+        tokio::spawn(async move {
+            while now() < until {
+                tokio::time::sleep(Duration::from_secs(1)).await;
+                if set(conn.clone(), &name).await {
+                    return;
+                }
+            }
+        });
     }
 
     /// Everyone's figures may have changed.

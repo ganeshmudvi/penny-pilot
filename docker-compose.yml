@@ -3,10 +3,11 @@ name: penny-pilot
 # First: cp .env.example .env and set the passwords (compose reads the root .env; the app's own settings live in api/.env).
 # Dev (db and object storage published on localhost for `cargo run`):
 #   docker compose -f docker-compose.yml -f docker-compose.dev.yml up -d db rustfs
-# Full stack (db, rustfs, redis, api, web): docker compose up -d --build
+# Full stack (db, rustfs, redis, api, web, lb): docker compose up -d --build
 #
 # Networks: `private` is internal (no outside access): db, rustfs, redis and api talk here and nothing else can reach them.
-# `edge` is the exposed side: only web (published on 3000) and api sit on it. web never touches db or storage.
+# `edge` is the exposed side: only lb (published on 3000), web and api sit on it.
+# web never touches db or storage.
 services:
   db:
     image: postgres:16
@@ -66,6 +67,11 @@ services:
       redis:
         condition: service_healthy
     networks: [private, edge]
+    # Copies to run. They share everything through db, redis and rustfs, so add or remove them freely.
+    deploy:
+      replicas: ${API_REPLICAS:-2}
+    # Time to finish what is in hand when asked to stop.
+    stop_grace_period: 75s
     # Everything else (sign-in providers, SMTP, admin, AI, market keys) comes from api/.env; entries below win.
     env_file:
       - path: ./api/.env
@@ -91,14 +97,37 @@ services:
     build: ./web
     environment:
       # Where the web server forwards /api/v1. Read at start-up: change it and restart, no rebuild.
-      API_URL: ${API_URL:-http://api:8080}
+      API_URL: ${API_URL:-http://lb:8080}
     restart: unless-stopped
     depends_on:
       api:
         condition: service_healthy
     networks: [edge]
+    deploy:
+      replicas: ${WEB_REPLICAS:-2}
+
+  # Shares the work out between the copies of web and api below, and stops sending to one that is down or leaving.
+  lb:
+    image: haproxy:3.2-alpine
+    restart: unless-stopped
+    depends_on:
+      api:
+        condition: service_healthy
+    networks: [edge]
+    configs:
+      - source: haproxy
+        target: /usr/local/etc/haproxy/haproxy.cfg
+    healthcheck:
+      test: ["CMD", "wget", "-qO-", "http://127.0.0.1:8080/balancer-health"]
+      interval: 10s
+      timeout: 3s
+      retries: 3
     ports:
       - "3000:3000"
+
+configs:
+  haproxy:
+    file: ./haproxy.cfg
 
 networks:
   private:

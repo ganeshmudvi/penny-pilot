@@ -77,6 +77,9 @@ struct Overview {
     email_enabled: bool,
     providers: Vec<String>,
     failed_logins_24h: i64,
+    /// Work waiting for longer than it should, and given up on in the last day.
+    jobs_late: i64,
+    jobs_failed_24h: i64,
     last_fx_update: Option<String>,
 }
 
@@ -105,6 +108,8 @@ async fn overview(State(state): State<AppState>, user: AuthUser) -> AppResult<Js
         email_enabled: state.config.mail.is_some(),
         providers: state.config.providers.iter().map(|p| p.display_name()).collect(),
         failed_logins_24h: c("SELECT count(*) FROM auth_events WHERE event IN ('login_failed','login_2fa_failed') AND created_at > now() - interval '24 hours'").await?,
+        jobs_late: c("SELECT count(*) FROM jobs WHERE finished_at IS NULL AND (attempts > 1 OR run_at < now() - interval '5 minutes')").await?,
+        jobs_failed_24h: c("SELECT count(*) FROM jobs WHERE failed AND finished_at > now() - interval '24 hours'").await?,
         last_fx_update: last_fx,
     }))
 }

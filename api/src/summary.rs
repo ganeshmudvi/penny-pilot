@@ -13,6 +13,7 @@ use uuid::Uuid;
 use crate::{
     auth::AuthUser,
     error::{AppError, AppResult},
+    jobs::JobResult,
     AppState,
 };
 
@@ -255,104 +256,52 @@ pub fn email_body(name: &str, s: &Summary, base_url: &str) -> String {
     out
 }
 
-/// Sends last month's summary once to everyone with a confirmed address who hasn't opted out.
-pub async fn send_monthly_emails(state: &AppState) -> AppResult<()> {
-    let Some(mail) = state.config.mail.clone() else {
+/// Adds a job for everyone who should get last month's summary: a confirmed address, and hasn't opted out. Noting the
+/// month down and adding the job are one step, so each person gets one job a month whatever happens.
+pub async fn plan(state: &AppState) -> AppResult<()> {
+    if state.config.mail.is_none() {
         return Ok(());
-    };
-    let users: Vec<(Uuid, String, String, NaiveDate)> = sqlx::query_as(
-        "SELECT id, email, display_name, (now() AT TIME ZONE timezone)::date FROM users
-         WHERE email_verified AND email_notifications AND disabled_at IS NULL",
-    )
-    .fetch_all(&state.db)
-    .await?;
-    let base = state.config.public_url.trim_end_matches('/').to_string();
-    for (id, email, name, today) in users {
-        // One person's trouble never stops the others.
-        if let Err(e) = send_one(state, &mail, &base, id, &email, &name, today).await {
-            tracing::error!("monthly summary for one user failed: {e:?}");
-        }
     }
+    sqlx::query(
+        "WITH due AS (
+           INSERT INTO summary_sent (user_id, month)
+           SELECT id, to_char(date_trunc('month', now() AT TIME ZONE timezone) - interval '1 month', 'YYYY-MM') FROM users
+           WHERE email_verified AND email_notifications AND disabled_at IS NULL
+           ON CONFLICT DO NOTHING RETURNING user_id, month)
+         INSERT INTO jobs (kind, user_id, payload) SELECT 'summary', user_id, jsonb_build_object('month', month) FROM due",
+    )
+    .execute(&state.db)
+    .await?;
     Ok(())
 }
 
-/// A month's email is attempted at most this many times per person.
-const MAX_ATTEMPTS: i32 = 3;
-
-async fn send_one(
-    state: &AppState,
-    mail: &crate::mailer::MailConfig,
-    base: &str,
-    id: Uuid,
-    email: &str,
-    name: &str,
-    today: NaiveDate,
-) -> AppResult<()> {
-    let Some(prev) = today
-        .with_day(1)
-        .and_then(|d| d.pred_opt())
-        .and_then(|d| d.with_day(1))
-    else {
+/// The job: mails one person's summary of a month ("2026-11").
+pub async fn mail_month(state: &AppState, user_id: Uuid, month: &str) -> JobResult {
+    let Some(mail) = state.config.mail.clone() else {
         return Ok(());
     };
-    let key = prev.format("%Y-%m").to_string();
-    let attempts: i32 = sqlx::query_scalar(
-        "SELECT COALESCE((SELECT attempts FROM summary_failures WHERE user_id = $1 AND month = $2), 0)",
+    let user: Option<(String, String)> = sqlx::query_as(
+        "SELECT email, display_name FROM users
+         WHERE id = $1 AND email_verified AND email_notifications AND disabled_at IS NULL",
     )
-    .bind(id)
-    .bind(&key)
-    .fetch_one(&state.db)
+    .bind(user_id)
+    .fetch_optional(&state.db)
     .await?;
-    if attempts >= MAX_ATTEMPTS {
+    let first = NaiveDate::parse_from_str(&format!("{month}-01"), "%Y-%m-%d");
+    let (Some((email, name)), Ok(first)) = (user, first) else {
         return Ok(());
-    }
-    // Claim the month first so a slow send can't be repeated by the next run.
-    let claimed = sqlx::query(
-        "INSERT INTO summary_sent (user_id, month) VALUES ($1,$2) ON CONFLICT DO NOTHING",
-    )
-    .bind(id)
-    .bind(&key)
-    .execute(&state.db)
-    .await?
-    .rows_affected()
-        == 1;
-    if !claimed {
-        return Ok(());
-    }
-    let release = |reason: String| async move {
-        tracing::error!("monthly summary for {key} not sent: {reason}");
-        let _ = sqlx::query("DELETE FROM summary_sent WHERE user_id = $1 AND month = $2")
-            .bind(id)
-            .bind(&key)
-            .execute(&state.db)
-            .await;
-        let _ = sqlx::query(
-            "INSERT INTO summary_failures (user_id, month, attempts) VALUES ($1,$2,1)
-             ON CONFLICT (user_id, month) DO UPDATE SET attempts = summary_failures.attempts + 1",
-        )
-        .bind(id)
-        .bind(&key)
-        .execute(&state.db)
-        .await;
     };
-    let s = match build(state, id, prev).await {
-        Ok(s) => s,
-        Err(e) => {
-            release(format!("{e:?}")).await;
-            return Ok(());
-        }
-    };
+    let s = build(state, user_id, first).await?;
     if s.transactions == 0 {
         return Ok(());
     }
-    let body = email_body(name, &s, base);
-    if let Err(e) = mail
-        .send(email, &format!("Your {} summary", s.month), body)
-        .await
-    {
-        release(e.to_string()).await;
-    }
-    Ok(())
+    let base = state.config.public_url.trim_end_matches('/');
+    mail.send_later(
+        &email,
+        &format!("Your {} summary", s.month),
+        email_body(&name, &s, base),
+    )
+    .await
 }
 
 pub fn routes() -> Router<AppState> {

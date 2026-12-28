@@ -11,6 +11,7 @@ use uuid::Uuid;
 use crate::{
     auth::{self, AuthUser},
     error::{AppError, AppResult},
+    jobs::{self, JobResult},
     AppState,
 };
 
@@ -241,27 +242,34 @@ struct DisableReq {
 
 const LINK_HOURS: i32 = 1;
 
-/// Emails a one-hour link that switches two-factor off. Needs the password, never a code, so a lost phone isn't a lockout.
+/// Asks for a one-hour link that switches two-factor off to be mailed. Needs the password, never a code, so a lost phone
+/// isn't a lockout.
 async fn send_disable_link(state: &AppState, user_id: Uuid) -> AppResult<()> {
-    let Some(mail) = state.config.mail.clone() else {
+    if state.config.mail.is_none() {
         return Err(AppError::BadRequest(
             "This server can't send email yet, so it can't send the link. Ask your administrator to reset two-factor for you.".into(),
         ));
-    };
-    let (email, name): (String, String) =
-        sqlx::query_as("SELECT email, display_name FROM users WHERE id = $1")
-            .bind(user_id)
-            .fetch_one(&state.db)
-            .await?;
-    let recent: i64 = sqlx::query_scalar(
-        "SELECT count(*) FROM two_factor_disables WHERE user_id = $1 AND created_at > now() - interval '1 hour'",
-    )
-    .bind(user_id)
-    .fetch_one(&state.db)
-    .await?;
-    if recent >= 3 {
+    }
+    if jobs::asked_lately(&state.db, "2fa email", user_id).await? >= 3 {
         return Err(AppError::TooManyRequests);
     }
+    jobs::add(&state.db, "2fa email", user_id, None).await?;
+    Ok(())
+}
+
+/// The job: makes a link and mails it.
+pub(crate) async fn mail_disable_link(state: &AppState, user_id: Uuid) -> JobResult {
+    let Some(mail) = state.config.mail.clone() else {
+        return Ok(());
+    };
+    let user: Option<(String, String)> =
+        sqlx::query_as("SELECT email, display_name FROM users WHERE id = $1 AND totp_enabled")
+            .bind(user_id)
+            .fetch_optional(&state.db)
+            .await?;
+    let Some((email, name)) = user else {
+        return Ok(());
+    };
     let token = auth::new_token();
     sqlx::query("INSERT INTO two_factor_disables (token_hash, user_id, expires_at) VALUES ($1,$2, now() + make_interval(hours => $3))")
         .bind(auth::hash_token(&token))
@@ -276,15 +284,8 @@ async fn send_disable_link(state: &AppState, user_id: Uuid) -> AppResult<()> {
     let body = format!(
         "Hi {name},\n\nSomeone who knows your password asked to turn off two-factor sign-in on your Penny Pilot account. If that was you, open this link:\n{link}\n\nIt works once, for {LINK_HOURS} hour. If it wasn't you, ignore this email, nothing changes, and consider changing your password.\n"
     );
-    tokio::spawn(async move {
-        if let Err(e) = mail
-            .send(&email, "Turn off two-factor on Penny Pilot", body)
-            .await
-        {
-            tracing::error!("2fa disable email failed: {e}");
-        }
-    });
-    Ok(())
+    mail.send_later(&email, "Turn off two-factor on Penny Pilot", body)
+        .await
 }
 
 async fn disable(
