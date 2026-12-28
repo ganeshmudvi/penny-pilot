@@ -1,6 +1,10 @@
-// Brotli for everything the web server sends as text: pages, scripts, styles and the API answers it passes on.
-// Next.js only speaks gzip, so this is loaded before it (`node --import ./brotli.mjs server.js`) and wraps the HTTP
-// server. Browsers that don't ask for Brotli still get Next's own gzip.
+// Loaded before Next.js (`node --import ./preload.mjs server.js`) to wrap its HTTP server with two things it doesn't do.
+//
+// 1. Who is calling. Next passes on X-Forwarded-For exactly as the browser sent it, so anyone could claim any address and
+//    slip past the sign-in limits. The address that really connected is added at the end, where only this server writes.
+//
+// 2. Brotli for everything the web server sends as text: pages, scripts, styles and the API answers it passes on.
+//    Next only speaks gzip, which browsers that don't ask for Brotli still get.
 import http from "node:http";
 import { brotliCompress, constants, createBrotliCompress } from "node:zlib";
 
@@ -140,6 +144,7 @@ http.createServer = (...args) => {
   const listener = args.pop();
   if (typeof listener !== "function") return createServer(...args, listener);
   return createServer(...args, (req, res) => {
+    req.headers["x-forwarded-for"] = [req.headers["x-forwarded-for"], req.socket.remoteAddress].filter(Boolean).join(", ");
     if (req.method !== "HEAD" && acceptsBrotli(req.headers["accept-encoding"])) wrap(req, res);
     return listener(req, res);
   });

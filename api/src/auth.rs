@@ -20,7 +20,10 @@ use crate::{
     AppState,
 };
 
-pub(crate) const COOKIE: &str = "sid";
+/// Over HTTPS the session cookie carries the __Host- prefix: browsers then only accept it from this exact site, over HTTPS,
+/// so another app on a neighbouring subdomain can't plant one of its own. Plain HTTP (development) can't use the prefix.
+const COOKIE: &str = "sid";
+const SECURE_COOKIE: &str = "__Host-sid";
 const SESSION_DAYS: i64 = 30;
 const MAX_FAILURES: i32 = 5;
 const LOCK_MINUTES: i64 = 15;
@@ -51,7 +54,7 @@ impl FromRequestParts<AppState> for AuthUser {
             crate::tokens::user_from_bearer(state, t).await?
         } else {
             let jar = CookieJar::from_headers(&parts.headers);
-            user_from_jar(state, &jar).await?
+            user_from_jar(state, &parts.headers, &jar).await?
         }
         .ok_or(AppError::NoSession)?;
         // A temporary (admin-issued) password must be replaced before anything else works.
@@ -76,8 +79,12 @@ impl FromRequestParts<AppState> for AuthUser {
 }
 
 /// The signed-in user for this cookie jar, if the session is valid.
-pub(crate) async fn user_from_jar(state: &AppState, jar: &CookieJar) -> AppResult<Option<Uuid>> {
-    let Some(c) = jar.get(COOKIE) else {
+pub(crate) async fn user_from_jar(
+    state: &AppState,
+    headers: &HeaderMap,
+    jar: &CookieJar,
+) -> AppResult<Option<Uuid>> {
+    let Some(c) = jar.get(cookie_name(state, headers)) else {
         return Ok(None);
     };
     let row: Option<(Uuid,)> = sqlx::query_as(
@@ -156,6 +163,32 @@ pub(crate) fn secure_cookie(state: &AppState, headers: &HeaderMap) -> bool {
             })
 }
 
+fn cookie_name(state: &AppState, headers: &HeaderMap) -> &'static str {
+    if secure_cookie(state, headers) {
+        SECURE_COOKIE
+    } else {
+        COOKIE
+    }
+}
+
+/// Tells the browser to drop the session cookie. It ignores this unless the cookie is described as it was set.
+pub(crate) fn forget_session(state: &AppState, headers: &HeaderMap, jar: CookieJar) -> CookieJar {
+    // Left over from before the prefix, or from another way of reaching the same server.
+    let jar = jar.remove(Cookie::build(COOKIE).path("/").build());
+    if !secure_cookie(state, headers) {
+        return jar;
+    }
+    jar.add(
+        Cookie::build((SECURE_COOKIE, ""))
+            .http_only(true)
+            .secure(true)
+            .same_site(SameSite::Lax)
+            .path("/")
+            .max_age(time::Duration::ZERO)
+            .build(),
+    )
+}
+
 pub(crate) async fn log_event(
     state: &AppState,
     user_id: Option<Uuid>,
@@ -208,7 +241,7 @@ pub(crate) async fn start_session(
     .bind(SESSION_DAYS as i32)
     .execute(&state.db)
     .await?;
-    let cookie = Cookie::build((COOKIE, token))
+    let cookie = Cookie::build((cookie_name(state, headers), token))
         .http_only(true)
         .secure(secure_cookie(state, headers))
         .same_site(SameSite::Lax)
@@ -575,14 +608,18 @@ pub async fn make_dummy_hash() -> String {
         .expect("hash dummy")
 }
 
-async fn logout(State(state): State<AppState>, jar: CookieJar) -> AppResult<CookieJar> {
-    if let Some(c) = jar.get(COOKIE) {
+async fn logout(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    jar: CookieJar,
+) -> AppResult<CookieJar> {
+    if let Some(c) = jar.get(cookie_name(&state, &headers)) {
         sqlx::query("UPDATE sessions SET revoked_at = now() WHERE token_hash = $1")
             .bind(hash_token(c.value()))
             .execute(&state.db)
             .await?;
     }
-    Ok(jar.remove(Cookie::build(COOKIE).path("/").build()))
+    Ok(forget_session(&state, &headers, jar))
 }
 
 pub(crate) async fn load_profile(state: &AppState, id: Uuid) -> AppResult<Profile> {
@@ -819,7 +856,7 @@ async fn change_password(
         .bind(new_hash)
         .execute(&state.db)
         .await?;
-    if let Some(c) = jar.get(COOKIE) {
+    if let Some(c) = jar.get(cookie_name(&state, &headers)) {
         sqlx::query(
             "UPDATE sessions SET revoked_at = now() WHERE user_id = $1 AND token_hash <> $2 AND revoked_at IS NULL",
         )

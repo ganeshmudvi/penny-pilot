@@ -137,7 +137,7 @@ Exchange rates are stored in Postgres, refreshed daily, and kept if a refresh fa
 
 ## Security notes
 
-- Every query is scoped to the signed-in user. Sessions are HttpOnly cookies, state-changing requests with a foreign `Origin` are rejected, and sign-in endpoints are rate limited.
+- Every query is scoped to the signed-in user. Sessions are HttpOnly cookies, state-changing requests with a foreign `Origin` are rejected, and requests are rate limited per address (20 sign-in attempts, 40 heavy jobs and 600 requests in all per minute).
 - Money is stored as integer minor units; no floats touch stored amounts.
 - The web app sends HSTS and a report-only Content-Security-Policy. Switch the policy to enforcing once you have checked your pages for violations.
 - Keep `.env` files and your own statements out of version control (the repository's `.gitignore` already does).

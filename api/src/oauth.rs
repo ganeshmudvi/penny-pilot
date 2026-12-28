@@ -271,7 +271,7 @@ async fn start(
         return Err(fail(&state, linking, "unknown_provider"));
     };
     let link_user = if linking {
-        match auth::user_from_jar(&state, &jar).await {
+        match auth::user_from_jar(&state, &headers, &jar).await {
             Ok(Some(u)) => Some(u),
             _ => return Err(fail(&state, false, "signin_required")),
         }

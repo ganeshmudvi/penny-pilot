@@ -3,7 +3,7 @@ info:
   title: Penny Pilot API
   version: 0.1.0
   description: |
-    JSON API behind the Penny Pilot web app. Authentication is an HttpOnly session cookie (`sid`).
+    JSON API behind the Penny Pilot web app. Authentication is an HttpOnly session cookie (`__Host-sid` over HTTPS, `sid` over plain HTTP).
     State-changing requests must come from the configured web origin (CSRF guard).
     Money is always an integer in minor units (cents, paise, yen) in the account's currency.
 servers:
@@ -1099,7 +1099,7 @@ paths:
         '200': { description: CSV attachment }
 components:
   securitySchemes:
-    cookieAuth: { type: apiKey, in: cookie, name: sid }
+    cookieAuth: { type: apiKey, in: cookie, name: __Host-sid }
   parameters:
     Id: { name: id, in: path, required: true, schema: { type: string, format: uuid } }
   responses:
