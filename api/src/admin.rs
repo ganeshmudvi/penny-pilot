@@ -3,17 +3,17 @@
 
 use axum::{
     extract::{Query, State},
-    http::{header, StatusCode},
+    http::{header, HeaderMap, StatusCode},
     response::{IntoResponse, Response},
     routing::{delete, get},
     Json, Router,
 };
-use axum_extra::extract::cookie::{Cookie, CookieJar};
+use axum_extra::extract::cookie::CookieJar;
 use chrono::NaiveDate;
 use serde::{Deserialize, Serialize};
 
 use crate::{
-    auth::{self, AuthUser, COOKIE},
+    auth::{self, AuthUser},
     error::{AppError, AppResult},
     AppState,
 };
@@ -67,7 +67,7 @@ pub(crate) async fn require_admin(state: &AppState, user: &AuthUser) -> AppResul
         Ok(())
     } else {
         Err(AppError::Forbidden(
-            "Only an administrator can change instance settings.".into(),
+            "Only an administrator can do that.".into(),
         ))
     }
 }
@@ -209,6 +209,7 @@ struct DeleteReq {
 async fn delete_account(
     State(state): State<AppState>,
     user: AuthUser,
+    headers: HeaderMap,
     jar: CookieJar,
     Json(req): Json<DeleteReq>,
 ) -> AppResult<(CookieJar, StatusCode)> {
@@ -225,7 +226,7 @@ async fn delete_account(
             .await?;
     if let Some(h) = hash {
         let ok = match req.password {
-            Some(p) => auth::check_password_guarded(&state, user.id, p, h).await?,
+            Some(p) => auth::check_password_guarded(&state, &headers, user.id, p, h).await?,
             None => false,
         };
         if !ok {
@@ -255,7 +256,7 @@ async fn delete_account(
         .execute(&state.db)
         .await?;
     Ok((
-        jar.remove(Cookie::build(COOKIE).path("/").build()),
+        auth::forget_session(&state, &headers, jar),
         StatusCode::NO_CONTENT,
     ))
 }

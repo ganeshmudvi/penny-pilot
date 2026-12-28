@@ -77,7 +77,21 @@ struct Overview {
     email_enabled: bool,
     providers: Vec<String>,
     failed_logins_24h: i64,
+    /// Work waiting for longer than it should, and given up on in the last day.
+    jobs_late: i64,
+    jobs_failed_24h: i64,
+    /// None where backups don't run.
+    last_backup: Option<BackupRun>,
+    last_good_backup_at: Option<DateTime<Utc>>,
     last_fx_update: Option<String>,
+}
+
+#[derive(Serialize, FromRow)]
+struct BackupRun {
+    finished_at: DateTime<Utc>,
+    ok: bool,
+    size_bytes: Option<i64>,
+    detail: Option<String>,
 }
 
 async fn overview(State(state): State<AppState>, user: AuthUser) -> AppResult<Json<Overview>> {
@@ -105,6 +119,18 @@ async fn overview(State(state): State<AppState>, user: AuthUser) -> AppResult<Js
         email_enabled: state.config.mail.is_some(),
         providers: state.config.providers.iter().map(|p| p.display_name()).collect(),
         failed_logins_24h: c("SELECT count(*) FROM auth_events WHERE event IN ('login_failed','login_2fa_failed') AND created_at > now() - interval '24 hours'").await?,
+        jobs_late: c("SELECT count(*) FROM jobs WHERE finished_at IS NULL AND (attempts > 1 OR run_at < now() - interval '5 minutes')").await?,
+        jobs_failed_24h: c("SELECT count(*) FROM jobs WHERE failed AND finished_at > now() - interval '24 hours'").await?,
+        last_backup: sqlx::query_as(
+            "SELECT finished_at, ok, size_bytes, detail FROM backup_runs ORDER BY id DESC LIMIT 1",
+        )
+        .fetch_optional(&state.db)
+        .await?,
+        last_good_backup_at: sqlx::query_scalar(
+            "SELECT max(finished_at) FROM backup_runs WHERE ok",
+        )
+        .fetch_one(&state.db)
+        .await?,
         last_fx_update: last_fx,
     }))
 }
@@ -171,7 +197,7 @@ async fn list_users(
     .await?;
     let items = sqlx::query_as::<_, UserRow>(&format!(
         "{USER_SELECT} WHERE $1::text IS NULL OR u.email ILIKE $1 OR u.display_name ILIKE $1
-         ORDER BY u.created_at DESC LIMIT $2 OFFSET $3"
+         ORDER BY u.created_at DESC, u.id LIMIT $2 OFFSET $3"
     ))
     .bind(&pat)
     .bind(q.limit.unwrap_or(50).clamp(1, 200))
@@ -357,6 +383,10 @@ async fn reset_password(
         .bind(hash)
         .execute(&state.db)
         .await?;
+    sqlx::query("DELETE FROM known_devices WHERE user_id = $1")
+        .bind(id)
+        .execute(&state.db)
+        .await?;
     sqlx::query("UPDATE sessions SET revoked_at = now() WHERE user_id = $1 AND revoked_at IS NULL")
         .bind(id)
         .execute(&state.db)
@@ -508,6 +538,7 @@ pub fn routes() -> Router<AppState> {
     STARTED.get_or_init(Instant::now);
     Router::new()
         .route("/admin/overview", get(overview))
+        .route("/admin/latency", get(crate::latency::report))
         .route("/admin/users", get(list_users).post(create_user))
         .route("/admin/users/{id}", patch(patch_user).delete(delete_user))
         .route("/admin/users/{id}/reset-password", post(reset_password))

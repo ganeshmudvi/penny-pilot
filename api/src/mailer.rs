@@ -5,6 +5,12 @@ use lettre::{
     AsyncTransport, Message, Tokio1Executor,
 };
 
+use tracing::Instrument;
+
+use crate::jobs::{JobError, JobResult};
+
+const SERVICE: &str = "the mail server";
+
 #[derive(Clone, Debug)]
 pub struct MailConfig {
     host: String,
@@ -75,11 +81,21 @@ impl MailConfig {
         if let (Some(u), Some(p)) = (&self.username, &self.password) {
             builder = builder.credentials(Credentials::new(u.clone(), p.clone()));
         }
-        builder
-            .build()
-            .send(msg)
-            .await
-            .map(|_| ())
-            .map_err(|e| format!("{e:?}"))
+        let span = tracing::info_span!("call", otel.name = SERVICE, otel.kind = "client");
+        let res = builder.build().send(msg).instrument(span).await;
+        // A flat refusal of one message (a wrong address) isn't an outage.
+        crate::breaker::report(
+            SERVICE,
+            res.as_ref().map_or_else(|e| e.is_permanent(), |_| true),
+        );
+        res.map(|_| ()).map_err(|e| format!("{e:?}"))
+    }
+
+    /// For jobs, which can wait: isn't even tried while the mail server keeps failing.
+    pub async fn send_later(&self, to: &str, subject: &str, body: String) -> JobResult {
+        if !crate::breaker::admit(SERVICE) {
+            return Err(JobError::NotNow("the mail server keeps failing".into()));
+        }
+        self.send(to, subject, body).await.map_err(JobError::Failed)
     }
 }

@@ -21,6 +21,7 @@ use uuid::Uuid;
 
 use crate::{
     auth::{self, AuthUser},
+    breaker,
     error::{AppError, AppResult},
     AppState,
 };
@@ -47,6 +48,11 @@ pub struct ProviderConfig {
 }
 
 impl ProviderConfig {
+    /// Its name for the circuit breaker.
+    fn service(&self) -> String {
+        format!("sign-in provider {}", self.id)
+    }
+
     pub(crate) fn display_name(&self) -> String {
         self.name
             .clone()
@@ -226,12 +232,8 @@ async fn discover(state: &AppState, p: &ProviderConfig) -> AppResult<Discovery> 
         "{}/.well-known/openid-configuration",
         p.issuer_url()?.trim_end_matches('/')
     );
-    state
-        .http
-        .get(url)
-        .send()
+    breaker::send_ok(&p.service(), state.http.get(url))
         .await
-        .and_then(|r| r.error_for_status())
         .map_err(|e| AppError::Internal(format!("oidc discovery failed: {e:?}")))?
         .json::<Discovery>()
         .await
@@ -271,7 +273,7 @@ async fn start(
         return Err(fail(&state, linking, "unknown_provider"));
     };
     let link_user = if linking {
-        match auth::user_from_jar(&state, &jar).await {
+        match auth::user_from_jar(&state, &headers, &jar).await {
             Ok(Some(u)) => Some(u),
             _ => return Err(fail(&state, false, "signin_required")),
         }
@@ -455,18 +457,19 @@ async fn fetch_identity(
     ];
     if p.kind == "github" {
         let (_, token_url, api) = github_urls(p);
-        let tok: TokenResponse = state
-            .http
-            .post(token_url)
-            .header("Accept", "application/json")
-            .form(&form)
-            .send()
-            .await
-            .and_then(|r| r.error_for_status())
-            .map_err(|e| AppError::BadRequest(format!("token exchange failed: {e}")))?
-            .json()
-            .await
-            .map_err(|e| AppError::BadRequest(format!("token response: {e}")))?;
+        let tok: TokenResponse = breaker::send_ok(
+            &p.service(),
+            state
+                .http
+                .post(token_url)
+                .header("Accept", "application/json")
+                .form(&form),
+        )
+        .await
+        .map_err(|e| AppError::BadRequest(format!("token exchange failed: {e}")))?
+        .json()
+        .await
+        .map_err(|e| AppError::BadRequest(format!("token response: {e}")))?;
         let access = tok
             .access_token
             .ok_or_else(|| AppError::BadRequest("no access token".into()))?;
@@ -474,18 +477,19 @@ async fn fetch_identity(
     }
 
     let disc = discover(state, p).await?;
-    let tok: TokenResponse = state
-        .http
-        .post(&disc.token_endpoint)
-        .header("Accept", "application/json")
-        .form(&form)
-        .send()
-        .await
-        .and_then(|r| r.error_for_status())
-        .map_err(|e| AppError::BadRequest(format!("token exchange failed: {e}")))?
-        .json()
-        .await
-        .map_err(|e| AppError::BadRequest(format!("token response: {e}")))?;
+    let tok: TokenResponse = breaker::send_ok(
+        &p.service(),
+        state
+            .http
+            .post(&disc.token_endpoint)
+            .header("Accept", "application/json")
+            .form(&form),
+    )
+    .await
+    .map_err(|e| AppError::BadRequest(format!("token exchange failed: {e}")))?
+    .json()
+    .await
+    .map_err(|e| AppError::BadRequest(format!("token response: {e}")))?;
     let id_token = tok
         .id_token
         .ok_or_else(|| AppError::BadRequest("no id_token".into()))?;
@@ -527,12 +531,8 @@ async fn verify_id_token(
             "unsupported id_token algorithm".into(),
         ));
     }
-    let jwks: JwkSet = state
-        .http
-        .get(&disc.jwks_uri)
-        .send()
+    let jwks: JwkSet = breaker::send_ok(&p.service(), state.http.get(&disc.jwks_uri))
         .await
-        .and_then(|r| r.error_for_status())
         .map_err(|e| AppError::BadRequest(format!("jwks fetch: {e}")))?
         .json()
         .await
@@ -613,18 +613,14 @@ async fn github_identity(
             .header("User-Agent", "penny-pilot")
             .header("Accept", "application/vnd.github+json")
     };
-    let user: GithubUser = get("/user")
-        .send()
+    let user: GithubUser = breaker::send_ok(&p.service(), get("/user"))
         .await
-        .and_then(|r| r.error_for_status())
         .map_err(|e| AppError::BadRequest(format!("github user: {e}")))?
         .json()
         .await
         .map_err(|e| AppError::BadRequest(format!("github user parse: {e}")))?;
-    let emails: Vec<GithubEmail> = get("/user/emails")
-        .send()
+    let emails: Vec<GithubEmail> = breaker::send_ok(&p.service(), get("/user/emails"))
         .await
-        .and_then(|r| r.error_for_status())
         .map_err(|e| AppError::BadRequest(format!("github emails: {e}")))?
         .json()
         .await

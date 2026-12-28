@@ -3,7 +3,7 @@
 //! Uploaded files are parsed in memory and never stored; only the staged rows are kept.
 
 use axum::{
-    extract::{DefaultBodyLimit, Path, State},
+    extract::{DefaultBodyLimit, Path, Query, State},
     http::StatusCode,
     routing::{get, post},
     Json, Router,
@@ -1317,7 +1317,10 @@ async fn stage(
     .bind(outcome.rows.len() as i32)
     .fetch_one(&mut *tx)
     .await?;
-    for (i, r) in outcome.rows.iter().enumerate() {
+    let mut payees = Vec::with_capacity(outcome.rows.len());
+    let mut cat_ids: Vec<Option<Uuid>> = Vec::with_capacity(outcome.rows.len());
+    let mut cat_sources: Vec<Option<&str>> = Vec::with_capacity(outcome.rows.len());
+    for r in &outcome.rows {
         let payee = normalize_payee(&r.description);
         let low_desc = r.description.to_lowercase();
         let low_payee = payee.to_lowercase();
@@ -1353,24 +1356,28 @@ async fn stage(
         }
         // A category of the wrong kind (an expense category on a deposit) is never applied.
         let cat = cat.filter(|(id, _)| kind_of(*id) == Some(want));
-        sqlx::query(
-            "INSERT INTO import_rows (batch_id, idx, occurred_on, amount_minor, description, payee, reference, category_id, category_source, flag, skip)
-             VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11)",
-        )
-        .bind(batch_id)
-        .bind(i as i32)
-        .bind(r.date)
-        .bind(r.amount)
-        .bind(r.description.chars().take(500).collect::<String>())
-        .bind(&payee)
-        .bind(r.reference.as_deref().map(|s| s.chars().take(100).collect::<String>()))
-        .bind(cat.map(|c| c.0))
-        .bind(cat.map(|c| c.1))
-        .bind(flags[i])
-        .bind(flags[i] == "duplicate")
-        .execute(&mut *tx)
-        .await?;
+        payees.push(payee);
+        cat_ids.push(cat.map(|c| c.0));
+        cat_sources.push(cat.map(|c| c.1));
     }
+    // Every row in one statement: a year of transactions would otherwise be a thousand round trips.
+    sqlx::query(
+        "INSERT INTO import_rows (batch_id, idx, occurred_on, amount_minor, description, payee, reference, category_id, category_source, flag, skip)
+         SELECT $1, (x.n - 1)::int, x.occurred_on, x.amount_minor, x.description, x.payee, x.reference, x.category_id, x.category_source, x.flag, x.flag = 'duplicate'
+         FROM unnest($2::date[], $3::bigint[], $4::text[], $5::text[], $6::text[], $7::uuid[], $8::text[], $9::text[]) WITH ORDINALITY
+              AS x(occurred_on, amount_minor, description, payee, reference, category_id, category_source, flag, n)",
+    )
+    .bind(batch_id)
+    .bind(outcome.rows.iter().map(|r| r.date).collect::<Vec<_>>())
+    .bind(outcome.rows.iter().map(|r| r.amount).collect::<Vec<_>>())
+    .bind(outcome.rows.iter().map(|r| r.description.chars().take(500).collect::<String>()).collect::<Vec<_>>())
+    .bind(&payees)
+    .bind(outcome.rows.iter().map(|r| r.reference.as_deref().map(|s| s.chars().take(100).collect::<String>())).collect::<Vec<_>>())
+    .bind(&cat_ids)
+    .bind(&cat_sources)
+    .bind(&flags)
+    .execute(&mut *tx)
+    .await?;
     // Money arriving on a credit card is never income: it is a bill payment from another account. When the payer is
     // unambiguous (one other bank or cash account in the same currency), mark those rows as transfers up front.
     sqlx::query(&format!(
@@ -1409,15 +1416,24 @@ async fn stage(
     ))
 }
 
+#[derive(Deserialize)]
+struct PageQuery {
+    limit: Option<i64>,
+    offset: Option<i64>,
+}
+
 async fn list_batches(
     State(state): State<AppState>,
     user: AuthUser,
+    Query(q): Query<PageQuery>,
 ) -> AppResult<Json<Vec<Batch>>> {
     Ok(Json(
         sqlx::query_as::<_, Batch>(&format!(
-            "{BATCH_SELECT} ORDER BY b.created_at DESC LIMIT 100"
+            "{BATCH_SELECT} ORDER BY b.created_at DESC, b.id LIMIT $2 OFFSET $3"
         ))
         .bind(user.id)
+        .bind(q.limit.unwrap_or(100).clamp(1, 200))
+        .bind(q.offset.unwrap_or(0).max(0))
         .fetch_all(&state.db)
         .await?,
     ))

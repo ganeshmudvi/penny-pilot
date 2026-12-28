@@ -1,14 +1,14 @@
 "use client";
 import { useRef, useState } from "react";
 import { api, errMsg, type Account, type Category, type ImportBatch, type ImportDetail, type ImportRow, type ImportMapping, type ImportPreview } from "@/lib/api";
-import { useApi } from "@/lib/hooks";
+import { useApi, useMore } from "@/lib/hooks";
 import { fmtDate, formatMoney } from "@/lib/format";
 import { statementOutstanding } from "@/lib/statement";
 import { checkForm } from "@/lib/validate";
 import { LoadedSubscriptionSuggestions } from "@/components/subscription-suggestions";
 import { NewAccountModal } from "@/components/new-account-modal";
 import { useSession } from "@/components/session";
-import { Button, Card, CardTitle, ConfirmModal, Empty, ErrorNote, Field, Input, Modal, Money, PageHeader, Select, cx } from "@/components/ui";
+import { Button, Card, CardTitle, ConfirmModal, Empty, ErrorNote, Field, Input, Modal, Money, PageHeader, Select, cx, MoreButton } from "@/components/ui";
 import { ListSkeleton } from "@/components/skeletons";
 
 type Step = "pick" | "map" | "review" | "done";
@@ -67,11 +67,15 @@ function applyPatch(d: ImportDetail, p: RowPatch, fits: (r: ImportRow, categoryI
   };
 }
 
+/** Statements listed at a time in the history. */
+const PAGE = 20;
+
 export default function ImportPage() {
   const { bump, profile, notify } = useSession();
   const accounts = useApi<Account[]>("/accounts");
   const categories = useApi<Category[]>("/categories");
-  const history = useApi<ImportBatch[]>("/imports");
+  const history = useApi<ImportBatch[]>(`/imports?limit=${PAGE}`);
+  const batches = useMore(history.data, PAGE, (shown) => api<ImportBatch[]>(`/imports?limit=${PAGE}&offset=${shown.length}`));
   const [step, setStep] = useState<Step>("pick");
   const [accountId, setAccountId] = useState("");
   const [newAcct, setNewAcct] = useState(false);
@@ -452,7 +456,7 @@ export default function ImportPage() {
         {history.loading && !history.data && <ListSkeleton rows={3} />}
         {history.data && history.data.length === 0 && <Empty title="No imports yet" hint="Each statement you add is listed here, and can be undone as a whole." />}
         <ul className="divide-y divide-border text-sm">
-          {(history.data ?? []).map((b) => (
+          {batches.items.map((b) => (
             <li key={b.id} className="flex flex-wrap items-center gap-3 py-2.5">
               <div className="min-w-0 flex-1"><p className="truncate font-medium">{b.filename}</p><p className="text-xs text-muted">{b.account_name} · {stamp(b.created_at)} · {b.status === "committed" ? `${b.added_count} added` : b.status === "undone" ? "undone" : "not finished"}</p></div>
               {b.status === "committed" && <Button variant="ghost" onClick={() => setUndoing({ id: b.id, name: b.filename })}>Undo</Button>}
@@ -460,6 +464,7 @@ export default function ImportPage() {
             </li>
           ))}
         </ul>
+        <MoreButton list={batches} />
       </Card>
       <NewAccountModal
         open={newAcct}

@@ -1,6 +1,6 @@
 name: publish-images
 
-# Builds the API and web images and pushes them to GitHub Container Registry
+# Builds the API, web and backup images and pushes them to GitHub Container Registry
 # when a version tag (v1.2.3) is pushed, or on demand.
 on:
   push:
@@ -23,6 +23,8 @@ jobs:
             context: api
           - name: web
             context: web
+          - name: backup
+            context: ops/backup
     steps:
       - uses: actions/checkout@v7
       - uses: docker/setup-buildx-action@v4

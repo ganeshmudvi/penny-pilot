@@ -1,0 +1,6 @@
+apiVersion: 1
+providers:
+  - name: penny-pilot
+    type: file
+    options:
+      path: /etc/penny-pilot

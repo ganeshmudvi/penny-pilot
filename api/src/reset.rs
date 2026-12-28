@@ -8,6 +8,7 @@ use crate::{
     admin::require_admin,
     auth::{self, AuthUser},
     error::{AppError, AppResult},
+    jobs::{self, JobResult},
     AppState,
 };
 
@@ -25,28 +26,47 @@ async fn forgot(
     Json(req): Json<ForgotReq>,
 ) -> AppResult<Json<serde_json::Value>> {
     let ok = Json(serde_json::json!({ "ok": true }));
-    let Some(mail) = state.config.mail.clone() else {
+    if state.config.mail.is_none() {
         return Ok(ok);
-    };
+    }
     let email = req.email.trim().to_lowercase();
-    let user: Option<(Uuid, String)> =
-        sqlx::query_as("SELECT id, display_name FROM users WHERE lower(email) = $1")
-            .bind(&email)
-            .fetch_optional(&state.db)
-            .await?;
-    let Some((user_id, name)) = user else {
+    let user: Option<Uuid> = sqlx::query_scalar("SELECT id FROM users WHERE lower(email) = $1")
+        .bind(&email)
+        .fetch_optional(&state.db)
+        .await?;
+    let Some(user_id) = user else {
         return Ok(ok);
     };
     // At most three links per hour per person.
-    let recent: i64 = sqlx::query_scalar(
-        "SELECT count(*) FROM password_resets WHERE user_id = $1 AND created_at > now() - interval '1 hour'",
-    )
-    .bind(user_id)
-    .fetch_one(&state.db)
-    .await?;
-    if recent >= 3 {
+    if jobs::asked_lately(&state.db, "reset email", user_id).await? >= 3 {
         return Ok(ok);
     }
+    // Sent as a job so the response time doesn't reveal whether the account exists.
+    jobs::add(&state.db, "reset email", user_id, None).await?;
+    auth::log_event(
+        &state,
+        Some(user_id),
+        &email,
+        "password_reset_requested",
+        &headers,
+    )
+    .await;
+    Ok(ok)
+}
+
+/// The job: makes a link and mails it.
+pub(crate) async fn mail_link(state: &AppState, user_id: Uuid) -> JobResult {
+    let Some(mail) = state.config.mail.clone() else {
+        return Ok(());
+    };
+    let user: Option<(String, String)> =
+        sqlx::query_as("SELECT email, display_name FROM users WHERE id = $1")
+            .bind(user_id)
+            .fetch_optional(&state.db)
+            .await?;
+    let Some((email, name)) = user else {
+        return Ok(());
+    };
     let token = auth::new_token();
     sqlx::query(
         "INSERT INTO password_resets (token_hash, user_id, expires_at) VALUES ($1,$2, now() + make_interval(mins => $3))",
@@ -56,14 +76,6 @@ async fn forgot(
     .bind(VALID_MINUTES)
     .execute(&state.db)
     .await?;
-    auth::log_event(
-        &state,
-        Some(user_id),
-        &email,
-        "password_reset_requested",
-        &headers,
-    )
-    .await;
     let link = format!(
         "{}/reset-password?token={token}",
         state.config.public_url.trim_end_matches('/')
@@ -71,16 +83,8 @@ async fn forgot(
     let body = format!(
         "Hi {name},\n\nSomeone (hopefully you) asked to reset the password on your Penny Pilot account.\n\nChoose a new password here (the link works for {VALID_MINUTES} minutes, once):\n{link}\n\nIf this wasn't you, ignore this email. Your password stays as it is.\n"
     );
-    // Sent in the background so the response time doesn't reveal whether the account exists.
-    tokio::spawn(async move {
-        if let Err(e) = mail
-            .send(&email, "Reset your Penny Pilot password", body)
-            .await
-        {
-            tracing::error!("password reset email failed: {e}");
-        }
-    });
-    Ok(ok)
+    mail.send_later(&email, "Reset your Penny Pilot password", body)
+        .await
 }
 
 #[derive(Deserialize)]
@@ -130,6 +134,10 @@ async fn reset(
     .bind(hash)
     .execute(&mut *tx)
     .await?;
+    sqlx::query("DELETE FROM known_devices WHERE user_id = $1")
+        .bind(user_id)
+        .execute(&mut *tx)
+        .await?;
     sqlx::query("UPDATE sessions SET revoked_at = now() WHERE user_id = $1 AND revoked_at IS NULL")
         .bind(user_id)
         .execute(&mut *tx)

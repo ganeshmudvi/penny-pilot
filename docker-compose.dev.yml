@@ -1,5 +1,5 @@
-# Dev-only addition: publishes db and object storage on localhost so `cargo run` on the host can reach them.
-# Use: docker compose -f docker-compose.yml -f docker-compose.dev.yml up -d db rustfs
+# Dev-only addition: publishes db, object storage and the cache on localhost so `cargo run` on the host can reach them.
+# Use: docker compose -f docker-compose.yml -f docker-compose.dev.yml up -d db rustfs redis
 services:
   db:
     networks: [private, devnet]
@@ -10,6 +10,10 @@ services:
     ports:
       - "127.0.0.1:9000:9000"
       - "127.0.0.1:9001:9001"
+  redis:
+    networks: [private, devnet]
+    ports:
+      - "127.0.0.1:6379:6379"
 
 networks:
   devnet: {}

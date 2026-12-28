@@ -1,7 +1,5 @@
 //! Exchange rates (Frankfurter, USD base), the daily refresh, and base-currency changes.
 
-use std::time::Duration;
-
 use axum::{
     extract::State,
     routing::{get, post},
@@ -14,6 +12,7 @@ use uuid::Uuid;
 
 use crate::{
     auth::AuthUser,
+    breaker,
     error::{AppError, AppResult},
     AppState,
 };
@@ -50,24 +49,18 @@ fn minor_digits(code: &str) -> i16 {
 pub async fn refresh_rates(pool: &PgPool, http: &reqwest::Client) -> AppResult<usize> {
     let api = std::env::var("FX_API_URL").unwrap_or_else(|_| DEFAULT_API.to_string());
     let internal = |e: reqwest::Error| AppError::Internal(format!("fx fetch: {e}"));
+    let get = |what: &str| {
+        let req = http.get(format!("{api}/{what}"));
+        async move {
+            breaker::send_ok("the exchange rate service", req)
+                .await
+                .map_err(|e| AppError::Internal(format!("fx fetch: {e}")))
+        }
+    };
 
-    let currencies: Vec<CurrencyRow> = http
-        .get(format!("{api}/currencies"))
-        .send()
-        .await
-        .map_err(internal)?
-        .error_for_status()
-        .map_err(internal)?
-        .json()
-        .await
-        .map_err(internal)?;
-    let rates: Vec<RateRow> = http
-        .get(format!("{api}/rates?base=USD"))
-        .send()
-        .await
-        .map_err(internal)?
-        .error_for_status()
-        .map_err(internal)?
+    let currencies: Vec<CurrencyRow> = get("currencies").await?.json().await.map_err(internal)?;
+    let rates: Vec<RateRow> = get("rates?base=USD")
+        .await?
         .json()
         .await
         .map_err(internal)?;
@@ -130,6 +123,27 @@ pub async fn refresh_rates(pool: &PgPool, http: &reqwest::Client) -> AppResult<u
     Ok(stored)
 }
 
+/// Converts many amounts into `base` in one query, in order. None where no rate is stored for the currency.
+pub async fn convert_all(
+    pool: &PgPool,
+    base: &str,
+    amounts: impl Iterator<Item = (i64, String)>,
+) -> Result<Vec<Option<i64>>, sqlx::Error> {
+    let (minor, currency): (Vec<i64>, Vec<String>) = amounts.unzip();
+    if minor.is_empty() {
+        return Ok(vec![]);
+    }
+    sqlx::query_scalar(
+        "SELECT convert_minor(x.minor, x.currency, $3)
+         FROM unnest($1::bigint[], $2::text[]) WITH ORDINALITY AS x(minor, currency, n) ORDER BY x.n",
+    )
+    .bind(minor)
+    .bind(currency)
+    .bind(base)
+    .fetch_all(pool)
+    .await
+}
+
 /// Refreshes when rates are older than a day (or only the built-in USD row exists).
 pub async fn refresh_if_stale(pool: &PgPool, http: &reqwest::Client) -> AppResult<Option<usize>> {
     let fresh: bool = sqlx::query_scalar(
@@ -142,26 +156,6 @@ pub async fn refresh_if_stale(pool: &PgPool, http: &reqwest::Client) -> AppResul
         return Ok(None);
     }
     refresh_rates(pool, http).await.map(Some)
-}
-
-/// Background loop: check hourly, refresh once a day; retry sooner after a failure.
-pub fn spawn_refresher(pool: PgPool, http: reqwest::Client) {
-    tokio::spawn(async move {
-        loop {
-            let wait = match refresh_if_stale(&pool, &http).await {
-                Ok(Some(n)) => {
-                    tracing::info!("refreshed {n} exchange rates");
-                    Duration::from_secs(3600)
-                }
-                Ok(None) => Duration::from_secs(3600),
-                Err(e) => {
-                    tracing::warn!("exchange rate refresh failed: {e}");
-                    Duration::from_secs(900)
-                }
-            };
-            tokio::time::sleep(wait).await;
-        }
-    });
 }
 
 // ---------- API ----------

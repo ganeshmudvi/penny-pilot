@@ -3,6 +3,9 @@ import type { NextConfig } from "next";
 const nextConfig: NextConfig = {
   // Self-contained server output for the Docker image.
   output: "standalone",
+  // Nothing here resizes images, so leave out the library for it (27 MB).
+  images: { unoptimized: true },
+  outputFileTracingExcludes: { "next-server": ["node_modules/@img/**/*", "node_modules/sharp/**/*"] },
   // The app is fully client-driven (cookie-authenticated), so no cache components.
   cacheComponents: false,
   partialPrefetching: false,

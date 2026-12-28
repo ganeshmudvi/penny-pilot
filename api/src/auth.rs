@@ -20,11 +20,22 @@ use crate::{
     AppState,
 };
 
-pub(crate) const COOKIE: &str = "sid";
+/// Over HTTPS the session cookie carries the __Host- prefix: browsers then only accept it from this exact site, over HTTPS,
+/// so another app on a neighbouring subdomain can't plant one of its own. Plain HTTP (development) can't use the prefix.
+const COOKIE: &str = "sid";
+const SECURE_COOKIE: &str = "__Host-sid";
+/// Marks a browser that has signed in before. It opens nothing; see `Attempts`. Prefixed over HTTPS like the session's.
+const DEVICE_COOKIE: &str = "dev";
+const SECURE_DEVICE_COOKIE: &str = "__Host-dev";
+/// How long a browser stays known without signing in.
+const DEVICE_DAYS: i64 = 365;
+/// Browsers remembered per account. Each one comes with its own few guesses, so there can't be any number of them.
+const MAX_DEVICES: i64 = 20;
 const SESSION_DAYS: i64 = 30;
 const MAX_FAILURES: i32 = 5;
 const LOCK_MINUTES: i64 = 15;
 
+#[derive(Clone, Copy)]
 pub struct AuthUser {
     pub id: Uuid,
 }
@@ -36,6 +47,10 @@ impl FromRequestParts<AppState> for AuthUser {
         parts: &mut Parts,
         state: &AppState,
     ) -> Result<Self, Self::Rejection> {
+        // Already established for this request by the cache layer.
+        if let Some(user) = parts.extensions.get::<AuthUser>() {
+            return Ok(*user);
+        }
         let bearer = parts
             .headers
             .get(axum::http::header::AUTHORIZATION)
@@ -46,7 +61,7 @@ impl FromRequestParts<AppState> for AuthUser {
             crate::tokens::user_from_bearer(state, t).await?
         } else {
             let jar = CookieJar::from_headers(&parts.headers);
-            user_from_jar(state, &jar).await?
+            user_from_jar(state, &parts.headers, &jar).await?
         }
         .ok_or(AppError::NoSession)?;
         // A temporary (admin-issued) password must be replaced before anything else works.
@@ -71,8 +86,12 @@ impl FromRequestParts<AppState> for AuthUser {
 }
 
 /// The signed-in user for this cookie jar, if the session is valid.
-pub(crate) async fn user_from_jar(state: &AppState, jar: &CookieJar) -> AppResult<Option<Uuid>> {
-    let Some(c) = jar.get(COOKIE) else {
+pub(crate) async fn user_from_jar(
+    state: &AppState,
+    headers: &HeaderMap,
+    jar: &CookieJar,
+) -> AppResult<Option<Uuid>> {
+    let Some(c) = jar.get(cookie_name(state, headers)) else {
         return Ok(None);
     };
     let row: Option<(Uuid,)> = sqlx::query_as(
@@ -151,6 +170,91 @@ pub(crate) fn secure_cookie(state: &AppState, headers: &HeaderMap) -> bool {
             })
 }
 
+fn cookie_name(state: &AppState, headers: &HeaderMap) -> &'static str {
+    if secure_cookie(state, headers) {
+        SECURE_COOKIE
+    } else {
+        COOKIE
+    }
+}
+
+fn device_cookie_name(state: &AppState, headers: &HeaderMap) -> &'static str {
+    if secure_cookie(state, headers) {
+        SECURE_DEVICE_COOKIE
+    } else {
+        DEVICE_COOKIE
+    }
+}
+
+fn device_hash(state: &AppState, headers: &HeaderMap) -> Option<String> {
+    CookieJar::from_headers(headers)
+        .get(device_cookie_name(state, headers))
+        .map(|c| hash_token(c.value()))
+}
+
+/// Remembers this browser as one that signed in to this account.
+async fn remember_device(
+    state: &AppState,
+    jar: CookieJar,
+    user_id: Uuid,
+    headers: &HeaderMap,
+) -> AppResult<CookieJar> {
+    let name = device_cookie_name(state, headers);
+    // A browser keeps the value it has, if it is one we gave out: other accounts may know it by that.
+    let mut token = None;
+    if let Some(c) = jar.get(name) {
+        let ours: bool =
+            sqlx::query_scalar("SELECT EXISTS (SELECT 1 FROM known_devices WHERE token_hash = $1)")
+                .bind(hash_token(c.value()))
+                .fetch_one(&state.db)
+                .await?;
+        token = ours.then(|| c.value().to_string());
+    }
+    let token = token.unwrap_or_else(new_token);
+    sqlx::query(
+        "INSERT INTO known_devices (token_hash, user_id) VALUES ($1,$2)
+         ON CONFLICT (user_id, token_hash) DO UPDATE SET last_used_at = now(), failed_logins = 0, locked_until = NULL",
+    )
+    .bind(hash_token(&token))
+    .bind(user_id)
+    .execute(&state.db)
+    .await?;
+    sqlx::query(
+        "DELETE FROM known_devices WHERE user_id = $1 AND token_hash IN
+           (SELECT token_hash FROM known_devices WHERE user_id = $1 ORDER BY last_used_at DESC OFFSET $2)",
+    )
+    .bind(user_id)
+    .bind(MAX_DEVICES)
+    .execute(&state.db)
+    .await?;
+    let cookie = Cookie::build((name, token))
+        .http_only(true)
+        .secure(secure_cookie(state, headers))
+        .same_site(SameSite::Lax)
+        .path("/")
+        .max_age(time_days(DEVICE_DAYS))
+        .build();
+    Ok(jar.add(cookie))
+}
+
+/// Tells the browser to drop the session cookie. It ignores this unless the cookie is described as it was set.
+pub(crate) fn forget_session(state: &AppState, headers: &HeaderMap, jar: CookieJar) -> CookieJar {
+    // Left over from before the prefix, or from another way of reaching the same server.
+    let jar = jar.remove(Cookie::build(COOKIE).path("/").build());
+    if !secure_cookie(state, headers) {
+        return jar;
+    }
+    jar.add(
+        Cookie::build((SECURE_COOKIE, ""))
+            .http_only(true)
+            .secure(true)
+            .same_site(SameSite::Lax)
+            .path("/")
+            .max_age(time::Duration::ZERO)
+            .build(),
+    )
+}
+
 pub(crate) async fn log_event(
     state: &AppState,
     user_id: Option<Uuid>,
@@ -203,14 +307,14 @@ pub(crate) async fn start_session(
     .bind(SESSION_DAYS as i32)
     .execute(&state.db)
     .await?;
-    let cookie = Cookie::build((COOKIE, token))
+    let cookie = Cookie::build((cookie_name(state, headers), token))
         .http_only(true)
         .secure(secure_cookie(state, headers))
         .same_site(SameSite::Lax)
         .path("/")
         .max_age(time_days(SESSION_DAYS))
         .build();
-    Ok(jar.add(cookie))
+    remember_device(state, jar.add(cookie), user_id, headers).await
 }
 
 fn time_days(days: i64) -> time::Duration {
@@ -388,7 +492,6 @@ enum LoginResp {
 struct LoginRow {
     id: Uuid,
     password_hash: Option<String>,
-    locked_until: Option<chrono::DateTime<chrono::Utc>>,
     totp_enabled: bool,
 }
 
@@ -423,6 +526,10 @@ pub(crate) async fn wipe_unverified_footholds(
         .bind(user_id)
         .execute(&mut *tx)
         .await?;
+    sqlx::query("DELETE FROM known_devices WHERE user_id = $1")
+        .bind(user_id)
+        .execute(&mut *tx)
+        .await?;
     sqlx::query("UPDATE users SET totp_enabled = FALSE, totp_secret = NULL, totp_last_step = 0 WHERE id = $1")
         .bind(user_id)
         .execute(&mut *tx)
@@ -444,41 +551,104 @@ pub(crate) async fn wipe_unverified_footholds(
     Ok(())
 }
 
-/// Counts one wrong password (or code) towards the shared lockout.
-pub(crate) async fn record_failure(state: &AppState, user_id: Uuid) -> AppResult<()> {
-    sqlx::query(
-        "UPDATE users SET failed_logins = failed_logins + 1,
-           locked_until = CASE WHEN failed_logins + 1 >= $2 THEN now() + make_interval(mins => $3::int) ELSE locked_until END
-         WHERE id = $1",
-    )
-    .bind(user_id)
-    .bind(MAX_FAILURES)
-    .bind(LOCK_MINUTES as i32)
-    .execute(&state.db)
-    .await?;
-    Ok(())
+/// Where wrong passwords and codes for an account are counted, and whether there have been too many. A browser that has
+/// signed in to the account before has a count of its own; all others share the account's. So strangers can lock each
+/// other out, but not the owner.
+struct Attempts {
+    user_id: Uuid,
+    known_device: Option<String>,
+    locked: bool,
+}
+
+impl Attempts {
+    async fn of(state: &AppState, user_id: Uuid, headers: &HeaderMap) -> AppResult<Self> {
+        if let Some(device) = device_hash(state, headers) {
+            let known: Option<bool> = sqlx::query_scalar(
+                "SELECT COALESCE(locked_until > now(), FALSE) FROM known_devices WHERE user_id = $1 AND token_hash = $2",
+            )
+            .bind(user_id)
+            .bind(&device)
+            .fetch_optional(&state.db)
+            .await?;
+            if let Some(locked) = known {
+                return Ok(Self {
+                    user_id,
+                    known_device: Some(device),
+                    locked,
+                });
+            }
+        }
+        let locked = sqlx::query_scalar(
+            "SELECT COALESCE(locked_until > now(), FALSE) FROM users WHERE id = $1",
+        )
+        .bind(user_id)
+        .fetch_one(&state.db)
+        .await?;
+        Ok(Self {
+            user_id,
+            known_device: None,
+            locked,
+        })
+    }
+
+    async fn failed(&self, state: &AppState) -> AppResult<()> {
+        let (table, which) = match self.known_device {
+            Some(_) => ("known_devices", "user_id = $1 AND token_hash = $4"),
+            None => ("users", "id = $1 AND $4::text IS NULL"),
+        };
+        sqlx::query(&format!(
+            "UPDATE {table} SET failed_logins = failed_logins + 1,
+               locked_until = CASE WHEN failed_logins + 1 >= $2 THEN now() + make_interval(mins => $3::int) ELSE locked_until END
+             WHERE {which}"
+        ))
+        .bind(self.user_id)
+        .bind(MAX_FAILURES)
+        .bind(LOCK_MINUTES as i32)
+        .bind(&self.known_device)
+        .execute(&state.db)
+        .await?;
+        Ok(())
+    }
+
+    /// The owner signed in. A lock strangers have earned stays, or they'd get fresh guesses each time.
+    async fn succeeded(&self, state: &AppState) -> AppResult<()> {
+        sqlx::query(
+            "UPDATE users SET failed_logins = 0, locked_until = NULL
+             WHERE id = $1 AND (locked_until IS NULL OR locked_until <= now())",
+        )
+        .bind(self.user_id)
+        .execute(&state.db)
+        .await?;
+        if self.known_device.is_some() {
+            sqlx::query(
+                "UPDATE known_devices SET failed_logins = 0, locked_until = NULL WHERE user_id = $1 AND token_hash = $2",
+            )
+            .bind(self.user_id)
+            .bind(&self.known_device)
+            .execute(&state.db)
+            .await?;
+        }
+        Ok(())
+    }
 }
 
 /// Checks a password for an already-identified user, honouring and feeding the same lockout as sign-in.
 /// Err(TooManyRequests) while locked; Ok(false) (and a counted failure) for a wrong password.
 pub(crate) async fn check_password_guarded(
     state: &AppState,
+    headers: &HeaderMap,
     user_id: Uuid,
     password: String,
     hash: String,
 ) -> AppResult<bool> {
-    let locked: bool =
-        sqlx::query_scalar("SELECT COALESCE(locked_until > now(), FALSE) FROM users WHERE id = $1")
-            .bind(user_id)
-            .fetch_one(&state.db)
-            .await?;
-    if locked {
+    let attempts = Attempts::of(state, user_id, headers).await?;
+    if attempts.locked {
         return Err(AppError::TooManyRequests);
     }
     if verify_password(password, hash).await {
         Ok(true)
     } else {
-        record_failure(state, user_id).await?;
+        attempts.failed(state).await?;
         Ok(false)
     }
 }
@@ -496,17 +666,15 @@ pub(crate) async fn authenticate(
     req: LoginReq,
 ) -> AppResult<Auth> {
     let email = req.email.trim().to_lowercase();
-    let row: Option<LoginRow> = sqlx::query_as(
-        "SELECT id, password_hash, locked_until, totp_enabled FROM users WHERE email = $1",
-    )
-    .bind(&email)
-    .fetch_optional(&state.db)
-    .await?;
+    let row: Option<LoginRow> =
+        sqlx::query_as("SELECT id, password_hash, totp_enabled FROM users WHERE email = $1")
+            .bind(&email)
+            .fetch_optional(&state.db)
+            .await?;
 
     let Some(LoginRow {
         id: user_id,
         password_hash: hash,
-        locked_until,
         totp_enabled,
     }) = row
     else {
@@ -528,7 +696,8 @@ pub(crate) async fn authenticate(
             ));
         }
     }
-    if locked_until.is_some_and(|t| t > chrono::Utc::now()) {
+    let attempts = Attempts::of(state, user_id, headers).await?;
+    if attempts.locked {
         log_event(state, Some(user_id), &email, "login_locked", headers).await;
         return Err(AppError::TooManyRequests);
     }
@@ -537,7 +706,7 @@ pub(crate) async fn authenticate(
         None => false,
     };
     if !ok {
-        record_failure(state, user_id).await?;
+        attempts.failed(state).await?;
         log_event(state, Some(user_id), &email, "login_failed", headers).await;
         return Err(AppError::Unauthorized);
     }
@@ -548,17 +717,14 @@ pub(crate) async fn authenticate(
         }
         if !crate::twofa::check_code(state, user_id, code).await? {
             // Wrong codes count towards the same lockout as wrong passwords.
-            record_failure(state, user_id).await?;
+            attempts.failed(state).await?;
             log_event(state, Some(user_id), &email, "login_2fa_failed", headers).await;
             return Err(AppError::BadRequest(
                 "that code didn't work. Codes change every 30 seconds, so try the latest one, or use a recovery code".into(),
             ));
         }
     }
-    sqlx::query("UPDATE users SET failed_logins = 0, locked_until = NULL WHERE id = $1")
-        .bind(user_id)
-        .execute(&state.db)
-        .await?;
+    attempts.succeeded(state).await?;
     log_event(state, Some(user_id), &email, "login", headers).await;
     Ok(Auth::User(user_id))
 }
@@ -570,14 +736,18 @@ pub async fn make_dummy_hash() -> String {
         .expect("hash dummy")
 }
 
-async fn logout(State(state): State<AppState>, jar: CookieJar) -> AppResult<CookieJar> {
-    if let Some(c) = jar.get(COOKIE) {
+async fn logout(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    jar: CookieJar,
+) -> AppResult<CookieJar> {
+    if let Some(c) = jar.get(cookie_name(&state, &headers)) {
         sqlx::query("UPDATE sessions SET revoked_at = now() WHERE token_hash = $1")
             .bind(hash_token(c.value()))
             .execute(&state.db)
             .await?;
     }
-    Ok(jar.remove(Cookie::build(COOKIE).path("/").build()))
+    Ok(forget_session(&state, &headers, jar))
 }
 
 pub(crate) async fn load_profile(state: &AppState, id: Uuid) -> AppResult<Profile> {
@@ -789,7 +959,7 @@ async fn change_password(
             .await?;
     if let Some(h) = hash {
         let current = req.current_password.unwrap_or_default();
-        if !check_password_guarded(&state, user.id, current.clone(), h.clone()).await? {
+        if !check_password_guarded(&state, &headers, user.id, current.clone(), h.clone()).await? {
             log_event(
                 &state,
                 Some(user.id),
@@ -814,7 +984,7 @@ async fn change_password(
         .bind(new_hash)
         .execute(&state.db)
         .await?;
-    if let Some(c) = jar.get(COOKIE) {
+    if let Some(c) = jar.get(cookie_name(&state, &headers)) {
         sqlx::query(
             "UPDATE sessions SET revoked_at = now() WHERE user_id = $1 AND token_hash <> $2 AND revoked_at IS NULL",
         )
@@ -823,6 +993,12 @@ async fn change_password(
         .execute(&state.db)
         .await?;
     }
+    // Whoever signed in elsewhere with the old password is a stranger again.
+    sqlx::query("DELETE FROM known_devices WHERE user_id = $1 AND token_hash IS DISTINCT FROM $2")
+        .bind(user.id)
+        .bind(device_hash(&state, &headers))
+        .execute(&state.db)
+        .await?;
     crate::tokens::revoke_all(&state, user.id).await?;
     log_event(&state, Some(user.id), &email, "password_changed", &headers).await;
     Ok(Json(load_profile(&state, user.id).await?))
@@ -865,13 +1041,13 @@ pub async fn bootstrap_admin(state: &AppState) -> AppResult<()> {
                 .execute(&mut *tx)
                 .await?;
             tx.commit().await?;
-            tracing::info!("{email} is now an administrator (ADMIN_EMAIL)");
+            tracing::info!("the ADMIN_EMAIL account is now an administrator");
         }
         return Ok(());
     }
     if password.len() < 8 {
         tracing::warn!(
-            "default admin {email} not created: ADMIN_PASSWORD must be at least 8 characters"
+            "default admin (ADMIN_EMAIL) not created: ADMIN_PASSWORD must be at least 8 characters"
         );
         return Ok(());
     }
@@ -928,7 +1104,7 @@ pub async fn bootstrap_admin(state: &AppState) -> AppResult<()> {
     seed_categories(&mut tx, id).await?;
     tx.commit().await?;
     tracing::info!(
-        "created the default admin {email}; a password change is required at first sign-in"
+        "created the default admin (ADMIN_EMAIL); a password change is required at first sign-in"
     );
     Ok(())
 }
