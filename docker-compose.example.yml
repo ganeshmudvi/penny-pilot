@@ -58,6 +58,9 @@ services:
       rustfs: { condition: service_healthy }
       redis: { condition: service_healthy }
     networks: [private, edge]
+    # Copies to run. They share everything through db, redis and rustfs, so add or remove them freely.
+    deploy: { replicas: 2 }
+    stop_grace_period: 75s              # time to finish what is in hand
     environment:
       # --- Core ---
       DATABASE_URL: postgres://pennypilot:CHANGE_ME_DB_PASSWORD@db:5432/pennypilot   # same password as db above
@@ -110,6 +113,10 @@ services:
       # --- Cache (blank = off) ---
       REDIS_URL: redis://redis:6379     # Redis 7 or newer; needs a version after 0.1.0-alpha.5
 
+      # --- Many copies ---
+      # DB_MAX_CONNECTIONS: "10"        # per copy; all copies together must stay under Postgres's limit (100)
+      # APP_ROLE: all                   # all, api (requests only) or worker (background jobs only)
+
       # --- Optional extras ---
       MARKET_STOCK_API_KEY: ""          # Alpha Vantage key for stock prices
       AI_BASE_URL: ""                   # any OpenAI-compatible endpoint, e.g. http://ollama:11434/v1
@@ -123,9 +130,81 @@ services:
     depends_on:
       api: { condition: service_healthy }
     environment:
-      API_URL: http://api:8080          # where web forwards /api/v1; runtime setting, no rebuild
+      API_URL: http://lb:8080           # where web forwards /api/v1; runtime setting, no rebuild
     networks: [edge]
+    deploy: { replicas: 2 }
+
+  # Shares the work out between the copies of web and api below, and stops sending to one that is down or leaving.
+  # Needs web and api images after 0.1.0-alpha.5.
+  lb:
+    image: haproxy:3.2-alpine
+    restart: unless-stopped
+    depends_on:
+      api: { condition: service_healthy }
+    networks: [edge]
+    configs:
+      - source: haproxy
+        target: /usr/local/etc/haproxy/haproxy.cfg
+    healthcheck:
+      test: ["CMD", "wget", "-qO-", "http://127.0.0.1:8080/balancer-health"]
+      interval: 10s
+      timeout: 3s
+      retries: 3
     ports: ["3000:3000"]
+
+configs:
+  haproxy:
+    content: |
+      # Shares visitors out between the copies of the web app, and the web app's requests between the copies of the API.
+      # New copies are found by themselves: `docker compose up -d --scale api=4` is all it takes.
+      global
+        log stdout format raw local0 notice
+        maxconn 10000
+
+      defaults
+        mode http
+        log global
+        # Whoever is least busy, as requests differ a lot in how long they take.
+        balance leastconn
+        # A copy that can't be reached is skipped and the request goes to another. Only when it never arrived: one that did
+        # may have been acted on, and is for the sender to repeat (see Idempotency-Key in the README).
+        retries 3
+        retry-on conn-failure
+        option redispatch 1
+        timeout connect 2s
+        timeout http-request 15s
+        timeout http-keep-alive 60s
+        timeout client 60s
+        # Longer than the API gives its slowest requests (statements, receipts).
+        timeout server 190s
+        timeout queue 10s
+        default-server check inter 2s fall 2 rise 1 resolvers docker init-addr none
+
+      resolvers docker
+        parse-resolv-conf
+        accepted_payload_size 8192
+        timeout resolve 1s
+        timeout retry 1s
+        hold valid 2s
+
+      frontend web
+        bind :3000
+        option forwardfor
+        default_backend web_copies
+
+      frontend api
+        bind :8080
+        option forwardfor
+        monitor-uri /balancer-health
+        default_backend api_copies
+
+      backend web_copies
+        option httpchk GET /health
+        server-template web 20 web:3000
+
+      backend api_copies
+        option httpchk GET /ready
+        server-template api 20 api:8080
 
 networks:
   private: { internal: true }

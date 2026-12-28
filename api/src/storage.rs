@@ -83,13 +83,14 @@ impl S3 {
             "AWS4-HMAC-SHA256 Credential={}/{scope}, SignedHeaders=host;x-amz-content-sha256;x-amz-date, Signature={sig}",
             self.access
         );
-        http.request(method, format!("{}{path}", self.endpoint))
+        let req = http
+            .request(method, format!("{}{path}", self.endpoint))
             .header("x-amz-date", stamp)
             .header("x-amz-content-sha256", payload)
             .header("Authorization", auth)
             .timeout(std::time::Duration::from_secs(30))
-            .body(body)
-            .send()
+            .body(body);
+        crate::breaker::send("receipt storage", req)
             .await
             .map_err(|e| format!("storage unreachable: {e}"))
     }

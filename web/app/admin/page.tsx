@@ -6,7 +6,7 @@ import { StatsSkeleton } from "@/components/skeletons";
 interface Overview {
   users_total: number; users_active_30d: number; users_new_7d: number; admins: number; disabled: number;
   accounts: number; transactions: number; db_ok: boolean; db_size_bytes: number; uptime_seconds: number;
-  version: string; email_enabled: boolean; providers: string[]; failed_logins_24h: number; last_fx_update: string | null;
+  version: string; email_enabled: boolean; providers: string[]; failed_logins_24h: number; jobs_late: number; jobs_failed_24h: number; last_fx_update: string | null;
 }
 
 function Stat({ label, value, hint }: { label: string; value: React.ReactNode; hint?: string }) {
@@ -22,6 +22,12 @@ function Stat({ label, value, hint }: { label: string; value: React.ReactNode; h
 function uptime(s: number) {
   const d = Math.floor(s / 86400), h = Math.floor((s % 86400) / 3600), m = Math.floor((s % 3600) / 60);
   return d ? `${d}d ${h}h` : h ? `${h}h ${m}m` : `${m}m`;
+}
+
+/** Emails, recurring entries and the like: done away from requests, and tried again when they fail. */
+function jobs(d: Overview) {
+  const parts = [d.jobs_failed_24h && `${d.jobs_failed_24h} failed in 24h`, d.jobs_late && `${d.jobs_late} being retried or late`].filter(Boolean);
+  return parts.length ? parts.join(", ") : "On time";
 }
 
 export default function AdminOverview() {
@@ -47,6 +53,7 @@ export default function AdminOverview() {
         <ul className="divide-y divide-border text-sm">
           <li className="flex justify-between py-2"><span>Database</span><span className={d.db_ok ? "text-income" : "text-expense"}>{d.db_ok ? "Connected" : "Unreachable"}</span></li>
           <li className="flex justify-between py-2"><span>Email (SMTP)</span><span className={d.email_enabled ? "text-income" : "text-muted"}>{d.email_enabled ? "On" : "Off"}</span></li>
+          <li className="flex justify-between gap-4 py-2"><span>Background jobs</span><span className={d.jobs_failed_24h ? "text-right text-expense" : d.jobs_late ? "text-right text-muted" : "text-income"}>{jobs(d)}</span></li>
           <li className="flex justify-between py-2"><span>Sign-in providers</span><span className="text-right text-muted">{d.providers.length ? d.providers.join(", ") : "None"}</span></li>
           <li className="flex justify-between py-2"><span>Exchange rates</span><span className="text-muted">{d.last_fx_update ?? "Never updated"}</span></li>
         </ul>

@@ -169,12 +169,14 @@ async fn fetch_price(
     symbol: &str,
     holding_currency: &str,
 ) -> Result<(String, String), String> {
+    let service = match kind {
+        "mf" => "the fund price service",
+        "crypto" => "the crypto price service",
+        _ => "the stock price service",
+    };
     let get = |url: String| async move {
-        let r = s
-            .http
-            .get(url)
-            .timeout(std::time::Duration::from_secs(10))
-            .send()
+        let req = s.http.get(url).timeout(std::time::Duration::from_secs(10));
+        let r = crate::breaker::send(service, req)
             .await
             .map_err(|_| "The price service didn’t answer. Try again in a bit.".to_string())?;
         if !r.status().is_success() {

@@ -13,7 +13,9 @@ use uuid::Uuid;
 
 use crate::{
     auth::AuthUser,
+    breaker,
     error::{AppError, AppResult},
+    jobs::JobResult,
     AppState,
 };
 
@@ -648,33 +650,44 @@ async fn delete_saved(
     Ok(StatusCode::NO_CONTENT)
 }
 
-/// Emails scheduled reports (weekly: every 7 days, monthly: once a calendar month). Needs SMTP and a verified address.
-pub async fn send_scheduled(state: &AppState) -> AppResult<()> {
-    let Some(mail) = state.config.mail.clone() else {
+/// Reports whose email is due.
+const DUE: &str = "FROM saved_reports r JOIN users u ON u.id = r.user_id
+     WHERE r.schedule <> 'none' AND u.email_verified AND u.disabled_at IS NULL
+       AND ((r.schedule = 'weekly' AND COALESCE(r.last_sent_on, '1970-01-01') <= CURRENT_DATE - 7)
+         OR (r.schedule = 'monthly' AND COALESCE(r.last_sent_on, '1970-01-01') < date_trunc('month', CURRENT_DATE)::date))";
+
+/// Adds a job for every saved report whose email is due.
+pub async fn plan_reports(state: &AppState) -> AppResult<()> {
+    if state.config.mail.is_none() {
+        return Ok(());
+    }
+    sqlx::query(&format!(
+        "INSERT INTO jobs (kind, user_id, payload, dedupe_key)
+         SELECT 'report', r.user_id, jsonb_build_object('report', r.id), 'report:' || r.id {DUE}
+         ON CONFLICT (dedupe_key) WHERE finished_at IS NULL DO NOTHING"
+    ))
+    .execute(&state.db)
+    .await?;
+    Ok(())
+}
+
+/// The job: mails one saved report, if it is still due.
+pub async fn mail_report(state: &AppState, uid: Uuid, report: &str) -> JobResult {
+    let (Some(mail), Ok(id)) = (state.config.mail.clone(), report.parse::<Uuid>()) else {
         return Ok(());
     };
-    let due: Vec<(Uuid, Uuid, String, serde_json::Value, String, String)> = sqlx::query_as(
-        "SELECT r.id, r.user_id, r.name, r.spec, u.email, r.schedule FROM saved_reports r JOIN users u ON u.id = r.user_id
-         WHERE r.schedule <> 'none' AND u.email_verified AND u.disabled_at IS NULL
-           AND ((r.schedule = 'weekly' AND COALESCE(r.last_sent_on, '1970-01-01') <= CURRENT_DATE - 7)
-             OR (r.schedule = 'monthly' AND COALESCE(r.last_sent_on, '1970-01-01') < date_trunc('month', CURRENT_DATE)::date))
-         LIMIT 50",
-    )
-    .fetch_all(&state.db)
+    let due: Option<(String, serde_json::Value, String, String)> = sqlx::query_as(&format!(
+        "SELECT r.name, r.spec, u.email, r.schedule {DUE} AND r.id = $1 AND r.user_id = $2"
+    ))
+    .bind(id)
+    .bind(uid)
+    .fetch_optional(&state.db)
     .await?;
-    for (id, uid, name, spec, email, schedule) in due {
-        let mark_sent = || async {
-            let _ =
-                sqlx::query("UPDATE saved_reports SET last_sent_on = CURRENT_DATE WHERE id = $1")
-                    .bind(id)
-                    .execute(&state.db)
-                    .await;
-        };
-        let Ok(mut spec) = serde_json::from_value::<Spec>(spec) else {
-            // A spec that can't be read will never work: stop retrying it.
-            mark_sent().await;
-            continue;
-        };
+    let Some((name, spec, email, schedule)) = due else {
+        return Ok(());
+    };
+    // One that can't be read will never work: it counts as sent, so it isn't tried again until next time.
+    if let Ok(mut spec) = serde_json::from_value::<Spec>(spec) {
         // A monthly email arrives in the first days of a month, when "this month" is nearly empty:
         // send the month that just finished instead.
         if schedule == "monthly" && spec.range == "this_month" {
@@ -683,21 +696,17 @@ pub async fn send_scheduled(state: &AppState) -> AppResult<()> {
         match run_spec(state, uid, &spec).await {
             Ok(r) => {
                 let body = format!("{}\n\nSent by Penny Pilot. Change or stop this email under Insights, Reports.\n", text_lines(&r, &name).join("\n"));
-                match mail
-                    .send(&email, &format!("Your report: {name}"), body)
-                    .await
-                {
-                    // Only a delivered email counts as sent; a failure is retried on the next run.
-                    Ok(()) => mark_sent().await,
-                    Err(e) => tracing::error!("scheduled report email failed: {e}"),
-                }
+                mail.send_later(&email, &format!("Your report: {name}"), body)
+                    .await?;
             }
-            Err(e) => {
-                tracing::error!("scheduled report failed: {e}");
-                mark_sent().await;
-            }
+            Err(e @ (AppError::Internal(_) | AppError::Busy)) => return Err(e.into()),
+            Err(e) => tracing::error!("scheduled report failed: {e}"),
         }
     }
+    sqlx::query("UPDATE saved_reports SET last_sent_on = CURRENT_DATE WHERE id = $1")
+        .bind(id)
+        .execute(&state.db)
+        .await?;
     Ok(())
 }
 
@@ -862,10 +871,10 @@ async fn ai_ask(
     if let Some(k) = &cfg.api_key {
         req = req.bearer_auth(k);
     }
-    let resp = req.send().await.map_err(|e| {
+    let resp = breaker::send("the AI service", req).await.map_err(|e| {
         tracing::error!("AI request failed: {e}");
         AppError::BadRequest(
-            "The AI service didn't answer. Check that it's running, then try again.".into(),
+            "The AI service isn't answering right now. Try again in a minute.".into(),
         )
     })?;
     if !resp.status().is_success() {

@@ -1,3 +1,5 @@
+import { uuid } from "./id";
+
 export class ApiError extends Error {
   status: number;
   constructor(message: string, status: number) {
@@ -27,6 +29,51 @@ function redirectToLogin(): never {
   throw new ApiError("Please sign in", 401);
 }
 
+/** Keys of changes whose outcome never reached us, by what was sent. */
+const unsettled = new Map<string, { key: string; at: number }>();
+/** After this, the same details again are more likely a second entry than a second try. */
+const SAME_TRY = 10 * 60_000;
+
+const pause = (ms: number) => new Promise((done) => setTimeout(done, ms));
+
+/**
+ * fetch(), sent again when the connection drops or the server is briefly away. Changes carry an Idempotency-Key, so the
+ * API makes them once however often they arrive. If it still fails, pressing Save again with the same details reuses the
+ * key, in case the first one did get through.
+ */
+async function send(path: string, init: RequestInit): Promise<Response> {
+  const url = `/api/v1${path}`;
+  const method = (init.method ?? "GET").toUpperCase();
+  const read = method === "GET" || method === "HEAD";
+  const headers = new Headers(init.headers);
+  // These aren't covered by keys (their answers can hold secrets), so they are only ever sent once.
+  const once = !read && /^\/(?:auth|admin|me)\//.test(path);
+  const what = `${method} ${path} ${init.body instanceof File ? `${init.body.name} ${init.body.size} ${init.body.lastModified}` : String(init.body ?? "")}`;
+  if (!read && !once && !headers.has("Idempotency-Key")) {
+    const before = unsettled.get(what);
+    headers.set("Idempotency-Key", before && Date.now() - before.at < SAME_TRY ? before.key : uuid());
+  }
+  const key = headers.get("Idempotency-Key");
+  const waits = once ? [] : [400, 1200];
+  for (let i = 0; ; i++) {
+    let res: Response | null = null;
+    let error: unknown;
+    try { res = await fetch(url, { credentials: "same-origin", ...init, headers }); } catch (e) { error = e; }
+    const away = !res || [502, 503, 504].includes(res.status);
+    const again = i < waits.length && away && !init.signal?.aborted && navigator.onLine !== false;
+    if (again) {
+      await pause(waits[i]);
+      continue;
+    }
+    // "Still being saved" leaves it as open as no answer at all.
+    const open = away || res?.status === 408 || (res?.status === 409 && (await res.clone().text()).includes('"in_progress"'));
+    if (key && open) unsettled.set(what, { key, at: Date.now() });
+    else unsettled.delete(what);
+    if (!res) throw error;
+    return res;
+  }
+}
+
 /**
  * fetch() against the API with the shared failure handling: network errors become a friendly ApiError and a 401
  * (outside /auth/) sends the user to sign-in. Use it for anything that needs the raw Response (downloads, uploads).
@@ -34,7 +81,7 @@ function redirectToLogin(): never {
 export async function apiFetch(path: string, init: RequestInit = {}): Promise<Response> {
   let res: Response;
   try {
-    res = await fetch(`/api/v1${path}`, { credentials: "same-origin", ...init });
+    res = await send(path, init);
   } catch {
     throw new ApiError(OFFLINE_MSG, 0);
   }

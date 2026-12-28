@@ -5,6 +5,8 @@ info:
   description: |
     JSON API behind the Penny Pilot web app. Authentication is an HttpOnly session cookie (`__Host-sid` over HTTPS, `sid` over plain HTTP).
     Signing in also sets `__Host-dev` (`dev` over plain HTTP), which marks a browser that has signed in before. Keep it: wrong passwords from other devices then can't lock this one out.
+    Any change (POST, PUT, PATCH, DELETE) can carry an `Idempotency-Key` header: 1 to 100 characters, new for each change. If you get no answer, send the same request with the same key again. If it was made the first time, you get that answer back with `Idempotency-Replayed: true` and nothing happens twice. Kept for a day. A key used for something else gets `422`; one still being worked on gets `409`. Ignored for sign-in, password, two-factor and admin requests, whose answers can hold secrets, and for previews, which change nothing.
+    `503` means very busy or shutting down: try again shortly, with the same key.
     A `429` answer from a rate limit has a `Retry-After` header with the seconds to wait.
     State-changing requests must come from the configured web origin (CSRF guard).
     Money is always an integer in minor units (cents, paise, yen) in the account's currency.
@@ -34,6 +36,14 @@ paths:
       summary: Liveness and database check
       responses:
         '200': { description: Healthy }
+  /ready:
+    get:
+      tags: [System]
+      security: []
+      summary: Whether a load balancer should send requests here (leaves the database out of it)
+      responses:
+        '200': { description: Send them }
+        '503': { description: This copy is shutting down }
   /openapi.yaml:
     get:
       tags: [System]
@@ -248,7 +258,7 @@ paths:
         '200': { description: Page of transactions }
     post:
       tags: [Transactions]
-      summary: Create a transaction (transfers create a linked pair). Send an Idempotency-Key header to make retries safe.
+      summary: Create a transaction (transfers create a linked pair)
       parameters:
         - { name: Idempotency-Key, in: header, schema: { type: string } }
       requestBody: { required: true, content: { application/json: { schema: { $ref: '#/components/schemas/NewTransaction' } } } }

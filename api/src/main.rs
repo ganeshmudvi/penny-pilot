@@ -4,6 +4,7 @@ mod adminapp;
 mod alerts;
 mod analytics;
 mod auth;
+mod breaker;
 mod budgets;
 mod cache;
 mod emails;
@@ -11,9 +12,11 @@ mod envelopes;
 mod error;
 mod fx;
 mod guard;
+mod idempotency;
 mod imports;
 mod insights;
 mod investments;
+mod jobs;
 mod mailer;
 mod market;
 mod oauth;
@@ -31,7 +34,13 @@ mod tokens;
 mod twofa;
 mod txns;
 
-use std::{sync::Arc, time::Duration};
+use std::{
+    sync::{
+        atomic::{AtomicBool, Ordering},
+        Arc,
+    },
+    time::Duration,
+};
 
 use axum::{
     extract::{Request, State},
@@ -89,6 +98,8 @@ pub struct AppState {
     pub config: Arc<Config>,
     pub dummy_hash: Arc<String>,
     pub http: reqwest::Client,
+    /// Set when this copy is about to stop.
+    pub leaving: Arc<AtomicBool>,
 }
 
 /// CSRF defence for cookie sessions: browsers always send Origin on cross-site unsafe requests,
@@ -185,15 +196,60 @@ async fn security_headers(req: Request, next: Next) -> Response {
     res
 }
 
-/// Runs one background job in its own task, logging an error or a panic instead of letting it stop the loop.
-async fn run_job<F>(name: &'static str, fut: F)
-where
-    F: std::future::Future<Output = error::AppResult<()>> + Send + 'static,
-{
-    match tokio::spawn(fut).await {
-        Ok(Ok(())) => {}
-        Ok(Err(e)) => tracing::error!("{name} failed: {e:?}"),
-        Err(e) => tracing::error!("{name} panicked: {e}"),
+/// What this copy of the API does. All of it by default; with many copies the background work can have its own.
+#[derive(Clone, Copy, PartialEq)]
+enum Role {
+    All,
+    Api,
+    Worker,
+}
+
+impl Role {
+    fn from_env() -> Self {
+        match std::env::var("APP_ROLE").unwrap_or_default().trim() {
+            "" | "all" => Self::All,
+            "api" => Self::Api,
+            "worker" => Self::Worker,
+            other => panic!("APP_ROLE must be all, api or worker, not {other:?}"),
+        }
+    }
+}
+
+/// For the load balancer: whether to send requests here. Leaves the database out of it. When that is down it is down for
+/// every copy, and taking them all away would only replace a clear message with a worse one.
+async fn ready(State(state): State<AppState>) -> StatusCode {
+    if state.leaving.load(Ordering::Relaxed) {
+        StatusCode::SERVICE_UNAVAILABLE
+    } else {
+        StatusCode::OK
+    }
+}
+
+/// Long enough for a load balancer to notice this copy is leaving.
+const NOTICE: Duration = Duration::from_secs(5);
+/// After that, how long requests and jobs in hand get to finish.
+const FAREWELL: Duration = Duration::from_secs(60);
+
+/// Waits to be told to stop. When it's Docker asking, keeps serving a moment longer while saying "not here" to the load
+/// balancer; when it's someone at a keyboard (Ctrl-C), doesn't make them wait.
+async fn stop_signal(leaving: Arc<AtomicBool>) {
+    #[cfg(unix)]
+    let asked = async {
+        use tokio::signal::unix::{signal, SignalKind};
+        match signal(SignalKind::terminate()) {
+            Ok(mut s) => s.recv().await,
+            Err(_) => std::future::pending().await,
+        }
+    };
+    #[cfg(not(unix))]
+    let asked = std::future::pending::<Option<()>>();
+    tokio::select! {
+        _ = tokio::signal::ctrl_c() => {}
+        _ = asked => {
+            tracing::info!("asked to stop: finishing what is in hand");
+            leaving.store(true, Ordering::Relaxed);
+            tokio::time::sleep(NOTICE).await;
+        }
     }
 }
 
@@ -248,7 +304,19 @@ async fn main() {
     };
 
     let db = PgPoolOptions::new()
-        .max_connections(10)
+        .max_connections(
+            // Per copy: together they must stay under what Postgres allows (100 unless changed).
+            std::env::var("DB_MAX_CONNECTIONS")
+                .ok()
+                .filter(|v| !v.trim().is_empty())
+                .map_or(10, |v| {
+                    v.trim()
+                        .parse()
+                        .expect("DB_MAX_CONNECTIONS must be a number")
+                }),
+        )
+        // Better a quick "busy, try again" than a long queue of requests nobody is waiting for any more.
+        .acquire_timeout(Duration::from_secs(5))
         .connect(&database_url)
         .await
         .expect("connect to database");
@@ -264,8 +332,8 @@ async fn main() {
     tracing::info!("cache: {}", if cache.is_some() { "Redis" } else { "off" });
 
     let state = AppState {
-        db: db.clone(),
-        cache: cache.clone(),
+        db,
+        cache,
         config: Arc::new(config.clone()),
         dummy_hash: Arc::new(auth::make_dummy_hash().await),
         http: reqwest::Client::builder()
@@ -273,13 +341,12 @@ async fn main() {
             .user_agent("penny-pilot")
             .build()
             .expect("http client"),
+        leaving: Arc::default(),
     };
 
-    // Exchange rates: refresh at startup if stale, then once a day.
     if let Err(e) = auth::bootstrap_admin(&state).await {
         tracing::error!("admin bootstrap failed: {e}");
     }
-    fx::spawn_refresher(db.clone(), state.http.clone(), cache.clone());
     if let Some(s3) = &state.config.s3 {
         match s3.ensure_bucket(&state.http).await {
             Ok(()) => tracing::info!("receipt storage: S3 bucket ready"),
@@ -289,57 +356,9 @@ async fn main() {
         tracing::info!("receipt storage: database");
     }
 
-    // Emails new reminders and alerts every couple of minutes (does nothing without SMTP settings).
-    let mail_state = state.clone();
-    tokio::spawn(async move {
-        loop {
-            tokio::time::sleep(Duration::from_secs(120)).await;
-            // Each job runs in its own task so a panic or error in one never stops the others.
-            run_job("email digest", {
-                let s = mail_state.clone();
-                async move { emails::send_pending_digests(&s).await }
-            })
-            .await;
-            run_job("cleanup", {
-                let s = mail_state.clone();
-                async move { tokens::purge(&s).await }
-            })
-            .await;
-            run_job("monthly summary email", {
-                let s = mail_state.clone();
-                async move { summary::send_monthly_emails(&s).await }
-            })
-            .await;
-            run_job("receipt cleanup", {
-                let s = mail_state.clone();
-                async move { receipts::sweep(&s).await }
-            })
-            .await;
-            run_job("scheduled report email", {
-                let s = mail_state.clone();
-                async move { analytics::send_scheduled(&s).await }
-            })
-            .await;
-        }
-    });
-
-    // Background worker: recurring generation + reminders. Runs once at startup (catch-up) then every minute.
-    tokio::spawn(async move {
-        loop {
-            match recurring::run_due(&db, cache.as_deref()).await {
-                Ok(n) if n > 0 => {
-                    tracing::info!("generated {n} recurring occurrences");
-                    alerts::budget_alerts_for_all(&db).await;
-                }
-                Ok(_) => {}
-                Err(e) => tracing::error!("recurring worker failed: {e}"),
-            }
-            if let Err(e) = recurring::run_reminders(&db).await {
-                tracing::error!("reminder worker failed: {e}");
-            }
-            tokio::time::sleep(Duration::from_secs(60)).await;
-        }
-    });
+    let role = Role::from_env();
+    let (stop, stopping) = tokio::sync::watch::channel(false);
+    let worker = (role != Role::Api).then(|| tokio::spawn(jobs::worker(state.clone(), stopping)));
 
     let api = Router::new()
         .merge(auth::routes())
@@ -367,6 +386,10 @@ async fn main() {
         .layer(middleware::from_fn_with_state(state.clone(), cache::layer))
         .layer(middleware::from_fn_with_state(
             state.clone(),
+            idempotency::layer,
+        ))
+        .layer(middleware::from_fn_with_state(
+            state.clone(),
             guard::admin_area,
         ));
 
@@ -390,8 +413,11 @@ async fn main() {
         ])
         .allow_credentials(true);
 
-    let app = Router::new()
+    let checks = Router::new()
         .route("/health", get(health))
+        .route("/ready", get(ready));
+    let app = checks
+        .clone()
         .route("/openapi.yaml", get(openapi_spec))
         .nest("/api/v1", api)
         .layer(middleware::from_fn_with_state(state.clone(), origin_guard))
@@ -402,16 +428,45 @@ async fn main() {
         // For programs that call the API directly. Browsers come through the web app, which compresses for them.
         .layer(CompressionLayer::new())
         .layer(TraceLayer::new_for_http())
-        .with_state(state);
+        .with_state(state.clone());
+    let app = if role == Role::Worker {
+        checks.with_state(state.clone())
+    } else {
+        app
+    };
 
     let listener = tokio::net::TcpListener::bind(&bind).await.expect("bind");
     tracing::info!("listening on {bind}");
-    axum::serve(
+    let (closing, closed) = tokio::sync::oneshot::channel::<()>();
+    let server = axum::serve(
         listener,
         app.into_make_service_with_connect_info::<std::net::SocketAddr>(),
     )
-    .await
-    .expect("server");
+    .with_graceful_shutdown({
+        let leaving = state.leaving.clone();
+        async move {
+            stop_signal(leaving).await;
+            let _ = stop.send(true);
+            let _ = closing.send(());
+        }
+    });
+    let finished = async {
+        server.await.expect("server");
+        if let Some(w) = worker {
+            let _ = w.await;
+        }
+    };
+    let out_of_time = async {
+        // Never, unless it was asked to stop.
+        if closed.await.is_err() {
+            std::future::pending::<()>().await;
+        }
+        tokio::time::sleep(FAREWELL).await;
+    };
+    tokio::select! {
+        _ = finished => tracing::info!("stopped"),
+        _ = out_of_time => tracing::warn!("stopped with work unfinished"),
+    }
 }
 
 #[cfg(test)]

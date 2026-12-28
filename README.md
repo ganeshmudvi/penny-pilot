@@ -58,13 +58,14 @@ cp api/.env.example api/.env
 
 | Service | Role |
 |---------|------|
-| `web` | The Next.js app, published on port 3000. Forwards `/api/v1` to the API at `API_URL` (a runtime setting) |
-| `api` | The Rust API. Runs database migrations on start |
+| `lb` | HAProxy, published on port 3000. Shares visitors out between the copies of `web`, and `web`'s requests between the copies of `api` |
+| `web` | The Next.js app, two copies. Forwards `/api/v1` to the API at `API_URL` (a runtime setting) |
+| `api` | The Rust API, two copies. Runs database migrations on start, and the background jobs |
 | `db` | PostgreSQL 16 |
 | `rustfs` | S3-compatible storage for receipt files |
 | `redis` | Cache for the heavier pages, and the shared rate limits for sign-ins and heavy jobs. Kept in memory only, so there is nothing to back up |
 
-Only `web` is reachable from outside. `db`, `rustfs`, `redis` and `api` share an internal network with no outside access, and `api` and `web` share a second one. To put it on the internet, terminate HTTPS in front of `web` and set `COOKIE_SECURE=true`, `ALLOW_PRIVATE_ORIGINS=false` and `WEB_ORIGIN=https://your.domain` in `.env`.
+Only `lb` is reachable from outside. `db`, `rustfs`, `redis` and `api` share an internal network with no outside access, and `lb`, `web` and `api` share a second one. To put it on the internet, terminate HTTPS in front of `lb` and set `COOKIE_SECURE=true`, `ALLOW_PRIVATE_ORIGINS=false` and `WEB_ORIGIN=https://your.domain` in `.env`.
 
 ## Development
 
@@ -94,13 +95,14 @@ cd web && npm run lint && npx tsc --noEmit && npm run build
 | `web/` | Next.js PWA |
 | `docs/` | Setup guides (sign-in providers) |
 | `docker-compose.yml` | The full stack |
+| `haproxy.cfg` | The load balancer's settings |
 | `docker-compose.dev.yml` | Dev override that publishes the database and storage on localhost |
 
 ## Configuration
 
 Two files, two audiences:
 
-- **Root `.env`**: read by Docker Compose. Holds the three passwords, plus optional `WEB_ORIGIN`, `COOKIE_SECURE`, `ALLOW_PRIVATE_ORIGINS`, `TRUST_PROXY`, `RECEIPTS_STORAGE` and `S3_BUCKET` overrides.
+- **Root `.env`**: read by Docker Compose. Holds the three passwords, plus optional `WEB_ORIGIN`, `COOKIE_SECURE`, `ALLOW_PRIVATE_ORIGINS`, `TRUST_PROXY`, `RECEIPTS_STORAGE` and `S3_BUCKET` overrides, and `API_REPLICAS` and `WEB_REPLICAS`.
 - **`api/.env`**: read by the API. Every variable is documented in `api/.env.example`.
 
 | Setting | What it does |
@@ -115,9 +117,25 @@ Two files, two audiences:
 | `RECEIPTS_STORAGE`, `S3_*`, `RECEIPT_QUOTA_MB` | `s3` (default in Docker) stores receipts in RustFS or any S3-compatible bucket; `db` keeps them in Postgres. Each receipt remembers where it was saved, so you can switch at any time |
 | `REDIS_URL` | Address of a Redis 7+ server, e.g. `redis://redis:6379`. Used as a cache and to share the sign-in and heavy-job rate limits between copies of the API, so set it if you run more than one. Blank turns it off; if Redis goes down, the app keeps working from the database and each copy applies those limits on its own |
 | `TRUST_PROXY` | Set `true` when the API sits behind a proxy that sets `X-Forwarded-For` (Docker Compose does). Otherwise every visitor looks like the proxy and shares one rate limit |
+| `DB_MAX_CONNECTIONS` | Database connections each copy of the API may hold, 10 unless set |
+| `APP_ROLE` | What a copy of the API does: `all` (default), `api` (requests only) or `worker` (background jobs only) |
 | `FX_API_URL` | Override the exchange-rate source (default [Frankfurter](https://frankfurter.dev)) |
 
 Quote values that contain spaces, for example `SMTP_FROM="Penny Pilot <noreply@example.com>"`.
+
+## Scaling
+
+Copies of `web` and `api` keep nothing to themselves: sessions, jobs and records are in Postgres, rate limits and cached pages in Redis, receipts in object storage. So you can run as many as you like:
+
+```bash
+docker compose up -d --scale api=4 --scale web=3
+```
+
+- **Load balancing.** `lb` finds new copies by itself, sends each request to the least busy one, and checks every copy every two seconds. A copy that is asked to stop says so first, then finishes what it has in hand.
+- **Background jobs.** Emails, recurring entries, exchange rates and clean-ups are rows in the `jobs` table. Each is done by one copy, tried up to five times over about 40 minutes, and picked up by another copy within five minutes if the first one dies. Administrators see late and failed ones under Admin, Overview. With many copies, run some with `APP_ROLE=api` and at least one with `APP_ROLE=worker`. Reading a statement stays part of the request, so the file and its password are never written down; each copy reads two at a time.
+- **Circuit breakers.** After five failures in a row, the mail server, receipt storage, AI service, price and exchange rate services and each sign-in provider are left alone for 30 seconds (Redis for five), and people get an answer at once instead of waiting. Emails wait without using up their attempts.
+- **Idempotency keys.** The web app sends an `Idempotency-Key` with every change and repeats the request when the connection drops. The API makes the change once and repeats the answer. API clients can do the same; see `api/openapi.yaml`.
+- **Limits.** Each copy of `api` holds up to `DB_MAX_CONNECTIONS` (10) database connections and Postgres allows 100 in all, so past about nine copies raise Postgres's `max_connections` or lower the setting. Postgres, Redis, RustFS and `lb` still run as one copy each; for more, use managed or clustered versions.
 
 ## Importing statements
 

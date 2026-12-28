@@ -1,7 +1,5 @@
 //! Email verification and emailed reminders (a short digest of new in-app notifications).
 
-use std::collections::BTreeMap;
-
 use axum::{extract::State, routing::post, Json, Router};
 use serde::Deserialize;
 use uuid::Uuid;
@@ -9,36 +7,47 @@ use uuid::Uuid;
 use crate::{
     auth::{self, AuthUser},
     error::{AppError, AppResult},
+    jobs::{self, JobResult},
     AppState,
 };
 
 const VALID_HOURS: i32 = 48;
 
-/// Mails a verification link. Quietly does nothing when email isn't configured or the address is already verified.
+/// Asks for a verification link to be mailed. Quietly does nothing when email isn't configured or the address is already
+/// verified.
 pub(crate) async fn send_verification(state: &AppState, user_id: Uuid) -> AppResult<()> {
-    let Some(mail) = state.config.mail.clone() else {
+    if state.config.mail.is_none() {
         return Ok(());
-    };
-    let row: Option<(String, String, bool)> =
-        sqlx::query_as("SELECT email, display_name, email_verified FROM users WHERE id = $1")
+    }
+    let verified: Option<bool> =
+        sqlx::query_scalar("SELECT email_verified FROM users WHERE id = $1")
             .bind(user_id)
             .fetch_optional(&state.db)
             .await?;
-    let Some((email, name, verified)) = row else {
-        return Ok(());
-    };
-    if verified {
+    if verified != Some(false) {
         return Ok(());
     }
-    let recent: i64 = sqlx::query_scalar(
-        "SELECT count(*) FROM email_verifications WHERE user_id = $1 AND created_at > now() - interval '1 hour'",
-    )
-    .bind(user_id)
-    .fetch_one(&state.db)
-    .await?;
-    if recent >= 3 {
+    if jobs::asked_lately(&state.db, "verify email", user_id).await? >= 3 {
         return Err(AppError::TooManyRequests);
     }
+    jobs::add(&state.db, "verify email", user_id, None).await?;
+    Ok(())
+}
+
+/// The job: makes a link and mails it.
+pub(crate) async fn mail_verification(state: &AppState, user_id: Uuid) -> JobResult {
+    let Some(mail) = state.config.mail.clone() else {
+        return Ok(());
+    };
+    let row: Option<(String, String)> = sqlx::query_as(
+        "SELECT email, display_name FROM users WHERE id = $1 AND NOT email_verified",
+    )
+    .bind(user_id)
+    .fetch_optional(&state.db)
+    .await?;
+    let Some((email, name)) = row else {
+        return Ok(());
+    };
     let token = auth::new_token();
     sqlx::query(
         "INSERT INTO email_verifications (token_hash, user_id, email, expires_at) VALUES ($1,$2,$3, now() + make_interval(hours => $4))",
@@ -56,15 +65,8 @@ pub(crate) async fn send_verification(state: &AppState, user_id: Uuid) -> AppRes
     let body = format!(
         "Hi {name},\n\nConfirm this is your email address so Penny Pilot can send you reminders and password resets:\n{link}\n\nThe link works for {VALID_HOURS} hours. If you didn't create an account, ignore this email.\n"
     );
-    tokio::spawn(async move {
-        if let Err(e) = mail
-            .send(&email, "Confirm your Penny Pilot email", body)
-            .await
-        {
-            tracing::error!("verification email failed: {e}");
-        }
-    });
-    Ok(())
+    mail.send_later(&email, "Confirm your Penny Pilot email", body)
+        .await
 }
 
 #[derive(Deserialize)]
@@ -114,58 +116,61 @@ async fn resend(
     Ok(Json(serde_json::json!({ "ok": true })))
 }
 
-/// One email per person listing their new reminders and alerts. Only verified addresses that haven't opted out.
-pub async fn send_pending_digests(state: &AppState) -> AppResult<()> {
+/// What someone hasn't been emailed about yet. Only verified addresses that haven't opted out.
+const UNSENT: &str = "FROM notifications n JOIN users u ON u.id = n.user_id
+     WHERE n.emailed_at IS NULL AND u.email_verified AND u.email_notifications AND u.disabled_at IS NULL
+       AND n.created_at > now() - interval '2 days'";
+
+/// Adds a job for everyone with new reminders and alerts.
+pub async fn plan_digests(state: &AppState) -> AppResult<()> {
+    if state.config.mail.is_none() {
+        return Ok(());
+    }
+    sqlx::query(&format!(
+        "INSERT INTO jobs (kind, user_id, dedupe_key)
+         SELECT DISTINCT 'digest', n.user_id, 'digest:' || n.user_id {UNSENT}
+         ON CONFLICT (dedupe_key) WHERE finished_at IS NULL DO NOTHING"
+    ))
+    .execute(&state.db)
+    .await?;
+    Ok(())
+}
+
+/// The job: one email listing a person's new reminders and alerts.
+pub async fn mail_digest(state: &AppState, user_id: Uuid) -> JobResult {
     let Some(mail) = state.config.mail.clone() else {
         return Ok(());
     };
-    // Claim first (mark emailed in the same statement that reads them), so an overlapping run can't send a duplicate.
-    let mut rows: Vec<(Uuid, Uuid, String, String, String, chrono::DateTime<chrono::Utc>)> = sqlx::query_as(
-        "UPDATE notifications n SET emailed_at = now() FROM users u
-         WHERE u.id = n.user_id AND n.emailed_at IS NULL AND u.email_verified AND u.email_notifications
-           AND u.disabled_at IS NULL AND n.created_at > now() - interval '2 days'
-         RETURNING n.id, n.user_id, u.email, u.display_name, n.message, n.created_at",
-    )
+    let rows: Vec<(Uuid, String, String, String)> = sqlx::query_as(&format!(
+        "SELECT n.id, n.message, u.email, u.display_name {UNSENT} AND n.user_id = $1 ORDER BY n.created_at"
+    ))
+    .bind(user_id)
     .fetch_all(&state.db)
     .await?;
-    rows.sort_by_key(|r| (r.1, r.5));
-    let rows = rows.into_iter().map(|(a, b, c, d, e, _)| (a, b, c, d, e));
-    let mut by_user: BTreeMap<Uuid, (String, String, Vec<Uuid>, Vec<String>)> = BTreeMap::new();
-    for (id, uid, email, name, msg) in rows {
-        let e = by_user.entry(uid).or_insert((email, name, vec![], vec![]));
-        e.2.push(id);
-        e.3.push(msg);
-    }
-    let base = state.config.public_url.trim_end_matches('/').to_string();
-    for (email, name, ids, msgs) in by_user.into_values() {
-        let list = msgs
-            .iter()
-            .map(|m| format!("  • {m}"))
-            .collect::<Vec<_>>()
-            .join("\n");
-        let body = format!(
-            "Hi {name},\n\n{list}\n\nOpen Penny Pilot: {base}\n\nYou can turn these emails off in Settings.\n"
-        );
-        let subject = if msgs.len() == 1 {
-            msgs[0].clone()
-        } else {
-            format!("{} updates from Penny Pilot", msgs.len())
-        };
-        match mail
-            .send(&email, &subject.chars().take(120).collect::<String>(), body)
-            .await
-        {
-            Ok(()) => {}
-            Err(e) => {
-                tracing::error!("reminder email failed: {e}");
-                // Give them back so the next run tries again (they age out after two days).
-                sqlx::query("UPDATE notifications SET emailed_at = NULL WHERE id = ANY($1)")
-                    .bind(&ids)
-                    .execute(&state.db)
-                    .await?;
-            }
-        }
-    }
+    let Some((_, first, email, name)) = rows.first() else {
+        return Ok(());
+    };
+    let list = rows
+        .iter()
+        .map(|r| format!("  • {}", r.1))
+        .collect::<Vec<_>>()
+        .join("\n");
+    let base = state.config.public_url.trim_end_matches('/');
+    let body = format!(
+        "Hi {name},\n\n{list}\n\nOpen Penny Pilot: {base}\n\nYou can turn these emails off in Settings.\n"
+    );
+    let subject = if rows.len() == 1 {
+        first.clone()
+    } else {
+        format!("{} updates from Penny Pilot", rows.len())
+    };
+    mail.send_later(email, &subject.chars().take(120).collect::<String>(), body)
+        .await?;
+    let ids: Vec<Uuid> = rows.iter().map(|r| r.0).collect();
+    sqlx::query("UPDATE notifications SET emailed_at = now() WHERE id = ANY($1)")
+        .bind(ids)
+        .execute(&state.db)
+        .await?;
     Ok(())
 }
 

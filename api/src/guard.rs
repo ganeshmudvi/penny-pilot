@@ -340,8 +340,11 @@ pub(crate) async fn edge(State(state): State<AppState>, mut req: Request, next: 
         req.headers_mut()
             .insert(HeaderName::from_static(CLIENT_IP_HEADER), v);
     }
-    // The health check is the server asking after itself.
-    let Some(address) = ip.map(limit_key).filter(|_| req.uri().path() != "/health") else {
+    // Health checks are the server asking after itself.
+    let Some(address) = ip
+        .map(limit_key)
+        .filter(|_| !matches!(req.uri().path(), "/health" | "/ready"))
+    else {
         return run(req, next).await;
     };
     let user;
