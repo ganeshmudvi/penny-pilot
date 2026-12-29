@@ -44,7 +44,7 @@ export default function InvestmentsPage() {
                     <div className="min-w-0 flex-1 basis-56">
                       <p className="truncate font-medium">{p.name}<span className="ml-2 rounded-full bg-brand/10 px-2 py-0.5 text-xs text-brand">{KIND_LABEL[p.kind]}</span>{p.status === "ended" && <span className="ml-2 rounded-full bg-surface-2 px-2 py-0.5 text-xs text-muted">{p.kind === "fd" ? "deposited" : "complete"}</span>}</p>
                       <p className="text-xs text-muted">
-                        {p.instalment_minor != null && p.status === "active" && p.kind !== "fd" && <><Money minor={p.instalment_minor} currency={p.currency} /> {p.frequency ? EVERY[p.frequency] : ""}{p.from_account_name ? ` from ${p.from_account_name}` : ""}</>}
+                        {p.instalment_minor != null && p.status === "active" && p.kind !== "fd" && <><Money minor={p.instalment_minor} currency={p.currency} /> {p.frequency ? ((p.interval_n ?? 1) > 1 ? `every ${p.interval_n} ${p.frequency.replace("ly", "s")}` : EVERY[p.frequency]) : ""}{p.from_account_name ? ` from ${p.from_account_name}` : ""}</>}
                         {p.next_instalment_on && <> · next {fmtDate(p.next_instalment_on, { month: "short", day: "numeric", year: "numeric" })}</>}
                         {p.maturity_on && <>{p.status === "active" || p.next_instalment_on ? " · " : ""}matures {fmtDate(p.maturity_on, { month: "short", day: "numeric", year: "numeric" })}</>}
                         {p.kind === "fd" && p.status === "ended" && p.from_account_name && <>from {p.from_account_name}</>}

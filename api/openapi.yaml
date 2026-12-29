@@ -413,7 +413,7 @@ paths:
         '200': { description: Plans and totals }
     post:
       tags: [Investments]
-      summary: Create a plan. This also creates its investment account and, for a repeating plan, the recurring transfer from from_account_id. An FD is a single deposit. Instalments already due post now and match entries you imported
+      summary: Create a plan. This also creates its investment account and, for a repeating plan, the recurring transfer from from_account_id. An FD is a single deposit. Instalments already due post now and match entries you imported. With from_past_payments (made from a suggestion), start_on is the next instalment and only payments already recorded move into the plan; ended=true schedules nothing more
       requestBody: { required: true, content: { application/json: { schema: { type: object } } } }
       responses:
         '200': { description: The plan }
@@ -809,7 +809,7 @@ paths:
   /imports/{id}:
     get:
       tags: [Import]
-      summary: Batch with its staged rows and summary
+      summary: Batch with its staged rows, summary and, before it is committed, what the statement means for the account's opening balance (balance.kind is set, ask, differs or unclear; null when nothing applies) and for the accounts its transfers reach (other_balances)
       parameters: [{ $ref: '#/components/parameters/Id' }]
       responses:
         '200': { description: Batch detail }
@@ -829,7 +829,8 @@ paths:
   /imports/{id}/commit:
     post:
       tags: [Import]
-      summary: Create transactions from every non-skipped row, atomically
+      summary: Create transactions from every non-skipped row, atomically. When balance.kind is ask, opening says whether to use the statement's opening balance or keep what the account holds; without it the opening balance stays as it is. For an account in other_balances without a first entry, included says whether the balance it was given already contains the transfers; without it they are added on top
+      requestBody: { content: { application/json: { schema: { type: object, properties: { opening: { type: string, enum: [statement, keep] }, included: { type: object, additionalProperties: { type: boolean } } } } } } }
       parameters: [{ $ref: '#/components/parameters/Id' }]
       responses:
         '200': { description: Counts added, skipped and uncategorized }
@@ -837,7 +838,7 @@ paths:
   /imports/{id}/undo:
     post:
       tags: [Import]
-      summary: Remove every transaction the batch created
+      summary: Remove every transaction the batch created and put back the opening balance if the import changed it
       parameters: [{ $ref: '#/components/parameters/Id' }]
       responses:
         '200': { description: Number removed }
@@ -1008,7 +1009,7 @@ paths:
   /recurring/suggestions:
     get:
       tags: [Recurring]
-      summary: Repeating charges found in manual transactions (same payee, steady amount and rhythm) that could become recurring items
+      summary: Repeating charges (same account, amount and day) that could become recurring items. Those with lapsed=true missed their last expected charge, may have ended, and come last
       responses:
         '200': { description: Suggestions }
   /recurring/suggestions/dismiss:

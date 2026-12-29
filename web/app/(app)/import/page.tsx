@@ -5,6 +5,7 @@ import { useApi, useMore } from "@/lib/hooks";
 import { fmtDate, formatMoney } from "@/lib/format";
 import { statementOutstanding } from "@/lib/statement";
 import { checkForm } from "@/lib/validate";
+import { OtherBalances, StatementBalance, type OpeningChoice } from "@/components/statement-balance";
 import { LoadedSubscriptionSuggestions } from "@/components/subscription-suggestions";
 import { NewAccountModal } from "@/components/new-account-modal";
 import { useSession } from "@/components/session";
@@ -103,6 +104,10 @@ export default function ImportPage() {
   const [error, setError] = useState<string | null>(null);
   const [busy, setBusy] = useState(false);
   const [dragging, setDragging] = useState(false);
+  const [opening, setOpening] = useState<OpeningChoice | null>(null);
+  const [openingMissing, setOpeningMissing] = useState(false);
+  const [included, setIncluded] = useState<Record<string, boolean>>({});
+  const balanceRef = useRef<HTMLDivElement>(null);
   const [undoing, setUndoing] = useState<{ id: string; name: string } | null>(null);
   const input = useRef<HTMLInputElement>(null);
 
@@ -150,6 +155,7 @@ export default function ImportPage() {
     try {
       const d = await api<ImportDetail>("/imports", { method: "POST", body: { content_b64: file.b64, filename: file.name, account_id: accountId, mapping: m, remember, password: file.password } });
       setDetail(d);
+      setOpening(null); setIncluded({}); setOpeningMissing(false);
       setSelected(new Set());
       setStep("review");
     } catch (e) {
@@ -191,12 +197,19 @@ export default function ImportPage() {
 
   async function commit() {
     if (!detail) return;
+    const asked = detail.other_balances.filter((o) => !o.first_entry_on);
+    if ((detail.balance?.kind === "ask" && !opening) || asked.some((o) => included[o.account_id] === undefined)) {
+      setOpeningMissing(true);
+      // To the first question still open, once its message is on screen.
+      requestAnimationFrame(() => balanceRef.current?.querySelector("[role=alert]")?.scrollIntoView({ block: "center" }));
+      return;
+    }
     setBusy(true);
     try {
       // Add exactly what is on screen: wait for the last choices to be saved, and stop if one wasn't.
       if (!(await saving.current.last)) return;
       setError(null);
-      setResult(await api(`/imports/${detail.batch.id}/commit`, { method: "POST", body: {} }));
+      setResult(await api(`/imports/${detail.batch.id}/commit`, { method: "POST", body: { opening: detail.balance?.kind === "ask" ? opening : undefined, included } }));
       setStep("done");
       refresh();
     } catch (e) {
@@ -227,6 +240,8 @@ export default function ImportPage() {
     setStep("pick"); setShown(100); setOnlyTodo(false); setFile(null); setPreview(null); setStmtOwed(null); setStmtState("idle"); setMapping(null); setDetail(null); setResult(null); setSelected(new Set()); setError(null);
   }
 
+  // Worth finishing even when every row is one you already have.
+  const fixesBalance = detail?.balance?.kind === "ask" || detail?.balance?.kind === "set";
   const cols = preview ? (preview.rows[mapping?.header_row ?? 0] ?? []) : [];
   const rows = detail?.rows ?? [];
   const filtered = onlyTodo ? rows.filter((r) => !r.skip && !r.category_id && !r.transfer_account_id) : rows;
@@ -337,6 +352,12 @@ export default function ImportPage() {
           </div>
           {detail.rejected.length > 0 && <p className="mb-3 rounded-xl bg-warn/10 px-3 py-2 text-sm text-warn">{detail.rejected.length} line{detail.rejected.length > 1 ? "s" : ""} couldn’t be read and were left out. {detail.rejected[0]}</p>}
           {detail.summary.duplicates > 0 && <p className="mb-3 rounded-xl bg-surface-2 px-3 py-2 text-sm text-muted">{detail.summary.duplicates} row{detail.summary.duplicates > 1 ? "s match" : " matches"} transactions you already have, so {detail.summary.duplicates > 1 ? "they’re" : "it’s"} skipped. Untick Skip to bring one in anyway.</p>}
+          <div ref={balanceRef}>
+            {detail.balance && (
+              <StatementBalance check={detail.balance} account={detail.batch.account_name} currency={detail.batch.currency} choice={opening} onChoose={setOpening} missing={openingMissing && !opening} />
+            )}
+            <OtherBalances others={detail.other_balances} currency={detail.batch.currency} included={included} onChoose={(id, yes) => setIncluded((all) => ({ ...all, [id]: yes }))} missing={openingMissing} />
+          </div>
           <Card className="!p-0">
             <div className="flex flex-wrap items-center gap-2 border-b border-border p-3">
               <label className="inline-flex min-h-11 items-center gap-2 text-sm sm:min-h-8"><input type="checkbox" className="size-5" checked={allSelected} onChange={() => setSelected(allSelected ? new Set() : new Set(rows.map((r) => r.id)))} /> {selected.size > 0 ? `${selected.size} selected` : "Select all"}</label>
@@ -405,7 +426,7 @@ export default function ImportPage() {
             {filtered.length === 0 && <p className="p-4 text-center text-sm text-muted">Nothing left to categorize here.</p>}
           </Card>
           <div className="sticky bottom-[calc(4.5rem+env(safe-area-inset-bottom))] mt-3 flex items-center gap-2 rounded-2xl border border-border bg-surface p-3 lg:bottom-4">
-            <Button disabled={busy || detail.summary.to_import === 0} onClick={commit}>{busy ? "Adding…" : `Add ${detail.summary.to_import} transaction${detail.summary.to_import === 1 ? "" : "s"}`}</Button>
+            <Button disabled={busy || (detail.summary.to_import === 0 && !fixesBalance)} onClick={commit}>{busy ? "Adding…" : detail.summary.to_import === 0 && fixesBalance ? "Update balance" : `Add ${detail.summary.to_import} transaction${detail.summary.to_import === 1 ? "" : "s"}`}</Button>
             {detail.summary.uncategorized > 0 && <span className="text-xs text-muted">{detail.summary.uncategorized} will land uncategorized, which skews budgets.</span>}
           </div>
         </>
@@ -483,7 +504,7 @@ export default function ImportPage() {
         open={undoing !== null}
         onClose={() => setUndoing(null)}
         title="Undo this import?"
-        message={<>Every transaction added by “{undoing?.name}” will be removed. Your other transactions stay put.</>}
+        message={<>Every transaction added by “{undoing?.name}” will be removed. Your other transactions stay put. If it changed the account’s opening balance, that goes back too.</>}
         confirmLabel="Undo import"
         danger
         onConfirm={() => undoing && undo(undoing.id)}

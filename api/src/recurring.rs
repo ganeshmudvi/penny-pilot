@@ -239,6 +239,20 @@ async fn adopt_existing_transfer(
     let Some((tid, currency, payee, on)) = found else {
         return Ok(false);
     };
+    let to = (rule.user_id, rule.id, to);
+    expense_to_transfer(conn, to, occ_id, (tid, currency, payee, on), amount).await?;
+    Ok(true)
+}
+
+/// Turns an expense that was really money moved into the "out" half of a transfer to `to` (user, rule, account), adds
+/// the "in" half, and records it as the rule's occurrence.
+async fn expense_to_transfer(
+    conn: &mut PgConnection,
+    (user_id, rule_id, to): (Uuid, Uuid, Uuid),
+    occ_id: Uuid,
+    (tid, currency, payee, on): (Uuid, String, Option<String>, NaiveDate),
+    amount: i64,
+) -> AppResult<()> {
     let pair = Uuid::new_v4();
     sqlx::query(
         "UPDATE transactions SET kind = 'transfer', category_id = NULL, transfer_pair_id = $2, transfer_dir = 'out',
@@ -246,21 +260,21 @@ async fn adopt_existing_transfer(
     )
     .bind(tid)
     .bind(pair)
-    .bind(rule.id)
+    .bind(rule_id)
     .execute(&mut *conn)
     .await?;
     sqlx::query(
         "INSERT INTO transactions (user_id, account_id, kind, amount_minor, currency, occurred_on, payee, transfer_pair_id, transfer_dir, recurring_rule_id)
          VALUES ($1,$2,'transfer',$3,$4,$5,$6,$7,'in',$8)",
     )
-    .bind(rule.user_id)
+    .bind(user_id)
     .bind(to)
     .bind(amount)
     .bind(currency)
     .bind(on)
     .bind(payee)
     .bind(pair)
-    .bind(rule.id)
+    .bind(rule_id)
     .execute(&mut *conn)
     .await?;
     sqlx::query(
@@ -270,7 +284,48 @@ async fn adopt_existing_transfer(
     .bind(tid)
     .execute(&mut *conn)
     .await?;
-    Ok(true)
+    Ok(())
+}
+
+/// Moves the payments behind a suggestion into the plan made from it: every expense of this amount on this account
+/// dated before `before`, one a day. Only payments that exist are used, so a month without one stays without one.
+pub(crate) async fn adopt_past_transfers(
+    conn: &mut PgConnection,
+    (user_id, rule_id, to): (Uuid, Uuid, Uuid),
+    from: Uuid,
+    amount: i64,
+    before: NaiveDate,
+) -> AppResult<usize> {
+    let past: Vec<(Uuid, String, Option<String>, NaiveDate)> = sqlx::query_as(
+        "SELECT t.id, t.currency, t.payee, t.occurred_on FROM transactions t
+         WHERE t.id IN (SELECT DISTINCT ON (x.occurred_on) x.id FROM transactions x
+             WHERE x.user_id = $1 AND x.account_id = $2 AND x.kind = 'expense' AND x.amount_minor = $3
+               AND x.deleted_at IS NULL AND x.recurring_rule_id IS NULL
+               AND x.payee IS NOT NULL AND btrim(x.payee) <> ''
+               AND x.occurred_on < $4 AND x.occurred_on >= CURRENT_DATE - $5::int
+             ORDER BY x.occurred_on, x.created_at)
+         ORDER BY t.occurred_on FOR UPDATE OF t",
+    )
+    .bind(user_id)
+    .bind(from)
+    .bind(amount)
+    .bind(before)
+    .bind(LOOK_BACK_DAYS)
+    .fetch_all(&mut *conn)
+    .await?;
+    let n = past.len();
+    for txn in past {
+        let occ_id: Uuid = sqlx::query_scalar(
+            "INSERT INTO recurring_occurrences (rule_id, user_id, due_on) VALUES ($1,$2,$3) RETURNING id",
+        )
+        .bind(rule_id)
+        .bind(user_id)
+        .bind(txn.3)
+        .fetch_one(&mut *conn)
+        .await?;
+        expense_to_transfer(conn, (user_id, rule_id, to), occ_id, txn, amount).await?;
+    }
+    Ok(n)
 }
 
 /// A charge the user already has (typically imported from a statement) that matches a due occurrence: same account,
@@ -1605,10 +1660,21 @@ pub(crate) struct Suggestion {
     category_id: Option<Uuid>,
     category_name: Option<String>,
     occurrences: usize,
+    first_on: NaiveDate,
     last_on: NaiveDate,
     next_on: NaiveDate,
+    /// A charge was due and never came, so this one may have ended. `next_on` is then only a possible restart date.
+    pub(crate) lapsed: bool,
+    /// sip | rd, when the bank's text says so. It only picks the first choice on the form; the user decides.
+    investment: Option<&'static str>,
     yearly_cost_minor: i64,
 }
+
+/// How far back repeating payments are looked for.
+const LOOK_BACK_DAYS: i32 = 420;
+
+/// How many days late a charge can be before it counts as missed: weekends, holidays and slow card postings.
+const LATE_DAYS: i64 = 7;
 
 /// (frequency, interval, typical days) for a median gap in days, if it looks like a billing rhythm.
 fn rhythm(median_days: i64) -> Option<(&'static str, i32, i64)> {
@@ -1661,6 +1727,24 @@ fn payee_key(p: &str) -> String {
     }
 }
 
+/// What the bank's text says about an investment. "RD" alone isn't enough: it is also how "Road" is shortened.
+fn investment_hint(payee: &str) -> Option<&'static str> {
+    let low = payee.to_lowercase();
+    let has = |w: &str| low.split(|c: char| !c.is_alphabetic()).any(|x| x == w);
+    if low.contains("recurring deposit")
+        || (has("rd")
+            && ["installment", "instalment", "inst", "deposit"]
+                .iter()
+                .any(|w| has(w)))
+    {
+        Some("rd")
+    } else if has("sip") || low.contains("mutual fund") {
+        Some("sip")
+    } else {
+        None
+    }
+}
+
 fn title_case(s: &str) -> String {
     s.split(' ')
         .map(|w| {
@@ -1707,9 +1791,10 @@ fn judge(g: &[Hist], key: String, label: String, today: NaiveDate) -> Option<Sug
     }
     let amt = g[0].amount_minor;
     let last = g.iter().max_by_key(|h| h.occurred_on)?;
-    // The next charge still to come: a missed month is not invented (the statement may simply not be imported yet).
     let anchor = last.occurred_on.day();
     let mut next_on = next_date(freq, interval, anchor, false, last.occurred_on);
+    let lapsed = (today - next_on).num_days() > LATE_DAYS;
+    // The next date still to come.
     let mut guard = 0;
     while next_on <= today && guard < 500 {
         next_on = next_date(freq, interval, anchor, false, next_on);
@@ -1727,10 +1812,22 @@ fn judge(g: &[Hist], key: String, label: String, today: NaiveDate) -> Option<Sug
         category_id: last.category_id,
         category_name: last.category_name.clone(),
         occurrences: days.len(),
+        first_on: days[0],
         last_on: last.occurred_on,
         next_on,
+        lapsed,
+        investment: g.iter().find_map(|h| investment_hint(&h.payee)),
         yearly_cost_minor: (amt as f64 * (365.0 / typical as f64)).round() as i64,
     })
+}
+
+/// Charges still running come first, the costliest at the top; then the ones that may have ended, latest first.
+fn in_order(all: &mut [Suggestion]) {
+    use std::cmp::Reverse;
+    all.sort_by_key(|s| {
+        let ended = s.lapsed.then_some(Reverse(s.last_on));
+        (s.lapsed, ended, Reverse(s.yearly_cost_minor))
+    });
 }
 
 pub(crate) async fn suggestions(
@@ -1743,10 +1840,11 @@ pub(crate) async fn suggestions(
          FROM transactions t JOIN accounts a ON a.id = t.account_id LEFT JOIN categories c ON c.id = t.category_id
          WHERE t.user_id = $1 AND t.kind = 'expense' AND t.deleted_at IS NULL AND t.recurring_rule_id IS NULL
            AND t.payee IS NOT NULL AND btrim(t.payee) <> '' AND NOT a.archived
-           AND t.occurred_on >= CURRENT_DATE - 420
+           AND t.occurred_on >= CURRENT_DATE - $2::int
          ORDER BY t.occurred_on",
     )
     .bind(user.id)
+    .bind(LOOK_BACK_DAYS)
     .fetch_all(&state.db)
     .await?;
     let dismissed: std::collections::HashSet<String> =
@@ -1799,7 +1897,7 @@ pub(crate) async fn suggestions(
             }
         }
     }
-    out.sort_by_key(|s| std::cmp::Reverse(s.yearly_cost_minor));
+    in_order(&mut out);
     out.truncate(20);
     Ok(Json(out))
 }
@@ -1890,6 +1988,43 @@ mod tests {
             hist("2026-11-30", 19900),
         ];
         assert!(judge(&month_end, "k".into(), "x".into(), ds("2026-12-01")).is_some());
+    }
+
+    #[test]
+    fn bank_text_hints_at_an_investment() {
+        assert_eq!(investment_hint("ACH-AXIS SIP-9921"), Some("sip"));
+        assert_eq!(investment_hint("Hdfc Mutual Fund"), Some("sip"));
+        assert_eq!(investment_hint("RD INSTALLMENT 000123"), Some("rd"));
+        assert_eq!(investment_hint("MG RD STORES"), None);
+        assert_eq!(investment_hint("GOSSIP CAFE"), None);
+    }
+
+    #[test]
+    fn a_missed_charge_marks_it_as_maybe_ended_and_puts_it_last() {
+        let pay = |days: &[&str], amt| days.iter().map(|d| hist(d, amt)).collect::<Vec<_>>();
+        let at = |h: &[Hist], today| judge(h, "k".into(), "x".into(), ds(today)).unwrap();
+        let cook = pay(&["2026-06-05", "2026-07-05", "2026-08-05"], 900_000);
+        // Due on 5 September; a few days late is still fine.
+        assert!(!at(&cook, "2026-08-20").lapsed);
+        assert!(!at(&cook, "2026-09-12").lapsed);
+        assert!(at(&cook, "2026-09-13").lapsed);
+        assert_eq!(at(&cook, "2026-12-29").last_on, ds("2026-08-05"));
+        // A yearly charge isn't due for a year.
+        let yearly = pay(&["2025-03-10", "2026-03-10"], 149_900);
+        assert!(!at(&yearly, "2026-12-29").lapsed);
+        assert!(at(&yearly, "2027-04-01").lapsed);
+
+        let today = "2026-12-29";
+        let older = pay(&["2026-04-02", "2026-05-02"], 5_000_000);
+        let small = pay(&["2026-11-20", "2026-12-20"], 19_900);
+        let big = pay(&["2026-11-25", "2026-12-25"], 64_900);
+        let mut all: Vec<_> = [&older, &cook, &small, &big]
+            .map(|h| at(h, today))
+            .into_iter()
+            .collect();
+        in_order(&mut all);
+        let amounts: Vec<i64> = all.iter().map(|s| s.amount_minor).collect();
+        assert_eq!(amounts, [64_900, 19_900, 900_000, 5_000_000]);
     }
 
     #[test]

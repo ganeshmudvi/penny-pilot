@@ -232,7 +232,11 @@ export interface InvestmentsResp { items: InvestmentPlan[]; invested_total_minor
 export interface Suggestion {
   key: string; payee: string; frequency: "weekly" | "monthly" | "yearly"; interval_n: number; amount_minor: number; currency: string;
   account_id: string; account_name: string; category_id: string | null; category_name: string | null;
-  occurrences: number; last_on: string; next_on: string; yearly_cost_minor: number;
+  occurrences: number; first_on: string; last_on: string; next_on: string; yearly_cost_minor: number;
+  /** A charge was due and never came: it may have ended, and next_on is only a possible restart date. */
+  lapsed: boolean;
+  /** What the bank’s text hints at, if anything. */
+  investment: "sip" | "rd" | null;
 }
 export interface Notification { id: string; kind: string; message: string; read_at: string | null; created_at: string }
 
@@ -301,8 +305,19 @@ export interface ImportRow {
   flag: "new" | "duplicate" | "possible_duplicate"; skip: boolean;
   transfer_account_id: string | null; looks_like_transfer: boolean;
 }
+/** What a statement means for its account's opening balance. See balances.rs for when each kind applies. */
+export interface BalanceCheck {
+  kind: "set" | "ask" | "differs" | "unclear"; from: string; to: string; first_entry_on: string | null;
+  opening_now_minor: number; statement_opening_minor: number | null; statement_closing_minor: number | null; keep_opening_minor: number;
+  balance_with_statement_minor: number | null; balance_with_keep_minor: number; balance_at_end_minor: number; gap: boolean;
+  /** How far the account ends up from the statement's closing balance with each answer; null when they agree or it isn't known. */
+  off_with_statement_minor: number | null; off_with_keep_minor: number | null;
+  adds_up: boolean; checked: boolean;
+}
+/** Another account that gets transfers from before its first entry. Without a first entry, the user is asked. */
+export interface OtherBalance { account_id: string; name: string; first_entry_on: string | null; transfers: number; balance_now_minor: number; balance_with_minor: number }
 export interface ImportDetail {
-  batch: ImportBatch; rows: ImportRow[]; rejected: string[];
+  batch: ImportBatch; rows: ImportRow[]; rejected: string[]; balance: BalanceCheck | null; other_balances: OtherBalance[];
   summary: { total: number; to_import: number; skipped: number; duplicates: number; possible_duplicates: number; uncategorized: number; money_in_minor: number; money_out_minor: number };
 }
 

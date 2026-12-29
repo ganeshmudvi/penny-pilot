@@ -1,11 +1,12 @@
 "use client";
 import { useState } from "react";
-import { api, errMsg, type Pending, type Rule, type Suggestion, type UpcomingItem } from "@/lib/api";
+import { api, errMsg, type Pending, type Rule, type UpcomingItem } from "@/lib/api";
 import { useAllLoaded, useApi } from "@/lib/hooks";
 import { fmtDate, minorToInput, minorDigits, parseAmount } from "@/lib/format";
 import { checkForm } from "@/lib/validate";
 import { useSession } from "@/components/session";
 import { AmountInput, Button, Card, CardTitle, ConfirmModal, Empty, ErrorNote, Modal, Money, PageHeader, Segmented, cx } from "@/components/ui";
+import { SubscriptionSuggestions, useSuggestions } from "@/components/subscription-suggestions";
 import { RuleForm } from "@/components/rule-form";
 import { DateField } from "@/components/date-field";
 import { Field, Input } from "@/components/ui";
@@ -26,7 +27,7 @@ export default function RecurringPage() {
   const upcoming = useApi<UpcomingItem[]>(`/recurring/upcoming?days=${days}`);
   const pending = useApi<Pending[]>("/recurring/pending");
   const rules = useApi<Rule[]>("/recurring");
-  const suggestions = useApi<Suggestion[]>("/recurring/suggestions");
+  const suggestions = useSuggestions();
   const [adding, setAdding] = useState(false);
   const [confirming, setConfirming] = useState<Pending | null>(null);
   const [editingRule, setEditingRule] = useState<Rule | null>(null);
@@ -44,7 +45,6 @@ export default function RecurringPage() {
   /** For one-tap actions: the list changes at once, and changes back with a message if the server refuses. */
   const quick = (name: string | null, change: Promise<void>) => { change.catch((e) => notify(`${name || "That item"} wasn’t changed. ${errMsg(e, "Try again in a moment.")}`)); };
   const settle = (p: Pending, path: string) => quick(p.payee ?? p.category_name, pending.optimistic((all) => all.filter((x) => x.id !== p.id), () => api(`/recurring/occurrences/${p.id}/${path}`, { method: "POST", body: {} })));
-  const dropSuggestion = (s: Suggestion, request: () => Promise<unknown>) => quick(s.payee, suggestions.optimistic((all) => all.filter((x) => x.key !== s.key), request));
   const setStatus = (r: Rule, status: "active" | "paused") => quick(r.service_name ?? r.payee ?? r.category_name, rules.optimistic((all) => all.map((x) => (x.id === r.id ? { ...x, status } : x)), () => api(`/recurring/${r.id}`, { method: "PATCH", body: { status } })));
   const ready = useAllLoaded(pending, suggestions, upcoming, rules);
 
@@ -93,29 +93,7 @@ export default function RecurringPage() {
           </Card>
         )}
 
-        {suggestions.data && suggestions.data.length > 0 && (
-          <Card>
-            <CardTitle>Looks recurring</CardTitle>
-            <p className="mb-2 text-sm text-muted">These charges keep showing up at a steady rhythm. Turn them into a recurring item so they’re planned for.</p>
-            <ul className="divide-y divide-border">
-              {suggestions.data.map((s) => (
-                <li key={s.key} className="flex flex-wrap items-center gap-3 py-3">
-                  <div className="min-w-0 flex-1">
-                    <p className="truncate font-medium">{s.payee}</p>
-                    <p className="text-xs text-muted">
-                      {s.interval_n === 1 ? ({ weekly: "Weekly", monthly: "Monthly", yearly: "Yearly" }[s.frequency] ?? every(s.frequency, 1)) : every(s.frequency, s.interval_n)} · seen {s.occurrences} times · next around {fmtDate(s.next_on)}
-                    </p>
-                  </div>
-                  <Money minor={s.amount_minor} currency={s.currency} sign="expense" className="font-semibold" />
-                  <div className="flex gap-2">
-                    <Button variant="soft" onClick={() => dropSuggestion(s, () => api("/recurring", { method: "POST", body: { kind: "expense", amount_minor: s.amount_minor, account_id: s.account_id, category_id: s.category_id, payee: s.payee, frequency: s.frequency, interval_n: s.interval_n, start_on: s.next_on, mode: "confirm" } }))}>Make recurring</Button>
-                    <Button variant="ghost" onClick={() => dropSuggestion(s, () => api("/recurring/suggestions/dismiss", { method: "POST", body: { key: s.key } }))}>Not this</Button>
-                  </div>
-                </li>
-              ))}
-            </ul>
-          </Card>
-        )}
+        <SubscriptionSuggestions source={suggestions} title="Looks recurring" usual="regular" className="" />
 
         <Card>
           <CardTitle action={<div className="w-44"><Segmented label="Horizon" value={days} onChange={setDays} options={[{ value: "7", label: "7d" }, { value: "30", label: "30d" }, { value: "90", label: "90d" }]} /></div>}>

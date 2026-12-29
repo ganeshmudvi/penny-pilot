@@ -6,6 +6,7 @@ mod analytics;
 #[cfg(test)]
 mod apitests;
 mod auth;
+mod balances;
 mod breaker;
 mod budgets;
 mod cache;

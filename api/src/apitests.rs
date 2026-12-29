@@ -12,7 +12,7 @@ use axum::{
     Router,
 };
 use base64::{engine::general_purpose::STANDARD, Engine};
-use chrono::{Days, Utc};
+use chrono::{Datelike, Days, Months, Utc};
 use serde_json::{json, Value};
 use sqlx::{
     postgres::{PgConnectOptions, PgPoolOptions},
@@ -737,6 +737,236 @@ fn deleting_an_account_leaves_nothing_behind() {
 }
 
 #[test]
+fn a_suggestion_becomes_an_investment_from_the_payments_that_really_happened() {
+    with_app(|app| async move {
+        let mut p = app.person().await;
+        let bank = p.account("bank", 10_000_000).await;
+        let today = (Utc::now() + chrono::Duration::minutes(330)).date_naive();
+        // The 10th of this month or the last one, whichever has been, and months counted back from it.
+        let ten = today.with_day(10).unwrap();
+        let ten = if ten > today {
+            ten - Months::new(1)
+        } else {
+            ten
+        };
+        let back = |n: u32| (ten - Months::new(n)).to_string();
+        // A running SIP with one month missing, and an RD that stopped five months ago.
+        for (amount, text, months) in [
+            (500_000, "AXIS SIP 88", vec![5, 4, 3, 1, 0]),
+            (200_000, "RD INSTALLMENT 7", vec![8, 7, 6]),
+        ] {
+            for m in months {
+                p.entry(json!({ "kind": "expense", "amount_minor": amount, "account_id": bank, "occurred_on": back(m), "payee": text })).await;
+            }
+        }
+        let before = p.balance(&bank).await;
+        let all = p.get("/recurring/suggestions").await;
+        let (sip, rd) = (all[0].clone(), all[1].clone());
+        assert_eq!(
+            (&sip["investment"], &sip["lapsed"]),
+            (&json!("sip"), &json!(false))
+        );
+        assert_eq!(
+            (&rd["investment"], &rd["lapsed"]),
+            (&json!("rd"), &json!(true))
+        );
+        assert_eq!(rd["first_on"], json!(back(8)));
+
+        let plan = |s: &Value, ended: bool| {
+            json!({ "kind": s["investment"], "name": "Plan", "from_account_id": bank, "amount_minor": s["amount_minor"],
+                "frequency": s["frequency"], "interval_n": s["interval_n"], "start_on": s["next_on"],
+                "from_past_payments": true, "ended": ended, "already_invested_minor": 100 })
+        };
+        let a = p
+            .ask("POST", "/investments", plan(&sip, false))
+            .await
+            .is(200);
+        assert_eq!(a["invested_minor"], 5 * 500_000 + 100);
+        assert_eq!(
+            (&a["status"], &a["next_instalment_on"]),
+            (&json!("active"), &sip["next_on"])
+        );
+        let b = p.ask("POST", "/investments", plan(&rd, true)).await.is(200);
+        assert_eq!(b["invested_minor"], 3 * 200_000 + 100);
+        assert_eq!(
+            (&b["status"], &b["next_instalment_on"]),
+            (&json!("ended"), &Value::Null)
+        );
+
+        // Moved, not repeated: the bank balance is the same and nothing counts as spending any more.
+        assert_eq!(p.balance(&bank).await, before);
+        let spent = p.get("/transactions?kind=expense").await;
+        assert_eq!(spent["items"], json!([]));
+        assert_eq!(p.get("/recurring/suggestions").await, json!([]));
+        // Sent twice, or for payments that have gone: refused, and no empty plan is left behind.
+        p.ask("POST", "/investments", plan(&rd, true)).await.is(400);
+        assert_eq!(
+            p.get("/investments").await["items"]
+                .as_array()
+                .unwrap()
+                .len(),
+            2
+        );
+        assert_eq!(p.get("/accounts").await.as_array().unwrap().len(), 3);
+    });
+}
+
+#[test]
+fn people_already_here_get_the_salaries_categories_once() {
+    with_app(|app| async move {
+        let mut p = app.person().await;
+        let staff = |all: &Value| {
+            let all = all.as_array().unwrap().clone();
+            let top = all.iter().find(|c| c["name"] == "Salaries").unwrap();
+            assert_eq!(top["kind"], "expense");
+            let under = all.iter().filter(|c| c["parent_id"] == top["id"]);
+            under
+                .map(|c| c["name"].as_str().unwrap().to_string())
+                .collect::<Vec<_>>()
+        };
+        let new = staff(&p.get("/categories").await);
+        assert_eq!(new.len(), 9);
+        let update = include_str!("../migrations/0012_salaries_categories.sql");
+
+        // Someone from before, who had made a "maid" of their own.
+        sqlx::query("DELETE FROM categories WHERE name = 'Salaries'")
+            .execute(&app.state.db)
+            .await
+            .unwrap();
+        p.ask(
+            "POST",
+            "/categories",
+            json!({ "name": "maid", "kind": "expense" }),
+        )
+        .await
+        .is(200);
+        let mut db = app.state.db.acquire().await.unwrap();
+        for _ in 0..2 {
+            db.execute(update).await.unwrap();
+        }
+        let all: Vec<String> = sqlx::query_scalar(
+            "SELECT name FROM categories WHERE lower(name) IN ('salaries', 'maid')",
+        )
+        .fetch_all(&app.state.db)
+        .await
+        .unwrap();
+        assert_eq!(all.len(), 2, "{all:?}");
+        let mut now = staff(&p.get("/categories").await);
+        now.push("Maid".into());
+        now.sort();
+        // The same list as a new account's.
+        assert_eq!(now, new);
+    });
+}
+
+#[test]
+fn a_statements_opening_balance_is_used_asked_about_or_left_alone() {
+    with_app(|app| async move {
+        let mut p = app.person().await;
+        let file = |text: &str| {
+            use base64::Engine;
+            base64::engine::general_purpose::STANDARD.encode(text)
+        };
+        let send = |account: &str, text: &str| {
+            json!({ "content_b64": file(text), "filename": "s.csv", "account_id": account, "remember": false,
+                "mapping": { "header_row": 0, "date_col": 0, "description_col": 1, "amount_col": 2, "debit_col": null, "credit_col": null,
+                    "reference_col": null, "date_format": "dmy", "decimal": ".", "invert": false } })
+        };
+        let table = "Date,Description,Amount\n";
+        let half1 = "05/01/2026,Shop,-1000.00\n10/02/2026,Pay,4000.00\n";
+        let half2 = "05/06/2026,Shop two,-500.00\n10/07/2026,Pay two,1500.00\n";
+        let summary = |o: &str, c: &str| {
+            format!("STATEMENT SUMMARY :-\nOpening Balance,Dr Count,Cr Count,Debits,Credits,Closing Bal\n{o},2,2,1500.00,5500.00,{c}\n")
+        };
+        let year = format!(
+            "{table}{half1}{half2}{}",
+            summary("\"5,000.00\"", "\"9,000.00\"")
+        );
+
+        // A new account with nothing filled in simply takes it, and undoing gives it back.
+        let new = p.account("bank", 0).await;
+        let d = p.ask("POST", "/imports", send(&new, &year)).await.is(201);
+        assert_eq!(d["balance"]["kind"], "set");
+        let first = format!("/imports/{}", d["batch"]["id"].as_str().unwrap());
+        p.ask("POST", &format!("{first}/commit"), json!({}))
+            .await
+            .is(200);
+        assert_eq!(p.balance(&new).await, 900_000);
+        // The same statement again has nothing left to ask.
+        let again = p.ask("POST", "/imports", send(&new, &year)).await.is(201);
+        assert_eq!(again["balance"], Value::Null);
+        p.ask("POST", &format!("{first}/undo"), json!({}))
+            .await
+            .is(200);
+        assert_eq!(p.balance(&new).await, 0);
+
+        // 10,000 on 1 June and entries since. The year's statement says it was 8,000.
+        let june = format!("{table}{half2}");
+        for (answer, balance) in [("statement", 900_000), ("keep", 1_100_000)] {
+            let old = p.account("bank", 1_000_000).await;
+            let d = p.ask("POST", "/imports", send(&old, &june)).await.is(201);
+            assert_eq!(
+                d["balance"],
+                Value::Null,
+                "nothing is known, so nothing is asked"
+            );
+            let path = format!("/imports/{}/commit", d["batch"]["id"].as_str().unwrap());
+            p.ask("POST", &path, json!({})).await.is(200);
+            assert_eq!(p.balance(&old).await, 1_100_000);
+
+            let d = p.ask("POST", "/imports", send(&old, &year)).await.is(201);
+            let b = &d["balance"];
+            assert_eq!((&b["kind"], &b["gap"]), (&json!("ask"), &json!(false)));
+            assert_eq!(d["summary"]["to_import"], 2);
+            assert_eq!(b[format!("balance_with_{answer}_minor")], balance);
+            let path = format!("/imports/{}", d["batch"]["id"].as_str().unwrap());
+            p.ask(
+                "POST",
+                &format!("{path}/commit"),
+                json!({ "opening": answer }),
+            )
+            .await
+            .is(200);
+            assert_eq!(p.balance(&old).await, balance);
+            // The answer is remembered: the same statement again says at most that the two disagree.
+            let again = p.ask("POST", "/imports", send(&old, &year)).await.is(201);
+            let kind = &again["balance"]["kind"];
+            assert_eq!(
+                kind,
+                &if answer == "keep" {
+                    json!("differs")
+                } else {
+                    Value::Null
+                }
+            );
+            p.ask("POST", &format!("{path}/undo"), json!({}))
+                .await
+                .is(200);
+            assert_eq!(p.balance(&old).await, 1_100_000);
+        }
+
+        // A later statement never asks, whatever it opened with. A running balance beside the rows works as well.
+        let later = p.account("bank", 100_000).await;
+        p.entry(json!({ "kind": "expense", "amount_minor": 100, "account_id": later, "occurred_on": "2025-12-01" })).await;
+        let running = "Date,Description,Amount,Closing Balance\n05/01/2026,Shop,-1.00,998.00\n06/01/2026,Shop,-2.00,996.00\n";
+        let d = p
+            .ask("POST", "/imports", send(&later, running))
+            .await
+            .is(201);
+        assert_eq!(d["balance"], Value::Null);
+        let d = p
+            .ask(
+                "POST",
+                "/imports",
+                send(&later, &running.replace("99", "88")),
+            )
+            .await
+            .is(201);
+        assert_eq!(d["balance"]["kind"], "differs");
+    });
+}
+
+#[test]
 fn a_locked_row_is_a_busy_answer_and_not_a_long_wait() {
     with_app(|app| async move {
         let mut p = app.person().await;
@@ -881,4 +1111,67 @@ fn new_migrations_leave_the_last_version_working() {
             );
         }
     }
+}
+
+#[test]
+fn transfers_in_a_statement_leave_the_other_accounts_balance_right() {
+    with_app(|app| async move {
+        let mut p = app.person().await;
+        let bank = p.account("bank", 0).await;
+        // Savings held 50,000 before its first entry in June. The wallet was given 2,000 and has no entries. The card
+        // was never given a balance.
+        let savings = p.account("savings", 5_000_000).await;
+        let wallet = p.account("wallet", 200_000).await;
+        let card = p.account("credit_card", 0).await;
+        p.entry(json!({ "kind": "income", "amount_minor": 100_000, "account_id": savings, "occurred_on": "2026-06-01" })).await;
+        let text = "Date,Description,Amount\n05/01/2026,To savings,-1000.00\n06/01/2026,To wallet,-300.00\n07/01/2026,To card,-70.00\n05/07/2026,To savings again,-20.00\n";
+        use base64::Engine;
+        let body = json!({ "content_b64": base64::engine::general_purpose::STANDARD.encode(text), "filename": "s.csv",
+            "account_id": bank, "remember": false,
+            "mapping": { "header_row": 0, "date_col": 0, "description_col": 1, "amount_col": 2, "debit_col": null, "credit_col": null,
+                "reference_col": null, "date_format": "dmy", "decimal": ".", "invert": false } });
+        for (included, wallet_holds) in [(true, 200_000), (false, 230_000)] {
+            let d = p.ask("POST", "/imports", body.clone()).await.is(201);
+            assert_eq!(d["other_balances"], json!([]), "nothing is a transfer yet");
+            let path = format!("/imports/{}", d["batch"]["id"].as_str().unwrap());
+            let mut d = d;
+            for (n, to) in [&savings, &wallet, &card, &savings].into_iter().enumerate() {
+                let row = d["rows"][n]["id"].clone();
+                d = p
+                    .ask(
+                        "PATCH",
+                        &path,
+                        json!({ "ids": [row], "transfer_account_id": to }),
+                    )
+                    .await
+                    .is(200);
+            }
+            let o = d["other_balances"].as_array().unwrap();
+            assert_eq!(o.len(), 2, "{o:?}");
+            let of = |id: &str| o.iter().find(|x| x["account_id"] == id).unwrap();
+            assert_eq!(of(&savings)["first_entry_on"], "2026-06-01");
+            assert_eq!(of(&savings)["transfers"], 1);
+            assert_eq!(of(&wallet)["first_entry_on"], Value::Null);
+            assert_eq!(of(&wallet)["balance_with_minor"], 230_000);
+            let mut answers = json!({});
+            answers[&wallet] = json!(included);
+            p.ask(
+                "POST",
+                &format!("{path}/commit"),
+                json!({ "included": answers }),
+            )
+            .await
+            .is(200);
+            // January's was already part of the 50,000, July's was not.
+            assert_eq!(p.balance(&savings).await, 5_102_000);
+            assert_eq!(p.balance(&wallet).await, wallet_holds);
+            assert_eq!(p.balance(&card).await, 7_000);
+            p.ask("POST", &format!("{path}/undo"), json!({}))
+                .await
+                .is(200);
+            assert_eq!(p.balance(&savings).await, 5_100_000);
+            assert_eq!(p.balance(&wallet).await, 200_000);
+            assert_eq!(p.balance(&card).await, 0);
+        }
+    });
 }
