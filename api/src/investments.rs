@@ -16,7 +16,7 @@ use crate::{
     accounts::SIGNED_AMOUNT,
     auth::AuthUser,
     error::{AppError, AppResult},
-    recurring::{insert_rule, run_due, NewRule},
+    recurring::{adopt_past_transfers, insert_rule, run_due, NewRule},
     AppState,
 };
 
@@ -119,6 +119,15 @@ struct NewPlan {
     notes: Option<String>,
     /// Already put in before the first instalment tracked here.
     already_invested_minor: Option<i64>,
+    /// Every this many months, weeks or years (1 if left out).
+    interval_n: Option<i32>,
+    /// Made from a suggestion: `start_on` is the next instalment, and the payments already recorded for this amount on
+    /// this account move into the plan. Unlike a start date in the past, this never adds a payment nobody made.
+    #[serde(default)]
+    from_past_payments: bool,
+    /// With `from_past_payments`: it has stopped, so keep what was put in and schedule nothing.
+    #[serde(default)]
+    ended: bool,
 }
 
 fn clean_name(s: &str) -> AppResult<String> {
@@ -168,6 +177,17 @@ async fn create(
             "an investment plan repeats weekly, monthly or yearly".into(),
         ));
     }
+    if req.from_past_payments && (req.kind == "fd" || req.end_on.is_some()) {
+        return Err(AppError::BadRequest(
+            "payments that repeat can be saved as a SIP, an RD or another plan, not as an FD"
+                .into(),
+        ));
+    }
+    if req.ended && !req.from_past_payments {
+        return Err(AppError::BadRequest(
+            "a plan can only be added as ended from payments you already have".into(),
+        ));
+    }
     if req.end_on.is_some_and(|e| e < req.start_on) {
         return Err(AppError::BadRequest(
             "the last instalment can't be before the first".into(),
@@ -208,7 +228,11 @@ async fn create(
         } else {
             frequency.into()
         },
-        interval_n: Some(1),
+        interval_n: Some(if one_time {
+            1
+        } else {
+            req.interval_n.unwrap_or(1)
+        }),
         day_of_month: None,
         last_day_of_month: false,
         start_on: req.start_on,
@@ -241,9 +265,55 @@ async fn create(
     .bind(req.maturity_on)
     .fetch_one(&state.db)
     .await?;
+    if req.from_past_payments {
+        if let Err(e) = move_past(&state, user.id, &req, rule_id, account_id).await {
+            // As above: a plan without its payments is not what was asked for. The plan goes with its account.
+            let _ = sqlx::query("DELETE FROM recurring_rules WHERE id = $1")
+                .bind(rule_id)
+                .execute(&state.db)
+                .await;
+            let _ = sqlx::query("DELETE FROM accounts WHERE id = $1")
+                .bind(account_id)
+                .execute(&state.db)
+                .await;
+            return Err(e);
+        }
+    }
     // Instalments already due (a plan that started earlier) post now, matching entries you imported.
     run_due(&state.db, state.cache.as_deref()).await?;
     Ok(Json(load(&state, user.id, plan_id).await?))
+}
+
+/// Moves a suggestion's payments into the new plan, and ends it if it has stopped.
+async fn move_past(
+    state: &AppState,
+    uid: Uuid,
+    req: &NewPlan,
+    rule_id: Uuid,
+    account_id: Uuid,
+) -> AppResult<()> {
+    let mut tx = state.db.begin().await?;
+    let moved = adopt_past_transfers(
+        &mut tx,
+        (uid, rule_id, account_id),
+        req.from_account_id,
+        req.amount_minor,
+        req.start_on,
+    )
+    .await?;
+    if moved == 0 {
+        return Err(AppError::BadRequest(
+            "those payments aren't there any more, so refresh the page and try again".into(),
+        ));
+    }
+    if req.ended {
+        sqlx::query("UPDATE recurring_rules SET status = 'ended' WHERE id = $1")
+            .bind(rule_id)
+            .execute(&mut *tx)
+            .await?;
+    }
+    tx.commit().await?;
+    Ok(())
 }
 
 async fn load(state: &AppState, uid: Uuid, id: Uuid) -> AppResult<PlanOut> {

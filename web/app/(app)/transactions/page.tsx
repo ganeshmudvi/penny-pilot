@@ -11,6 +11,10 @@ import { TxnRow } from "@/components/txn-row";
 import { TxnForm } from "@/components/txn-form";
 import { CardListSkeleton, ListSkeleton } from "@/components/skeletons";
 
+const PAGE = 50;
+/** The most rows the API returns at once. */
+const MAX_PAGE = 200;
+
 interface Filters { q: string; account_id: string; category_id: string; kind: string; from: string; to: string; tag: string }
 const EMPTY: Filters = { q: "", account_id: "", category_id: "", kind: "", from: "", to: "", tag: "" };
 
@@ -52,7 +56,7 @@ function Transactions() {
   const query = useMemo(() => {
     const p = new URLSearchParams();
     Object.entries(debounced).forEach(([k, v]) => v && p.set(k, v));
-    p.set("limit", "50");
+    p.set("limit", String(PAGE));
     return p;
   }, [debounced]);
 
@@ -67,10 +71,14 @@ function Transactions() {
   // Only the newest request may write to state, so a slow response for an old filter can't overwrite a newer list.
   const seq = useRef(0);
   const lastKey = useRef("");
+  const shown = useRef(0);
+  useEffect(() => { shown.current = items.length; }, [items]);
   const load = useCallback(
     async (more: boolean, cur: string | null) => {
       const mine = ++seq.current;
       const key = query.toString();
+      // After an edit, load as many rows as were on screen, so "Load more" pages (and your place in them) aren't lost.
+      const want = !more && lastKey.current === key ? shown.current : 0;
       if (!more && lastKey.current !== key) {
         // A different query: drop the old rows and cursor straight away rather than showing them under new filters.
         setItems([]);
@@ -81,7 +89,15 @@ function Transactions() {
       try {
         const p = new URLSearchParams(query);
         if (more && cur) p.set("cursor", cur);
+        if (want > PAGE) p.set("limit", String(Math.min(want, MAX_PAGE)));
         const res = await api<TxnList>(`/transactions?${p}`);
+        while (mine === seq.current && res.next_cursor && res.items.length < want) {
+          p.set("cursor", res.next_cursor);
+          p.set("limit", String(Math.min(want - res.items.length, MAX_PAGE)));
+          const next = await api<TxnList>(`/transactions?${p}`);
+          res.items = [...res.items, ...next.items];
+          res.next_cursor = next.next_cursor;
+        }
         if (mine !== seq.current) return;
         setItems((prev) => (more ? [...prev, ...res.items] : res.items));
         setCursor(res.next_cursor);

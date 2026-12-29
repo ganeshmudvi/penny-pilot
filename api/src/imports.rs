@@ -2,6 +2,8 @@
 //! Nothing reaches `transactions` until the user commits a reviewed batch, and a committed batch can be undone.
 //! Uploaded files are parsed in memory and never stored; only the staged rows are kept.
 
+use std::collections::HashMap;
+
 use axum::{
     extract::{DefaultBodyLimit, Path, Query, State},
     http::StatusCode,
@@ -17,6 +19,7 @@ use uuid::Uuid;
 
 use crate::{
     auth::AuthUser,
+    balances::{self, Ends},
     error::{AppError, AppResult},
     AppState,
 };
@@ -627,6 +630,8 @@ struct Parsed {
     amount: i64,
     description: String,
     reference: Option<String>,
+    /// The running balance printed beside it, if the file has one.
+    balance: Option<i64>,
 }
 
 struct ParseOutcome {
@@ -672,6 +677,12 @@ fn apply_mapping(rows: &[Vec<String>], m: &Mapping, digits: u32) -> AppResult<Pa
         rows: vec![],
         rejected: vec![],
     };
+    let balance_col = rows.get(m.header_row).and_then(|h| {
+        h.iter().position(|c| {
+            let c = c.to_lowercase();
+            contains_word(&c, "balance") || contains_word(&c, "bal")
+        })
+    });
     for (i, r) in rows.iter().enumerate().skip(m.header_row + 1) {
         let line = i + 1;
         let get = |c: usize| r.get(c).map(|s| s.as_str()).unwrap_or("");
@@ -744,7 +755,12 @@ fn apply_mapping(rows: &[Vec<String>], m: &Mapping, digits: u32) -> AppResult<Pa
             .map(get)
             .filter(|s| !s.is_empty())
             .map(|s| s.to_string());
+        let balance = balance_col.and_then(|c| match get(c) {
+            "" => None,
+            v => parse_amount(v, &m.decimal, digits),
+        });
         out.rows.push(Parsed {
+            balance,
             date,
             amount,
             description,
@@ -752,6 +768,18 @@ fn apply_mapping(rows: &[Vec<String>], m: &Mapping, digits: u32) -> AppResult<Pa
         });
     }
     Ok(out)
+}
+
+/// What the account held before the first row and after the last: from the running balance beside the rows when it is
+/// complete, otherwise from the statement's summary.
+fn statement_balances(rows: &[Parsed], ends: &Ends, digits: u32) -> (Option<i64>, Option<i64>) {
+    let running: Option<Vec<(i64, i64)>> =
+        rows.iter().map(|r| Some((r.amount, r.balance?))).collect();
+    if let Some((o, c)) = running.and_then(|r| balances::from_running(&r)) {
+        return (Some(o), Some(c));
+    }
+    let minor = |v: &Option<String>| parse_amount(v.as_deref()?, ".", digits);
+    (minor(&ends.opening), minor(&ends.closing))
 }
 
 // ---------- Request plumbing ----------
@@ -815,8 +843,22 @@ async fn parse_slot() -> AppResult<tokio::sync::SemaphorePermit<'static>> {
     .map_err(|e| AppError::Internal(e.to_string()))
 }
 
-/// Reads an uploaded statement (CSV or PDF) into rows. Returns the rows, the file hash and whether it was a PDF.
-async fn load_rows(b: &FileBody) -> AppResult<(Vec<Vec<String>>, String, bool)> {
+/// A statement read into rows.
+struct Loaded {
+    rows: Vec<Vec<String>>,
+    hash: String,
+    is_pdf: bool,
+    /// The balances it prints about itself, outside its table.
+    ends: Ends,
+}
+
+fn ends_in_rows(rows: &[Vec<String>]) -> Ends {
+    let lines: Vec<String> = rows.iter().map(|r| r.join(" ")).collect();
+    balances::find(lines.iter().map(String::as_str))
+}
+
+/// Reads an uploaded statement (CSV, Excel, text or PDF).
+async fn load_rows(b: &FileBody) -> AppResult<Loaded> {
     let raw = STANDARD
         .decode(b.content_b64.trim())
         .map_err(|_| AppError::BadRequest("the file could not be read".into()))?;
@@ -850,18 +892,36 @@ async fn load_rows(b: &FileBody) -> AppResult<(Vec<Vec<String>>, String, bool)> 
             })?
             .map_err(|_| unreadable())?
             .ok_or_else(unreadable)?;
-        return Ok((rows, hash, false));
+        return Ok(Loaded {
+            ends: ends_in_rows(&rows),
+            rows,
+            hash,
+            is_pdf: false,
+        });
     }
     if !raw.starts_with(b"%PDF") {
         let (bytes, hash) = read_file(&b.content_b64)?;
         let text = decode(&bytes);
+        let is_pdf = false;
         if let Some(rows) = crate::sheets::fixed_width_rows(&text) {
-            return Ok((rows, hash, false));
+            let ends = balances::find(text.lines());
+            return Ok(Loaded {
+                rows,
+                hash,
+                is_pdf,
+                ends,
+            });
         }
-        if let Some(t) = normalize_tilde(&text) {
-            return Ok((parse_csv(&t, '\t'), hash, false));
-        }
-        return Ok((parse_csv(&text, detect_delimiter(&text)), hash, false));
+        let rows = match normalize_tilde(&text) {
+            Some(t) => parse_csv(&t, '\t'),
+            None => parse_csv(&text, detect_delimiter(&text)),
+        };
+        return Ok(Loaded {
+            ends: ends_in_rows(&rows),
+            rows,
+            hash,
+            is_pdf,
+        });
     }
     if raw.len() > MAX_FILE_BYTES {
         return Err(AppError::BadRequest(
@@ -891,7 +951,12 @@ async fn load_rows(b: &FileBody) -> AppResult<(Vec<Vec<String>>, String, bool)> 
             )
         })?;
     match res {
-        Ok(rows) if rows.len() > 1 => Ok((rows, hash, true)),
+        Ok((rows, text)) if rows.len() > 1 => Ok(Loaded {
+            rows,
+            hash,
+            is_pdf: true,
+            ends: balances::find(text.lines()),
+        }),
         Ok(_) => Err(AppError::BadRequest(
             "No transactions were found in that PDF. It may be a scan (an image of a page), which can't be read yet, or its layout may be unusual. Try the bank's CSV download.".into(),
         )),
@@ -944,7 +1009,9 @@ async fn preview(
     user: AuthUser,
     Json(b): Json<FileBody>,
 ) -> AppResult<Json<Preview>> {
-    let (rows, hash, is_pdf) = load_rows(&b).await?;
+    let Loaded {
+        rows, hash, is_pdf, ..
+    } = load_rows(&b).await?;
     let delim = ',';
     if rows.len() < 2 {
         return Err(AppError::BadRequest(
@@ -1064,6 +1131,10 @@ struct BatchDetail {
     summary: Summary,
     /// Rows the file contained that could not be read, with the reason.
     rejected: Vec<String>,
+    /// What this statement means for the account's opening balance, if anything. Only before it is committed.
+    balance: Option<balances::Check>,
+    /// The same for the accounts on the other side of its transfers.
+    other_balances: Vec<balances::Other>,
 }
 
 fn summarize(rows: &[RowOut]) -> Summary {
@@ -1130,7 +1201,10 @@ async fn load_detail(
     .fetch_all(&state.db)
     .await?;
     let summary = summarize(&rows);
+    let mut conn = state.db.acquire().await?;
     Ok(BatchDetail {
+        balance: balances::check(&mut conn, id).await?,
+        other_balances: balances::others(&mut conn, id).await?,
         batch,
         rows,
         summary,
@@ -1182,7 +1256,16 @@ const KEYWORDS: &[(&str, &str)] = &[
     ("rent", "Rent"),
     ("amazon", "Shopping"),
     ("flipkart", "Shopping"),
+    ("maid", "Maid"),
+    ("nanny", "Nanny"),
+    ("babysitter", "Nanny"),
+    ("driver", "Driver"),
+    ("gardener", "Gardener"),
+    // Not "cook" alone: it is a surname and part of company names.
+    ("cook salary", "Cook"),
+    // Money in is "Salary", money out is "Salaries": only the one of the right kind is used.
     ("salary", "Salary"),
+    ("salary", "Salaries"),
     ("interest", "Interest"),
 ];
 
@@ -1206,7 +1289,9 @@ async fn stage(
         .clone()
         .ok_or_else(|| AppError::BadRequest("a column mapping is required".into()))?;
     let (_, digits) = account_digits(&state, user.id, account_id).await?;
-    let (rows, hash, _) = load_rows(&b).await?;
+    let Loaded {
+        rows, hash, ends, ..
+    } = load_rows(&b).await?;
     let outcome = apply_mapping(&rows, &mapping, digits)?;
     mapping.signature = rows.get(mapping.header_row).map(|h| header_signature(h));
     if outcome.rows.is_empty() {
@@ -1217,6 +1302,7 @@ async fn stage(
             .unwrap_or_default();
         return Err(AppError::BadRequest(format!("No transactions could be read with this mapping.{why} Check the date format and amount columns.")));
     }
+    let (st_open, st_close) = statement_balances(&outcome.rows, &ends, digits);
     if outcome.rows.len() > MAX_ROWS {
         return Err(AppError::BadRequest(format!(
             "That file has over {MAX_ROWS} rows. Import it in smaller date ranges."
@@ -1308,13 +1394,15 @@ async fn stage(
 
     let mut tx = state.db.begin().await?;
     let batch_id: Uuid = sqlx::query_scalar(
-        "INSERT INTO import_batches (user_id, account_id, filename, file_hash, row_count) VALUES ($1,$2,$3,$4,$5) RETURNING id",
+        "INSERT INTO import_batches (user_id, account_id, filename, file_hash, row_count, statement_opening_minor, statement_closing_minor) VALUES ($1,$2,$3,$4,$5,$6,$7) RETURNING id",
     )
     .bind(user.id)
     .bind(account_id)
     .bind(b.filename.as_deref().unwrap_or("statement.csv").chars().take(200).collect::<String>())
     .bind(&hash)
     .bind(outcome.rows.len() as i32)
+    .bind(st_open)
+    .bind(st_close)
     .fetch_one(&mut *tx)
     .await?;
     let mut payees = Vec::with_capacity(outcome.rows.len());
@@ -1598,7 +1686,7 @@ async fn commit_transfers(
     batch: Uuid,
     account_id: Uuid,
     currency: &str,
-) -> AppResult<i64> {
+) -> AppResult<(i64, Vec<(Uuid, NaiveDate, i64)>)> {
     #[derive(FromRow)]
     struct T {
         id: Uuid,
@@ -1617,6 +1705,7 @@ async fn commit_transfers(
     .fetch_all(&mut **tx)
     .await?;
     let mut n = 0;
+    let mut new = vec![];
     for r in rows {
         let ok: bool = sqlx::query_scalar(
             "SELECT EXISTS(SELECT 1 FROM accounts WHERE id = $1 AND user_id = $2 AND NOT archived AND currency = $3 AND id <> $4)",
@@ -1706,17 +1795,40 @@ async fn commit_transfers(
             .bind(batch)
             .execute(&mut **tx)
             .await?;
+            new.push((r.transfer_account_id, r.occurred_on, -r.amount_minor));
         }
         n += 1;
     }
-    Ok(n)
+    Ok((n, new))
+}
+
+#[derive(Deserialize, Clone, Copy)]
+#[serde(rename_all = "lowercase")]
+enum Opening {
+    /// Use the opening balance the statement gives.
+    Statement,
+    /// Leave what the account holds as it is, moving its opening balance back past the older rows.
+    Keep,
+}
+
+#[derive(Deserialize)]
+struct CommitBody {
+    /// The answer when the batch's `balance.kind` is "ask". Without one the opening balance stays as it is.
+    opening: Option<Opening>,
+    /// For the accounts in `other_balances` without entries: does the balance they were given already include these
+    /// transfers? Without an answer they are added to it.
+    #[serde(default)]
+    included: HashMap<Uuid, bool>,
 }
 
 async fn commit(
     State(state): State<AppState>,
     user: AuthUser,
     Path(id): Path<Uuid>,
+    answer: Option<Json<CommitBody>>,
 ) -> AppResult<Json<CommitResult>> {
+    let (answer, included) =
+        answer.map_or((None, HashMap::new()), |Json(b)| (b.opening, b.included));
     let mut tx = state.db.begin().await?;
     // Lock the batch so two commits of the same batch can't both run.
     let row: Option<(String, Uuid)> = sqlx::query_as(
@@ -1732,6 +1844,15 @@ async fn commit(
             "this import has already been committed".into(),
         ));
     }
+    // Every account whose opening balance may move, locked in one order so that two imports can't block each other.
+    sqlx::query(
+        "SELECT 1 FROM accounts WHERE id = $2 OR id IN (SELECT transfer_account_id FROM import_rows WHERE batch_id = $1 AND NOT skip)
+         ORDER BY id FOR UPDATE",
+    )
+    .bind(id)
+    .bind(account_id)
+    .execute(&mut *tx)
+    .await?;
     let (currency, archived): (String, bool) =
         sqlx::query_as("SELECT currency, archived FROM accounts WHERE id = $1")
             .bind(account_id)
@@ -1757,6 +1878,36 @@ async fn commit(
     .bind(account_id)
     .execute(&mut *tx)
     .await?;
+    // Worked out again here: the rows, or the account, may have changed since the question was shown.
+    if let Some(c) = balances::check(&mut tx, id).await? {
+        let choice = match (c.kind, answer) {
+            ("set", _) if c.first_entry_on.is_none() => Some(Opening::Statement),
+            ("set", _) => Some(Opening::Keep),
+            ("ask", a) => a,
+            _ => None,
+        };
+        let to = match choice {
+            Some(Opening::Statement) => c.statement_opening_minor.map(|o| ("statement", o)),
+            Some(Opening::Keep) => Some(("keep", c.keep_opening_minor)),
+            None => None,
+        };
+        if let Some((choice, opening)) = to {
+            crate::accounts::check_opening(Some(opening))?;
+            sqlx::query("UPDATE accounts SET opening_balance_minor = $2 WHERE id = $1")
+                .bind(account_id)
+                .bind(opening)
+                .execute(&mut *tx)
+                .await?;
+            sqlx::query("UPDATE import_batches SET opening_choice = $2, opening_before_minor = $3, opening_after_minor = $4 WHERE id = $1")
+                .bind(id)
+                .bind(choice)
+                .bind(c.opening_now_minor)
+                .bind(opening)
+                .execute(&mut *tx)
+                .await?;
+        }
+    }
+    let others = balances::others(&mut tx, id).await?;
     let mut added: i64 = sqlx::query_scalar(
         "WITH ins AS (
             INSERT INTO transactions (user_id, account_id, category_id, kind, amount_minor, currency, occurred_on, payee, note, import_batch_id, import_ref)
@@ -1772,7 +1923,32 @@ async fn commit(
     .bind(&currency)
     .fetch_one(&mut *tx)
     .await?;
-    added += commit_transfers(&mut tx, user.id, id, account_id, &currency).await?;
+    let (transfers, new) = commit_transfers(&mut tx, user.id, id, account_id, &currency).await?;
+    added += transfers;
+    for o in others {
+        if o.first_entry_on.is_none() && included.get(&o.account_id) != Some(&true) {
+            continue;
+        }
+        let older: i64 = new
+            .iter()
+            .filter(|(a, on, _)| *a == o.account_id && o.first_entry_on.is_none_or(|d| *on < d))
+            .map(|(_, _, amount)| amount)
+            .sum();
+        let opening: i64 = sqlx::query_scalar(
+            "UPDATE accounts SET opening_balance_minor = opening_balance_minor - $2 WHERE id = $1 RETURNING opening_balance_minor",
+        )
+        .bind(o.account_id)
+        .bind(older)
+        .fetch_one(&mut *tx)
+        .await?;
+        crate::accounts::check_opening(Some(opening))?;
+        sqlx::query("INSERT INTO import_opening_shifts (batch_id, account_id, shift_minor) VALUES ($1, $2, $3)")
+            .bind(id)
+            .bind(o.account_id)
+            .bind(-older)
+            .execute(&mut *tx)
+            .await?;
+    }
     let (skipped, uncat): (i64, i64) = sqlx::query_as("SELECT COUNT(*) FILTER (WHERE skip), COUNT(*) FILTER (WHERE NOT skip AND category_id IS NULL AND transfer_account_id IS NULL) FROM import_rows WHERE batch_id = $1")
         .bind(id)
         .fetch_one(&mut *tx)
@@ -1849,6 +2025,24 @@ async fn undo(
     ))
     .bind(id)
     .bind(user.id)
+    .execute(&mut *tx)
+    .await?;
+    // Put the opening balance back. A shift past older rows is taken off again whatever happened since; one read from
+    // this statement only if it is still in place, because a later change was made knowing better.
+    sqlx::query(
+        "UPDATE accounts a SET opening_balance_minor = a.opening_balance_minor - (b.opening_after_minor - b.opening_before_minor)
+         FROM import_batches b
+         WHERE b.id = $1 AND a.id = b.account_id AND b.opening_after_minor IS NOT NULL
+           AND (b.opening_choice = 'keep' OR a.opening_balance_minor = b.opening_after_minor)",
+    )
+    .bind(id)
+    .execute(&mut *tx)
+    .await?;
+    sqlx::query(
+        "UPDATE accounts a SET opening_balance_minor = a.opening_balance_minor - s.shift_minor
+         FROM import_opening_shifts s WHERE s.batch_id = $1 AND a.id = s.account_id",
+    )
+    .bind(id)
     .execute(&mut *tx)
     .await?;
     sqlx::query("UPDATE import_batches SET status = 'undone', undone_at = now() WHERE id = $1")

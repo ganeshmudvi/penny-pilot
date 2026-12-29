@@ -153,23 +153,51 @@ export function Segmented<T extends string>({
   );
 }
 
+// Holds the page still behind open dialogs, and puts it back exactly where it was once the last one closes.
+let locks = 0;
+let lockedAt = { y: 0, path: "", overflow: "" };
+function lockPage() {
+  const root = document.documentElement;
+  if (locks++ === 0) {
+    lockedAt = { y: window.scrollY, path: window.location.pathname, overflow: root.style.overflow };
+    root.style.overflow = "hidden";
+  }
+  return () => {
+    if (--locks > 0) return;
+    root.style.overflow = lockedAt.overflow;
+    // iOS Safari still scrolls the page to keep a field above the keyboard. A page opened from the dialog starts at its own top.
+    if (window.location.pathname === lockedAt.path) window.scrollTo({ top: lockedAt.y, behavior: "instant" });
+  };
+}
+
 export function Modal({ open, onClose, title, children, locked = false }: { open: boolean; onClose: () => void; title: string; children: React.ReactNode; locked?: boolean }) {
   const ref = useRef<HTMLDialogElement>(null);
   const downOnBackdrop = useRef(false);
   useEffect(() => {
     const d = ref.current;
     if (!d) return;
-    if (open && !d.open) {
+    if (!open) {
+      if (d.open) d.close();
+      return;
+    }
+    const unlock = lockPage();
+    if (!d.open) {
       d.showModal();
       // React's autoFocus runs before the dialog is shown, so it can't land. Fields mark themselves with data-autofocus instead.
-      d.querySelector<HTMLElement>("[data-autofocus]")?.focus();
+      // The sheet is still below the screen here, sliding up; without preventScroll iOS scrolls the page down to look for it.
+      d.querySelector<HTMLElement>("[data-autofocus]")?.focus({ preventScroll: true });
     }
-    if (!open && d.open) d.close();
+    return () => {
+      // Closing hands focus back to whatever opened the dialog, which can scroll too, so it comes before the page is put back.
+      if (d.open) d.close();
+      unlock();
+    };
   }, [open]);
   return (
     <dialog
       ref={ref}
-      onClose={onClose}
+      // The event arrives a moment after closing, by when the dialog may have been opened again.
+      onClose={() => { if (!ref.current?.open) onClose(); }}
       onCancel={(e) => locked && e.preventDefault()}
       onMouseDown={(e) => { downOnBackdrop.current = e.target === ref.current; }}
       onClick={(e) => { if (e.target === ref.current && downOnBackdrop.current && !locked) onClose(); downOnBackdrop.current = false; }}
@@ -177,7 +205,7 @@ export function Modal({ open, onClose, title, children, locked = false }: { open
       className="m-0 mt-auto w-full max-w-none rounded-t-3xl border border-border bg-surface p-0 text-fg backdrop:bg-black/50 sm:m-auto sm:max-w-lg sm:rounded-3xl"
     >
       {open && (
-        <div className="max-h-[92dvh] overflow-y-auto p-5 pb-[max(1.25rem,env(safe-area-inset-bottom))]">
+        <div className="max-h-[92dvh] overflow-y-auto overscroll-contain p-5 pb-[max(1.25rem,env(safe-area-inset-bottom))]">
           <div className="mb-4 flex items-center justify-between">
             <h2 className="text-lg font-semibold">{title}</h2>
             <button onClick={onClose} disabled={locked} aria-label="Close" className="grid size-11 place-items-center disabled:opacity-40 rounded-full text-muted hover:bg-surface-2">

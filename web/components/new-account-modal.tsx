@@ -92,7 +92,7 @@ function NewAccountForm({ onClose, onCreated, busy, setBusy }: { onClose: () => 
             {list.map((c) => <option key={c.code} value={c.code}>{c.code} · {c.name}</option>)}
           </Select>
         </Field>
-        <Field label={isCard ? "Amount owed today" : type === "investment" ? "Already invested" : "Balance before the statement starts"} hint={isCard ? "What you owed on the card before the first transaction. Leave blank for zero." : type === "investment" ? "Total you have put in before the first transaction you add. Leave blank for zero." : "Check the statement’s opening balance. Leave blank for zero."}>
+        <Field label={isCard ? "Amount owed today" : type === "investment" ? "Already invested" : "Balance before the statement starts"} hint={isCard ? "What you owed on the card before the first transaction. Leave blank for zero." : type === "investment" ? "Total you have put in before the first transaction you add. Leave blank for zero." : "Leave blank and we’ll use the opening balance in the statement, if it has one."}>
           <AmountInput currency={currency} value={opening} onChange={(e) => setOpening(e.target.value)} placeholder="0.00" />
         </Field>
         {isCard && (

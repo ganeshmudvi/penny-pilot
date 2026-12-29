@@ -96,7 +96,7 @@ fn check_limit(kind: &str, limit: Option<i64>) -> AppResult<()> {
     Ok(())
 }
 
-fn check_opening(v: Option<i64>) -> AppResult<()> {
+pub(crate) fn check_opening(v: Option<i64>) -> AppResult<()> {
     if v.is_some_and(|v| v.abs() > MAX_MINOR) {
         return Err(AppError::BadRequest("opening balance is too large".into()));
     }
