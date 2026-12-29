@@ -9,9 +9,9 @@ import { useApi } from "@/lib/hooks";
 import { compactNumber, PALETTE } from "@/lib/chart";
 import { addDays, fmtDate, formatMoney, minorDigits, monthEnd, monthStart, todayStr } from "@/lib/format";
 import { useSession } from "@/components/session";
-import { Button, Card, CardTitle, cardLinkCls, Empty, ErrorNote, Modal, Money, PageHeader, Progress, Select, Figure } from "@/components/ui";
+import { Button, Card, CardTitle, cardLinkCls, Empty, ErrorNote, Money, PageHeader, Progress, Select, Figure } from "@/components/ui";
 import { TxnRow } from "@/components/txn-row";
-import { TxnForm } from "@/components/txn-form";
+import { TxnEditModal } from "@/components/txn-edit-modal";
 import { DashboardSkeleton } from "@/components/skeletons";
 
 
@@ -33,7 +33,7 @@ function rangeFor(p: Period, custom: { from: string; to: string }) {
 }
 
 export default function DashboardPage() {
-  const { profile, bump, openAdd } = useSession();
+  const { profile, openAdd } = useSession();
   const [period, setPeriod] = useState<Period>("this_month");
   const [custom, setCustom] = useState({ from: addDays(todayStr(), -29), to: todayStr() });
   const [editing, setEditing] = useState<Txn | null>(null);
@@ -288,9 +288,7 @@ export default function DashboardPage() {
           </Card>
         </div>
       )}
-      <Modal open={!!editing} onClose={() => setEditing(null)} title="Edit transaction">
-        {editing && <TxnForm initial={editing} onSaved={() => { setEditing(null); bump(); }} />}
-      </Modal>
+      <TxnEditModal txn={editing} onClose={() => setEditing(null)} />
     </>
   );
 }

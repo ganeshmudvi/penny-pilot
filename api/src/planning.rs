@@ -3,7 +3,7 @@
 use axum::{
     extract::{Path, State},
     http::StatusCode,
-    routing::{get, patch, post},
+    routing::{delete, get, patch},
     Json, Router,
 };
 use chrono::{Datelike, NaiveDate, Utc};
@@ -168,6 +168,10 @@ async fn create_holding(
 struct UpdateHolding {
     name: Option<String>,
     archived: Option<bool>,
+    class: Option<String>,
+    is_liability: Option<bool>,
+    /// Corrects a currency chosen by mistake: the numbers stay the same.
+    currency: Option<String>,
 }
 
 async fn update_holding(
@@ -177,19 +181,44 @@ async fn update_holding(
     Json(b): Json<UpdateHolding>,
 ) -> AppResult<Json<Holding>> {
     let name = b.name.as_deref().map(clean_name).transpose()?;
-    let n = sqlx::query(
-        "UPDATE holdings SET name = COALESCE($3, name), archived = COALESCE($4, archived) WHERE id = $1 AND user_id = $2",
+    if b.class.as_deref().is_some_and(|c| !CLASSES.contains(&c)) {
+        return Err(AppError::BadRequest("unknown asset class".into()));
+    }
+    let liability = b.is_liability.or(b.class.as_deref().map(|c| c == "loan"));
+    let currency = b.currency.map(|c| c.trim().to_uppercase());
+    if let Some(c) = &currency {
+        currency_exists(&state, c).await?;
+    }
+    let mut tx = state.db.begin().await?;
+    let was: String = sqlx::query_scalar(
+        "SELECT currency FROM holdings WHERE id = $1 AND user_id = $2 FOR UPDATE",
     )
     .bind(id)
     .bind(user.id)
+    .fetch_optional(&mut *tx)
+    .await?
+    .ok_or(AppError::NotFound)?;
+    if let Some(c) = currency.as_ref().filter(|c| **c != was) {
+        sqlx::query("UPDATE holding_values SET value_minor = relabel_minor(value_minor, $2, $3) WHERE holding_id = $1")
+            .bind(id)
+            .bind(&was)
+            .bind(c)
+            .execute(&mut *tx)
+            .await?;
+    }
+    sqlx::query(
+        "UPDATE holdings SET name = COALESCE($2, name), archived = COALESCE($3, archived), class = COALESCE($4, class),
+            is_liability = COALESCE($5, is_liability), currency = COALESCE($6, currency) WHERE id = $1",
+    )
+    .bind(id)
     .bind(name)
     .bind(b.archived)
-    .execute(&state.db)
-    .await?
-    .rows_affected();
-    if n == 0 {
-        return Err(AppError::NotFound);
-    }
+    .bind(b.class)
+    .bind(liability)
+    .bind(currency)
+    .execute(&mut *tx)
+    .await?;
+    tx.commit().await?;
     Ok(Json(
         fetch_holdings(&state, user.id, Some(id)).await?.remove(0),
     ))
@@ -280,6 +309,32 @@ async fn value_history(
         .bind(id)
         .fetch_all(&state.db)
         .await?,
+    ))
+}
+
+/// Removes a value entered for the wrong day. The last one left stays: a holding needs a value.
+async fn delete_value(
+    State(state): State<AppState>,
+    user: AuthUser,
+    Path((id, as_of)): Path<(Uuid, NaiveDate)>,
+) -> AppResult<Json<Holding>> {
+    owned_holding(&state, user.id, id).await?;
+    let n = sqlx::query(
+        "DELETE FROM holding_values WHERE holding_id = $1 AND as_of = $2
+           AND EXISTS (SELECT 1 FROM holding_values o WHERE o.holding_id = $1 AND o.as_of <> $2)",
+    )
+    .bind(id)
+    .bind(as_of)
+    .execute(&state.db)
+    .await?
+    .rows_affected();
+    if n == 0 {
+        return Err(AppError::BadRequest(
+            "this is the only value on record, so add the right one before removing it".into(),
+        ));
+    }
+    Ok(Json(
+        fetch_holdings(&state, user.id, Some(id)).await?.remove(0),
     ))
 }
 
@@ -628,7 +683,13 @@ async fn create_goal(
 struct UpdateGoal {
     name: Option<String>,
     target_minor: Option<i64>,
-    target_date: Option<NaiveDate>,
+    /// Omit to keep, null to clear.
+    #[serde(default, deserialize_with = "crate::recurring::double_opt")]
+    target_date: Option<Option<NaiveDate>>,
+    /// The account it tracks. Omit to keep, null for contributions by hand.
+    #[serde(default, deserialize_with = "crate::recurring::double_opt")]
+    account_id: Option<Option<Uuid>>,
+    kind: Option<String>,
     archived: Option<bool>,
 }
 
@@ -638,8 +699,16 @@ async fn update_goal(
     Path(id): Path<Uuid>,
     Json(b): Json<UpdateGoal>,
 ) -> AppResult<Json<Goal>> {
+    let old = fetch_goals(&state, user.id, Some(id))
+        .await?
+        .into_iter()
+        .next()
+        .ok_or(AppError::NotFound)?
+        .row;
     let name = b.name.as_deref().map(clean_name).transpose()?;
-    if b.target_date.is_some_and(|d| d <= Utc::now().date_naive()) {
+    let date = b.target_date.unwrap_or(old.target_date);
+    // One already past stays until it is changed.
+    if date != old.target_date && date.is_some_and(|d| d <= Utc::now().date_naive()) {
         return Err(AppError::BadRequest(
             "target date must be in the future".into(),
         ));
@@ -651,23 +720,61 @@ async fn update_goal(
             ));
         }
     }
-    let n = sqlx::query(
-        "UPDATE goals SET name = COALESCE($3, name), target_minor = COALESCE($4, target_minor),
-                target_date = COALESCE($5, target_date), archived = COALESCE($6, archived)
+    let kind = b.kind.unwrap_or(old.kind);
+    if !["goal", "sinking"].contains(&kind.as_str()) {
+        return Err(AppError::BadRequest("kind must be goal or sinking".into()));
+    }
+    if kind == "sinking" && date.is_none() {
+        return Err(AppError::BadRequest(
+            "A sinking fund needs a due date, so we can work out what to set aside each month."
+                .into(),
+        ));
+    }
+    let account = b.account_id.unwrap_or(old.account_id);
+    if kind == "sinking" && account.is_some() {
+        return Err(AppError::BadRequest(
+            "Sinking funds are filled by monthly set-asides, not by an account balance.".into(),
+        ));
+    }
+    let mut currency = old.currency.clone();
+    if let Some(aid) = account.filter(|_| account != old.account_id) {
+        currency = sqlx::query_scalar(
+            "SELECT currency FROM accounts WHERE id = $1 AND user_id = $2 AND NOT archived",
+        )
+        .bind(aid)
+        .bind(user.id)
+        .fetch_optional(&state.db)
+        .await?
+        .ok_or_else(|| AppError::BadRequest("linked account not found".into()))?;
+        let by_hand: bool = sqlx::query_scalar(
+            "SELECT EXISTS (SELECT 1 FROM goal_contributions WHERE goal_id = $1)",
+        )
+        .bind(id)
+        .fetch_one(&state.db)
+        .await?;
+        if currency != old.currency && by_hand {
+            return Err(AppError::BadRequest(format!(
+                "this goal has contributions in {} and that account is in {currency}. Pick an account in {}, or remove the contributions first",
+                old.currency, old.currency
+            )));
+        }
+    }
+    sqlx::query(
+        "UPDATE goals SET name = COALESCE($3, name), target_minor = COALESCE($4, target_minor), target_date = $5,
+                archived = COALESCE($6, archived), account_id = $7, kind = $8, currency = $9
          WHERE id = $1 AND user_id = $2",
     )
     .bind(id)
     .bind(user.id)
     .bind(name)
     .bind(b.target_minor)
-    .bind(b.target_date)
+    .bind(date)
     .bind(b.archived)
+    .bind(account)
+    .bind(kind)
+    .bind(currency)
     .execute(&state.db)
-    .await?
-    .rows_affected();
-    if n == 0 {
-        return Err(AppError::NotFound);
-    }
+    .await?;
     Ok(Json(
         fetch_goals(&state, user.id, Some(id)).await?.remove(0),
     ))
@@ -782,6 +889,70 @@ async fn add_contribution(
     Ok(Json(after))
 }
 
+#[derive(Serialize, FromRow)]
+struct Contribution {
+    id: Uuid,
+    amount_minor: i64,
+    made_on: NaiveDate,
+    note: Option<String>,
+}
+
+async fn list_contributions(
+    State(state): State<AppState>,
+    user: AuthUser,
+    Path(id): Path<Uuid>,
+) -> AppResult<Json<Vec<Contribution>>> {
+    Ok(Json(
+        sqlx::query_as::<_, Contribution>(
+            "SELECT c.id, c.amount_minor, c.made_on, c.note FROM goal_contributions c JOIN goals g ON g.id = c.goal_id
+             WHERE g.id = $1 AND g.user_id = $2 ORDER BY c.made_on DESC, c.created_at DESC LIMIT 200",
+        )
+        .bind(id)
+        .bind(user.id)
+        .fetch_all(&state.db)
+        .await?,
+    ))
+}
+
+/// Removes a contribution entered by mistake.
+async fn delete_contribution(
+    State(state): State<AppState>,
+    user: AuthUser,
+    Path((id, contribution)): Path<(Uuid, Uuid)>,
+) -> AppResult<Json<Goal>> {
+    let mut tx = state.db.begin().await?;
+    sqlx::query_scalar::<_, Uuid>("SELECT id FROM goals WHERE id = $1 AND user_id = $2 FOR UPDATE")
+        .bind(id)
+        .bind(user.id)
+        .fetch_optional(&mut *tx)
+        .await?
+        .ok_or(AppError::NotFound)?;
+    sqlx::query_scalar::<_, Uuid>(
+        "DELETE FROM goal_contributions WHERE id = $1 AND goal_id = $2 RETURNING id",
+    )
+    .bind(contribution)
+    .bind(id)
+    .fetch_optional(&mut *tx)
+    .await?
+    .ok_or(AppError::NotFound)?;
+    let left: i64 = sqlx::query_scalar(
+        "SELECT COALESCE(SUM(amount_minor), 0)::bigint FROM goal_contributions WHERE goal_id = $1",
+    )
+    .bind(id)
+    .fetch_one(&mut *tx)
+    .await?;
+    if left < 0 {
+        return Err(AppError::BadRequest(
+            "more has been taken out since than would be left. Remove what was taken out first"
+                .into(),
+        ));
+    }
+    tx.commit().await?;
+    Ok(Json(
+        fetch_goals(&state, user.id, Some(id)).await?.remove(0),
+    ))
+}
+
 pub fn routes() -> Router<AppState> {
     Router::new()
         .route("/networth", get(net_worth))
@@ -793,7 +964,15 @@ pub fn routes() -> Router<AppState> {
         .route("/holdings/{id}/values", get(value_history).post(add_value))
         .route("/goals", get(list_goals).post(create_goal))
         .route("/goals/{id}", patch(update_goal).delete(delete_goal))
-        .route("/goals/{id}/contributions", post(add_contribution))
+        .route(
+            "/goals/{id}/contributions",
+            get(list_contributions).post(add_contribution),
+        )
+        .route(
+            "/goals/{id}/contributions/{contribution}",
+            delete(delete_contribution),
+        )
+        .route("/holdings/{id}/values/{as_of}", delete(delete_value))
 }
 
 #[cfg(test)]

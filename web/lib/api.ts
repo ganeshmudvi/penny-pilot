@@ -183,6 +183,8 @@ export interface Txn {
   split_category_ids: string[]; split_category_names: string[]; split_amounts: number[];
   /** Money credited to a credit card: a refund reduces spending; a payment isn't linked to the account it came from yet. */
   card_credit: "refund" | "payment" | null;
+  /** For a transfer: the account and category of the half that is an entry of its own, which it goes back to. */
+  own_account_id: string | null; own_category_id: string | null;
 }
 export interface TxnList { items: Txn[]; next_cursor: string | null }
 export interface Budget {
@@ -201,10 +203,16 @@ export interface Rule {
   id: string; kind: Kind; amount_minor: number; account_id: string; account_name: string;
   to_account_id: string | null; category_id: string | null; category_name: string | null;
   payee: string | null; note: string | null; frequency: string; interval_n: number;
-  day_of_month: number | null; last_day_of_month: boolean; start_on: string; end_on: string | null;
+  day_of_month: number | null; last_day_of_month: boolean; start_on: string;
+  /** The first payment it covers: before start_on for a plan made from payments already recorded. */
+  first_on: string; end_on: string | null;
   max_occurrences: number | null; occurrences_generated: number; next_run_on: string;
   mode: "auto_post" | "confirm"; status: "active" | "paused" | "ended"; subscription_id: string | null;
   service_name: string | null; currency: string; variable: boolean;
+  /** Its next dates, in order, including any the user skipped. Empty unless it is active. */
+  coming: { date: string; amount_minor: number; skipped: boolean }[];
+  /** It pays into an investment plan. */
+  plan: boolean;
 }
 export interface Pending {
   id: string; rule_id: string; due_on: string; kind: Kind; amount_minor: number;
@@ -224,7 +232,7 @@ export interface Subscription {
 export interface SubsResp { items: Subscription[]; monthly_total_minor: number; yearly_total_minor: number; saved_yearly_total_minor: number }
 export interface InvestmentPlan {
   id: string; kind: "sip" | "rd" | "fd" | "other"; name: string; notes: string | null; account_id: string; rule_id: string | null;
-  currency: string; invested_minor: number; instalment_minor: number | null; frequency: string | null; interval_n: number | null;
+  currency: string; invested_minor: number; already_invested_minor: number; instalment_minor: number | null; frequency: string | null; interval_n: number | null;
   next_instalment_on: string | null; from_account_name: string | null; maturity_on: string | null;
   status: "active" | "ended" | "closed"; monthly_equivalent_minor: number;
 }
@@ -237,6 +245,8 @@ export interface Suggestion {
   lapsed: boolean;
   /** What the bank’s text hints at, if anything. */
   investment: "sip" | "rd" | null;
+  /** Ignored before. Only listed when looking at everything again. */
+  dismissed: boolean;
 }
 export interface Notification { id: string; kind: string; message: string; read_at: string | null; created_at: string }
 
@@ -259,6 +269,8 @@ export interface NetWorth {
   trend: { month: string; assets_minor: number; liabilities_minor: number; net_minor: number }[];
   unconverted: number;
 }
+export interface Contribution { id: string; amount_minor: number; made_on: string; note: string | null }
+export interface HoldingValue { as_of: string; value_minor: number }
 export interface Goal {
   id: string; name: string; target_minor: number; currency: string; target_date: string | null;
   account_id: string | null; account_name: string | null; archived: boolean;
@@ -293,7 +305,9 @@ export interface ImportMapping {
 export interface ImportPreview {
   source_kind?: "csv" | "pdf"; delimiter: string; rows: string[][]; total_rows: number; mapping: ImportMapping | null;
   mapping_source: "saved" | "guessed" | "none"; date_ambiguous: boolean;
-  already_imported: { filename: string; committed_at: string | null } | null;
+  already_imported: { filename: string; account_id: string; account_name: string; committed_at: string | null } | null;
+  /** It reads like a credit card bill. */
+  card_bill: boolean;
 }
 export interface ImportBatch {
   id: string; account_id: string; account_name: string; currency: string; filename: string;
@@ -314,10 +328,12 @@ export interface BalanceCheck {
   off_with_statement_minor: number | null; off_with_keep_minor: number | null;
   adds_up: boolean; checked: boolean;
 }
+/** What a card bill says is due. The latest bill settles what the card owes on its day. */
+export interface BillCheck { due_minor: number; on: string; checked: boolean; latest: boolean; owed_otherwise_minor: number }
 /** Another account that gets transfers from before its first entry. Without a first entry, the user is asked. */
 export interface OtherBalance { account_id: string; name: string; first_entry_on: string | null; transfers: number; balance_now_minor: number; balance_with_minor: number }
 export interface ImportDetail {
-  batch: ImportBatch; rows: ImportRow[]; rejected: string[]; balance: BalanceCheck | null; other_balances: OtherBalance[];
+  batch: ImportBatch; rows: ImportRow[]; rejected: string[]; balance: BalanceCheck | null; bill: BillCheck | null; other_balances: OtherBalance[];
   summary: { total: number; to_import: number; skipped: number; duplicates: number; possible_duplicates: number; uncategorized: number; money_in_minor: number; money_out_minor: number };
 }
 

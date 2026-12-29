@@ -2,10 +2,9 @@
 import { useRef, useState } from "react";
 import { api, errMsg, type Account, type Category, type ImportBatch, type ImportDetail, type ImportRow, type ImportMapping, type ImportPreview } from "@/lib/api";
 import { useApi, useMore } from "@/lib/hooks";
-import { fmtDate, formatMoney } from "@/lib/format";
-import { statementOutstanding } from "@/lib/statement";
+import { fmtDate } from "@/lib/format";
 import { checkForm } from "@/lib/validate";
-import { OtherBalances, StatementBalance, type OpeningChoice } from "@/components/statement-balance";
+import { BillBalance, OtherBalances, StatementBalance, type OpeningChoice } from "@/components/statement-balance";
 import { LoadedSubscriptionSuggestions } from "@/components/subscription-suggestions";
 import { NewAccountModal } from "@/components/new-account-modal";
 import { useSession } from "@/components/session";
@@ -72,7 +71,7 @@ function applyPatch(d: ImportDetail, p: RowPatch, fits: (r: ImportRow, categoryI
 const PAGE = 20;
 
 export default function ImportPage() {
-  const { bump, profile, notify } = useSession();
+  const { bump, notify } = useSession();
   const accounts = useApi<Account[]>("/accounts");
   const categories = useApi<Category[]>("/categories");
   const history = useApi<ImportBatch[]>(`/imports?limit=${PAGE}`);
@@ -92,8 +91,8 @@ export default function ImportPage() {
   const [pwError, setPwError] = useState<string | null>(null);
   const [preview, setPreview] = useState<ImportPreview | null>(null);
   // A credit card statement states what is owed on its date; offered after the import so the card's balance can match.
-  const [stmtOwed, setStmtOwed] = useState<{ owedMinor: number; asOf: string } | null>(null);
-  const [stmtState, setStmtState] = useState<"idle" | "busy" | "done">("idle");
+  const [useBill, setUseBill] = useState(true);
+  const [sureAccount, setSureAccount] = useState(false);
   const [mapping, setMapping] = useState<ImportMapping | null>(null);
   const [amountMode, setAmountMode] = useState<"single" | "split">("single");
   const [detail, setDetail] = useState<ImportDetail | null>(null);
@@ -130,8 +129,7 @@ export default function ImportPage() {
       setFile({ name: f.name, b64, password });
       setPwFile(null); setPw(""); setPwError(null);
       setPreview(pv);
-      setStmtOwed(accts.find((a) => a.id === accountId)?.type === "credit_card" ? statementOutstanding(pv.rows, accts.find((a) => a.id === accountId)!.currency) : null);
-      setStmtState("idle");
+      setSureAccount(false);
       setMapping(pv.mapping ?? { header_row: 0, date_col: 0, description_col: Math.min(1, (pv.rows[0]?.length ?? 1) - 1), amount_col: null, debit_col: null, credit_col: null, reference_col: null, date_format: "dmy", decimal: ".", invert: false });
       setAmountMode(pv.mapping && pv.mapping.amount_col === null && pv.mapping.debit_col !== null ? "split" : "single");
       setStep("map");
@@ -155,7 +153,7 @@ export default function ImportPage() {
     try {
       const d = await api<ImportDetail>("/imports", { method: "POST", body: { content_b64: file.b64, filename: file.name, account_id: accountId, mapping: m, remember, password: file.password } });
       setDetail(d);
-      setOpening(null); setIncluded({}); setOpeningMissing(false);
+      setOpening(null); setIncluded({}); setUseBill(true); setOpeningMissing(false);
       setSelected(new Set());
       setStep("review");
     } catch (e) {
@@ -209,7 +207,7 @@ export default function ImportPage() {
       // Add exactly what is on screen: wait for the last choices to be saved, and stop if one wasn't.
       if (!(await saving.current.last)) return;
       setError(null);
-      setResult(await api(`/imports/${detail.batch.id}/commit`, { method: "POST", body: { opening: detail.balance?.kind === "ask" ? opening : undefined, included } }));
+      setResult(await api(`/imports/${detail.batch.id}/commit`, { method: "POST", body: { opening: detail.bill ? (useBill ? "statement" : "keep") : detail.balance?.kind === "ask" ? opening : undefined, included } }));
       setStep("done");
       refresh();
     } catch (e) {
@@ -222,6 +220,13 @@ export default function ImportPage() {
   async function discard() {
     if (detail && detail.batch.status === "staged") await api(`/imports/${detail.batch.id}`, { method: "DELETE" }).catch(() => {});
     reset();
+  }
+
+  /** Back to matching the columns of the same file; what was staged with the wrong ones goes. */
+  async function recheck() {
+    if (detail?.batch.status === "staged") await api(`/imports/${detail.batch.id}`, { method: "DELETE" }).catch(() => {});
+    setDetail(null);
+    setStep("map");
   }
 
   async function undo(id: string) {
@@ -237,13 +242,18 @@ export default function ImportPage() {
 
   function reset() {
     bump(); // balances changed: refresh the rest of the app once the summary is dismissed
-    setStep("pick"); setShown(100); setOnlyTodo(false); setFile(null); setPreview(null); setStmtOwed(null); setStmtState("idle"); setMapping(null); setDetail(null); setResult(null); setSelected(new Set()); setError(null);
+    setStep("pick"); setShown(100); setOnlyTodo(false); setFile(null); setPreview(null); setMapping(null); setDetail(null); setResult(null); setSelected(new Set()); setError(null);
   }
 
   // Worth finishing even when every row is one you already have.
-  const fixesBalance = detail?.balance?.kind === "ask" || detail?.balance?.kind === "set";
+  const fixesBalance = detail?.balance?.kind === "ask" || detail?.balance?.kind === "set" || (!!detail?.bill?.latest && useBill && detail.bill.due_minor !== detail.bill.owed_otherwise_minor);
+  // A card bill in a bank account makes both wrong: the bank loses money it never paid, and the card misses a month.
+  const wrongAccount = !!preview?.card_bill && !!acct && acct.type !== "credit_card";
   const cols = preview ? (preview.rows[mapping?.header_row ?? 0] ?? []) : [];
   const rows = detail?.rows ?? [];
+  // Purchases outnumber payments on any ordinary card statement.
+  const credits = rows.filter((r) => r.amount_minor > 0).length;
+  const backwards = !!preview && rows.length >= 3 && credits > rows.length - credits;
   const filtered = onlyTodo ? rows.filter((r) => !r.skip && !r.category_id && !r.transfer_account_id) : rows;
   const visible = filtered.slice(0, shown);
   const others = accts.filter((a) => a.id !== accountId && a.currency === detail?.batch.currency);
@@ -288,7 +298,14 @@ export default function ImportPage() {
       {step === "map" && preview && mapping && (
         <Card>
           <CardTitle>Match the columns</CardTitle>
-          {preview.already_imported && <p className="mb-3 rounded-xl bg-warn/10 px-3 py-2 text-sm text-warn">You already imported this exact file{preview.already_imported.committed_at && ` on ${stamp(preview.already_imported.committed_at)}`}. Anything already recorded will be marked, so re-importing is safe.</p>}
+          {preview.already_imported && <p className="mb-3 rounded-xl bg-warn/10 px-3 py-2 text-sm text-warn">You already imported this exact file into {preview.already_imported.account_name}{preview.already_imported.committed_at && ` on ${stamp(preview.already_imported.committed_at)}`}. {preview.already_imported.account_id === accountId ? "Anything already recorded will be marked, so re-importing is safe." : `Continuing adds it to ${acct?.name ?? "this account"} as well. If that isn’t what you want, go back and choose the other account.`}</p>}
+          {wrongAccount && (
+            <div role="alert" className="mb-4 rounded-xl bg-warn/10 px-3 py-3 text-sm">
+              <p><span className="font-semibold">This looks like a credit card bill, but {acct.name} is not a credit card.</span> Importing it here would count your card spending against {acct.name}, and the card would miss it.</p>
+              <Button variant="soft" className="mt-3" onClick={reset}>Choose the card instead</Button>
+              <label className="mt-1 flex min-h-11 items-center gap-2"><input type="checkbox" className="size-5 shrink-0" checked={sureAccount} onChange={(e) => setSureAccount(e.target.checked)} /> It does belong to {acct.name}</label>
+            </div>
+          )}
           <p className="mb-3 text-sm text-muted">{preview.mapping_source === "saved" ? "Using the columns you set up last time for this account." : preview.mapping_source === "guessed" ? "We made a best guess from the header row. Check it against the sample." : "We couldn’t recognise the columns. Choose them below."}</p>
           <div className="mb-4 overflow-x-auto rounded-xl border border-border">
             <table className="w-full text-xs">
@@ -338,7 +355,7 @@ export default function ImportPage() {
             <label className="mt-1 inline-flex min-h-11 items-center gap-2 text-sm sm:min-h-8"><input type="checkbox" className="size-5" checked={mapping.invert} onChange={(e) => set("invert", e.target.checked)} /> My statement lists spending as positive numbers (typical for credit cards)</label>
           )}
           <label className="inline-flex min-h-11 items-center gap-2 text-sm sm:min-h-8"><input type="checkbox" className="size-5" checked={remember} onChange={(e) => setRemember(e.target.checked)} /> Remember these columns for {acct?.name ?? "this account"}</label>
-          <div className="mt-4 flex gap-2"><Button disabled={busy} onClick={stage}>{busy ? "Reading…" : "Continue to review"}</Button><Button variant="ghost" onClick={reset}>Back</Button></div>
+          <div className="mt-4 flex gap-2"><Button disabled={busy || (wrongAccount && !sureAccount)} onClick={stage}>{busy ? "Reading…" : "Continue to review"}</Button><Button variant="ghost" onClick={reset}>Back</Button></div>
         </Card>
       )}
 
@@ -350,12 +367,19 @@ export default function ImportPage() {
             <Card className="!p-3"><p className="text-xs text-muted">Money out / in</p><p className="text-sm font-semibold"><Money minor={detail.summary.money_out_minor} currency={detail.batch.currency} /> / <Money minor={detail.summary.money_in_minor} currency={detail.batch.currency} /></p></Card>
             <Card className={cx("!p-3", detail.summary.uncategorized > 0 && "border-warn/40")}><p className="text-xs text-muted">Need a category</p><p className="text-xl font-semibold">{detail.summary.uncategorized}</p></Card>
           </div>
+          {onCard && backwards && (
+            <div role="alert" className="mb-3 rounded-xl bg-warn/10 px-3 py-3 text-sm">
+              <p><span className="font-semibold">Most of this statement is counted as money paid to the card, not spending.</span> If these are purchases, go back and pick the Cr / Dr column, or tick “My statement lists spending as positive numbers”.</p>
+              <Button variant="soft" className="mt-3" onClick={recheck}>Go back to the columns</Button>
+            </div>
+          )}
           {detail.rejected.length > 0 && <p className="mb-3 rounded-xl bg-warn/10 px-3 py-2 text-sm text-warn">{detail.rejected.length} line{detail.rejected.length > 1 ? "s" : ""} couldn’t be read and were left out. {detail.rejected[0]}</p>}
           {detail.summary.duplicates > 0 && <p className="mb-3 rounded-xl bg-surface-2 px-3 py-2 text-sm text-muted">{detail.summary.duplicates} row{detail.summary.duplicates > 1 ? "s match" : " matches"} transactions you already have, so {detail.summary.duplicates > 1 ? "they’re" : "it’s"} skipped. Untick Skip to bring one in anyway.</p>}
           <div ref={balanceRef}>
             {detail.balance && (
               <StatementBalance check={detail.balance} account={detail.batch.account_name} currency={detail.batch.currency} choice={opening} onChoose={setOpening} missing={openingMissing && !opening} />
             )}
+            {onCard && <BillBalance bill={detail.bill} account={detail.batch.account_name} currency={detail.batch.currency} use={useBill} onUse={setUseBill} />}
             <OtherBalances others={detail.other_balances} currency={detail.batch.currency} included={included} onChoose={(id, yes) => setIncluded((all) => ({ ...all, [id]: yes }))} missing={openingMissing} />
           </div>
           <Card className="!p-0">
@@ -439,37 +463,6 @@ export default function ImportPage() {
           <div className="mt-4 flex gap-2"><Button onClick={reset}>Import another</Button>{detail && <Button variant="ghost" onClick={() => setUndoing({ id: detail.batch.id, name: detail.batch.filename })}>Undo this import</Button>}</div>
         </Card>
       )}
-      {step === "done" && result && stmtOwed && acct && (
-        <Card className="mt-4">
-          {stmtState === "done" ? (
-            <p role="status" className="text-sm">Done. {acct.name} now shows {formatMoney(stmtOwed.owedMinor, acct.currency, profile.locale)} owed as of {fmtDate(stmtOwed.asOf, { month: "short", day: "numeric", year: "numeric" })}, and your available credit follows from your transactions.</p>
-          ) : (
-            <>
-              <h3 className="text-sm font-semibold">Match {acct.name} to this statement?</h3>
-              <p className="mt-1 text-sm text-muted">The statement says <span className="font-semibold">{formatMoney(stmtOwed.owedMinor, acct.currency, profile.locale)}</span> was due on {fmtDate(stmtOwed.asOf, { month: "short", day: "numeric", year: "numeric" })}. We use that to work out what you owed before your first entry, so what you owe today and your available credit come out right.</p>
-              <div className="mt-3 flex gap-2">
-                <Button
-                  disabled={stmtState === "busy"}
-                  onClick={async () => {
-                    setStmtState("busy");
-                    try {
-                      await api(`/accounts/${acct.id}/reconcile`, { method: "POST", body: { balance_minor: -stmtOwed.owedMinor, as_of: stmtOwed.asOf } });
-                      bump();
-                      setStmtState("done");
-                    } catch (e) {
-                      setStmtState("idle");
-                      setError(errMsg(e));
-                    }
-                  }}
-                >
-                  {stmtState === "busy" ? "Matching…" : "Yes, match it"}
-                </Button>
-                <Button variant="ghost" onClick={() => setStmtOwed(null)}>Not now</Button>
-              </div>
-            </>
-          )}
-        </Card>
-      )}
       {step === "done" && result && <div className="mt-4"><LoadedSubscriptionSuggestions /></div>}
 
       <Card className="mt-6">
@@ -504,7 +497,7 @@ export default function ImportPage() {
         open={undoing !== null}
         onClose={() => setUndoing(null)}
         title="Undo this import?"
-        message={<>Every transaction added by “{undoing?.name}” will be removed. Your other transactions stay put. If it changed the account’s opening balance, that goes back too.</>}
+        message={<>Every transaction added by “{undoing?.name}” will be removed. Your other transactions stay put. If it changed the account’s opening balance, that goes back too. A balance you matched to a statement yourself stays as you set it.</>}
         confirmLabel="Undo import"
         danger
         onConfirm={() => undoing && undo(undoing.id)}

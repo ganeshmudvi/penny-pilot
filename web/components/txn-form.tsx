@@ -9,7 +9,7 @@ import { checkForm } from "@/lib/validate";
 import { uuid } from "@/lib/id";
 import { useSession } from "./session";
 import { DateField } from "./date-field";
-import { AmountField, Button, ErrorNote, Field, Input, Segmented, Select } from "./ui";
+import { AmountField, AmountRefused, Button, ErrorNote, Field, Input, Segmented, Select } from "./ui";
 import { FormSkeleton } from "./skeletons";
 
 const LS_ACCOUNT = "fin.lastAccount";
@@ -84,7 +84,8 @@ function Inner({ accounts, categories, initial, onSaved, onOffer }: { accounts: 
 
   const [kind, setKind] = useState<Kind>(initial?.kind ?? "expense");
   const [accountId, setAccountId] = useState(defaultAccount);
-  const [toAccountId, setToAccountId] = useState((received ? initial.account_id : initial?.counterpart_account_id) ?? accounts.find((a) => a.id !== defaultAccount)?.id ?? "");
+  const defaultTo = (received ? initial.account_id : initial?.counterpart_account_id) ?? accounts.find((a) => a.id !== defaultAccount)?.id ?? "";
+  const [toAccountId, setToAccountId] = useState(defaultTo);
   const account = accounts.find((a) => a.id === accountId) ?? accounts[0];
   const sym = currencySymbol(account.currency, profile.locale);
   const multiCurrency = new Set(accounts.map((a) => a.currency)).size > 1 || accounts.some((a) => a.currency !== profile.base_currency);
@@ -92,20 +93,19 @@ function Inner({ accounts, categories, initial, onSaved, onOffer }: { accounts: 
   const [amount, setAmount] = useState(initial ? minorToInput(initial.amount_minor, initial.currency) : "");
   // Money credited to a card is a refund: it takes the category of the spending it gives back.
   const catKindFor = (k: Kind, a?: Account) => (k === "income" && a?.type !== "credit_card" ? "income" : "expense");
-  const [categoryId, setCategoryId] = useState(() => {
-    const c = categories.find((x) => x.id === initial?.category_id);
-    return c && initial && c.kind === catKindFor(initial.kind, account) ? c.id : "";
-  });
+  const saved = categories.find((x) => x.id === initial?.category_id);
+  const savedCategory = saved && initial && saved.kind === catKindFor(initial.kind, accounts.find((a) => a.id === defaultAccount)) ? saved.id : "";
+  const [categoryId, setCategoryId] = useState(savedCategory);
   const [date, setDate] = useState(initial?.occurred_on ?? todayStr());
   const [payee, setPayee] = useState(initial?.payee ?? "");
   const [note, setNote] = useState(initial?.note ?? "");
   const [files, setFiles] = useState<File[]>([]);
   const [tags, setTags] = useState(initial?.tags.join(", ") ?? "");
   // Split mode: the amount divided across categories. null = a single category.
-  const [parts, setParts] = useState<{ category_id: string; amount: string }[] | null>(
-    initial && initial.split_amounts?.length ? initial.split_amounts.map((a, i) => ({ category_id: initial.split_category_ids[i], amount: minorToInput(a, initial.currency) })) : null,
-  );
+  const savedParts = initial?.split_amounts?.length ? initial.split_amounts.map((a, i) => ({ category_id: initial.split_category_ids[i], amount: minorToInput(a, initial.currency) })) : null;
+  const [parts, setParts] = useState<{ category_id: string; amount: string }[] | null>(savedParts);
   const [error, setError] = useState<string | null>(null);
+  const [refused, setRefused] = useState(false);
   const [busy, setBusy] = useState(false);
   const [receiptWarn, setReceiptWarn] = useState<string | null>(null);
   // Other uncategorized entries to the same payee: offered the same category right after saving.
@@ -125,6 +125,15 @@ function Inner({ accounts, categories, initial, onSaved, onOffer }: { accounts: 
   function changeKind(k: Kind) {
     if (k === kind) return;
     setKind(k);
+    if (k === initial?.kind) {
+      // Back to what is saved: everything the switch changed goes back too.
+      setAccountId(defaultAccount);
+      setToAccountId(defaultTo);
+      setCategoryId(savedCategory);
+      setParts(savedParts);
+      home.current = null;
+      return;
+    }
     setCategoryId("");
     setParts(null);
     if (k === "transfer") {
@@ -141,8 +150,12 @@ function Inner({ accounts, categories, initial, onSaved, onOffer }: { accounts: 
       }
       if (!toAccountId || toAccountId === accountId) setToAccountId(accounts.find((a) => a.id !== accountId)?.id ?? "");
     } else if (kind === "transfer") {
-      const back = home.current && [accountId, toAccountId].includes(home.current) ? home.current : k === "income" ? toAccountId : accountId;
+      // A saved transfer goes back to the account its own entry is on, never to the other one.
+      const own = initial?.kind === "transfer" ? initial.own_account_id : home.current && [accountId, toAccountId].includes(home.current) ? home.current : null;
+      const back = own ?? (k === "income" ? toAccountId : accountId);
       if (back) setAccountId(back);
+      const before = categories.find((c) => c.id === initial?.own_category_id);
+      if (before && before.kind === catKindFor(k, accounts.find((a) => a.id === back))) setCategoryId(before.id);
       home.current = null;
     }
   }
@@ -296,9 +309,11 @@ function Inner({ accounts, categories, initial, onSaved, onOffer }: { accounts: 
             placeholder={minorDigits(account.currency) === 0 ? "0" : "0.00"}
             value={amount}
             onChange={(e) => setAmount(e.target.value)}
+            onRefused={setRefused}
             className="bare-input tabular min-w-0 flex-1 bg-transparent text-4xl font-semibold outline-none placeholder:text-muted/40 focus-visible:outline-none"
           />
         </div>
+        {refused && <AmountRefused />}
       </div>
 
       {recent.length > 0 && (

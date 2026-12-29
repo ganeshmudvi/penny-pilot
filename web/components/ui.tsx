@@ -76,8 +76,8 @@ export function Input(p: React.InputHTMLAttributes<HTMLInputElement>) {
 
 /** Text input for an amount that shows the currency symbol, so the unit is never ambiguous. */
 /** Text input that only accepts a valid amount for `currency` and groups digits as you type. */
-export const AmountField = forwardRef<HTMLInputElement, Omit<React.InputHTMLAttributes<HTMLInputElement>, "type"> & { currency: string; allowNegative?: boolean }>(
-  function AmountField({ currency, allowNegative = false, value, onChange, ...p }, fwd) {
+export const AmountField = forwardRef<HTMLInputElement, Omit<React.InputHTMLAttributes<HTMLInputElement>, "type"> & { currency: string; allowNegative?: boolean; onRefused?: (refused: boolean) => void }>(
+  function AmountField({ currency, allowNegative = false, onRefused, value, onChange, ...p }, fwd) {
     const { profile } = useSession();
     const shown = formatAmountInput(String(value ?? ""), currency, profile.locale, allowNegative);
     return (
@@ -89,6 +89,9 @@ export const AmountField = forwardRef<HTMLInputElement, Omit<React.InputHTMLAttr
         autoComplete="off"
         onChange={(e) => {
           const el = e.target;
+          // Dropping a key without a word looks like it was taken: 1e5 would quietly read as 15.
+          const pasted = (e.nativeEvent as InputEvent).inputType === "insertFromPaste";
+          onRefused?.((!allowNegative && /[-\u2212]/.test(el.value)) || (!pasted && /[a-z]/i.test(((e.nativeEvent as InputEvent).data ?? ""))));
           // Keep the caret next to the same digit after reformatting (matters when editing mid-number).
           const sig = (str: string) => str.replace(/[^\d.\-]/g, "").length;
           const before = sig(el.value.slice(0, el.selectionStart ?? el.value.length));
@@ -104,20 +107,30 @@ export const AmountField = forwardRef<HTMLInputElement, Omit<React.InputHTMLAttr
   },
 );
 
+/** Says why a key did nothing in an amount. */
+export function AmountRefused({ negative }: { negative?: boolean }) {
+  return <span role="status" className="mt-1.5 block text-xs text-warn">{negative ? "Only numbers can go here." : "Only numbers above zero can go here, so no minus sign or letters."}</span>;
+}
+
 export function AmountInput({ currency, className, allowNegative, ...p }: React.InputHTMLAttributes<HTMLInputElement> & { currency: string; allowNegative?: boolean }) {
   const { profile } = useSession();
   const sym = currencySymbol(currency, profile.locale);
+  const [refused, setRefused] = useState(false);
   // Symbol and input are flex siblings, so the gap is constant whatever the symbol's width (₹, $, CHF, د.إ).
   return (
+    <>
     <div className={cx(fieldCls, "has-[[aria-invalid=true]]:border-expense flex items-center gap-2 focus-within:outline focus-within:outline-2 focus-within:outline-offset-2 focus-within:outline-[var(--brand)]")}>
       <span aria-hidden className="shrink-0 text-muted">{sym}</span>
       <AmountField
         {...p}
         currency={currency}
         allowNegative={allowNegative}
+        onRefused={setRefused}
         className={cx("bare-input tabular min-w-0 flex-1 self-stretch bg-transparent outline-none focus-visible:outline-none", className)}
       />
     </div>
+    {refused && <AmountRefused negative={allowNegative} />}
+    </>
   );
 }
 

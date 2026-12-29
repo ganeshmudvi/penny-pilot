@@ -12,6 +12,7 @@ use uuid::Uuid;
 
 use crate::{
     auth::AuthUser,
+    corrections::{change_rule, forget_rule, RuleChange},
     error::{AppError, AppResult},
     reports::subscription_totals,
     txns::{create_txn, NewTxn},
@@ -55,7 +56,12 @@ pub fn next_date(
 }
 
 /// First due date on or after `start`, snapped to the rule's anchor (day of month / last day) for monthly and yearly rules.
-fn first_run_on(freq: &str, anchor_day: u32, last_day: bool, start: NaiveDate) -> NaiveDate {
+pub(crate) fn first_run_on(
+    freq: &str,
+    anchor_day: u32,
+    last_day: bool,
+    start: NaiveDate,
+) -> NaiveDate {
     if freq != "monthly" && freq != "yearly" {
         return start;
     }
@@ -70,7 +76,7 @@ fn first_run_on(freq: &str, anchor_day: u32, last_day: bool, start: NaiveDate) -
 }
 
 /// Distinguishes a missing JSON field (leave alone) from an explicit null (clear it).
-fn double_opt<'de, T, D>(d: D) -> Result<Option<Option<T>>, D::Error>
+pub(crate) fn double_opt<'de, T, D>(d: D) -> Result<Option<Option<T>>, D::Error>
 where
     T: Deserialize<'de>,
     D: serde::Deserializer<'de>,
@@ -97,6 +103,8 @@ pub struct Rule {
     pub day_of_month: Option<i32>,
     pub last_day_of_month: bool,
     pub start_on: NaiveDate,
+    /// The first payment it covers: earlier than `start_on` for a plan made from payments already recorded.
+    pub first_on: NaiveDate,
     pub end_on: Option<NaiveDate>,
     pub max_occurrences: Option<i32>,
     pub occurrences_generated: i32,
@@ -109,9 +117,11 @@ pub struct Rule {
     pub variable: bool,
 }
 
-const RULE_SELECT: &str = "SELECT r.id, r.user_id, r.kind, r.amount_minor, r.account_id, a.name AS account_name, a.currency,
+pub(crate) const RULE_SELECT: &str = "SELECT r.id, r.user_id, r.kind, r.amount_minor, r.account_id, a.name AS account_name, a.currency,
         r.to_account_id, r.category_id, c.name AS category_name, r.payee, r.note, r.frequency, r.interval_n,
-        r.day_of_month, r.last_day_of_month, r.start_on, r.end_on, r.max_occurrences, r.occurrences_generated,
+        r.day_of_month, r.last_day_of_month, r.start_on,
+        LEAST(r.start_on, (SELECT MIN(fo.due_on) FROM recurring_occurrences fo WHERE fo.rule_id = r.id AND fo.transaction_id IS NOT NULL)) AS first_on,
+        r.end_on, r.max_occurrences, r.occurrences_generated,
         r.next_run_on, r.mode, r.status, s.id AS subscription_id, s.service_name, r.variable
      FROM recurring_rules r
      JOIN accounts a ON a.id = r.account_id
@@ -119,12 +129,12 @@ const RULE_SELECT: &str = "SELECT r.id, r.user_id, r.kind, r.amount_minor, r.acc
      LEFT JOIN subscriptions s ON s.rule_id = r.id";
 
 impl Rule {
-    fn anchor(&self) -> u32 {
+    pub(crate) fn anchor(&self) -> u32 {
         self.day_of_month
             .map(|d| d as u32)
             .unwrap_or_else(|| self.start_on.day())
     }
-    fn next_after(&self, from: NaiveDate) -> NaiveDate {
+    pub(crate) fn next_after(&self, from: NaiveDate) -> NaiveDate {
         next_date(
             &self.frequency,
             self.interval_n,
@@ -134,7 +144,7 @@ impl Rule {
         )
     }
     /// Whether a rule that has just generated `generated` occurrences and has `next` due is finished.
-    fn finished(&self, generated: i32, next: NaiveDate) -> bool {
+    pub(crate) fn finished(&self, generated: i32, next: NaiveDate) -> bool {
         self.end_on.is_some_and(|e| next > e)
             || self.max_occurrences.is_some_and(|m| generated >= m)
     }
@@ -142,7 +152,7 @@ impl Rule {
 
 // ---------- Worker ----------
 
-async fn post_occurrence(
+pub(crate) async fn post_occurrence(
     conn: &mut PgConnection,
     rule: &Rule,
     occ_id: Uuid,
@@ -200,7 +210,7 @@ async fn post_occurrence(
 
 /// How many days from its due date an entry can be and still count as that payment. Narrow for frequent rules, so one
 /// payment can't be mistaken for a neighbouring occurrence.
-fn match_window(frequency: &str, interval: i32) -> i32 {
+pub(crate) fn match_window(frequency: &str, interval: i32) -> i32 {
     match (frequency, interval) {
         ("daily", _) => 0,
         ("weekly", 1) => 2,
@@ -254,6 +264,7 @@ async fn expense_to_transfer(
     amount: i64,
 ) -> AppResult<()> {
     let pair = Uuid::new_v4();
+    crate::txns::keep_before(conn, tid).await?;
     sqlx::query(
         "UPDATE transactions SET kind = 'transfer', category_id = NULL, transfer_pair_id = $2, transfer_dir = 'out',
                 recurring_rule_id = $3, updated_at = now() WHERE id = $1",
@@ -330,7 +341,7 @@ pub(crate) async fn adopt_past_transfers(
 
 /// A charge the user already has (typically imported from a statement) that matches a due occurrence: same account,
 /// kind and amount, dated within a few days. It is adopted as that occurrence instead of posting a duplicate.
-async fn adopt_existing(
+pub(crate) async fn adopt_existing(
     conn: &mut PgConnection,
     rule: &Rule,
     occ_id: Uuid,
@@ -378,6 +389,85 @@ async fn adopt_existing(
     Ok(true)
 }
 
+/// Creates every occurrence of `rule` due up to `today`, and saves where it has got to.
+pub(crate) async fn catch_up(
+    conn: &mut PgConnection,
+    rule: &mut Rule,
+    today: NaiveDate,
+) -> AppResult<usize> {
+    let mut posted = 0;
+    let mut guard = 0;
+    while rule.status == "active" && rule.next_run_on <= today && guard < 1000 {
+        guard += 1;
+        let due_on = rule.next_run_on;
+        if rule.end_on.is_some_and(|e| due_on > e) {
+            // The end date moved before this date: finish the rule instead of posting past it.
+            rule.status = "ended".into();
+            break;
+        }
+        let occ: Option<Uuid> = sqlx::query_scalar(
+            "INSERT INTO recurring_occurrences (rule_id, user_id, due_on) VALUES ($1,$2,$3)
+             ON CONFLICT (rule_id, due_on) DO NOTHING RETURNING id",
+        )
+        .bind(rule.id)
+        .bind(rule.user_id)
+        .bind(due_on)
+        .fetch_optional(&mut *conn)
+        .await?;
+        // A date the user already touched ("this occurrence only") exists before the worker gets there:
+        // skipped ones stay skipped; pending ones carry their own amount.
+        let (occ, amount_for_post) = match occ {
+            Some(id) => (Some(id), rule.amount_minor),
+            None => {
+                let pre: Option<(Uuid, Option<i64>)> = sqlx::query_as(
+                    "SELECT id, amount_override FROM recurring_occurrences
+                     WHERE rule_id = $1 AND due_on = $2 AND status = 'pending' AND transaction_id IS NULL",
+                )
+                .bind(rule.id)
+                .bind(due_on)
+                .fetch_optional(&mut *conn)
+                .await?;
+                match pre {
+                    Some((id, over)) => (Some(id), over.unwrap_or(rule.amount_minor)),
+                    None => (None, rule.amount_minor),
+                }
+            }
+        };
+        let adopted = match occ {
+            Some(occ_id) => adopt_existing(conn, rule, occ_id, due_on, amount_for_post).await?,
+            None => false,
+        };
+        if let (Some(occ_id), false) = (occ, adopted) {
+            posted += 1;
+            if rule.mode == "auto_post" {
+                // Savepoint: if posting fails (e.g. invalid account), leave it pending for review.
+                let mut sp = conn.begin().await?;
+                match post_occurrence(&mut sp, rule, occ_id, due_on, amount_for_post).await {
+                    Ok(_) => sp.commit().await?,
+                    Err(e) => {
+                        tracing::warn!("auto-post failed for rule {}: {e}", rule.id);
+                        sp.rollback().await?;
+                    }
+                }
+            }
+        }
+        rule.occurrences_generated += 1;
+        let next = rule.next_after(due_on);
+        rule.next_run_on = next;
+        if rule.finished(rule.occurrences_generated, next) {
+            rule.status = "ended".into();
+        }
+    }
+    sqlx::query("UPDATE recurring_rules SET next_run_on = $2, occurrences_generated = $3, status = $4 WHERE id = $1")
+        .bind(rule.id)
+        .bind(rule.next_run_on)
+        .bind(rule.occurrences_generated)
+        .bind(&rule.status)
+        .execute(&mut *conn)
+        .await?;
+    Ok(posted)
+}
+
 /// Generates every due occurrence for every active rule. Safe to run concurrently or repeatedly:
 /// rows are claimed with SKIP LOCKED and (rule_id, due_on) is unique. Catches up after downtime.
 pub async fn run_due(pool: &PgPool, cache: Option<&crate::cache::Cache>) -> AppResult<usize> {
@@ -402,77 +492,7 @@ pub async fn run_due(pool: &PgPool, cache: Option<&crate::cache::Cache>) -> AppR
             continue; // another worker has it, or it changed
         };
 
-        let mut guard = 0;
-        while rule.status == "active" && rule.next_run_on <= today && guard < 1000 {
-            guard += 1;
-            let due_on = rule.next_run_on;
-            if rule.end_on.is_some_and(|e| due_on > e) {
-                // The end date moved before this date: finish the rule instead of posting past it.
-                rule.status = "ended".into();
-                break;
-            }
-            let occ: Option<Uuid> = sqlx::query_scalar(
-                "INSERT INTO recurring_occurrences (rule_id, user_id, due_on) VALUES ($1,$2,$3)
-                 ON CONFLICT (rule_id, due_on) DO NOTHING RETURNING id",
-            )
-            .bind(rule.id)
-            .bind(rule.user_id)
-            .bind(due_on)
-            .fetch_optional(&mut *tx)
-            .await?;
-            // A date the user already touched ("this occurrence only") exists before the worker gets there:
-            // skipped ones stay skipped; pending ones carry their own amount.
-            let (occ, amount_for_post) = match occ {
-                Some(id) => (Some(id), rule.amount_minor),
-                None => {
-                    let pre: Option<(Uuid, Option<i64>)> = sqlx::query_as(
-                        "SELECT id, amount_override FROM recurring_occurrences
-                         WHERE rule_id = $1 AND due_on = $2 AND status = 'pending' AND transaction_id IS NULL",
-                    )
-                    .bind(rule.id)
-                    .bind(due_on)
-                    .fetch_optional(&mut *tx)
-                    .await?;
-                    match pre {
-                        Some((id, over)) => (Some(id), over.unwrap_or(rule.amount_minor)),
-                        None => (None, rule.amount_minor),
-                    }
-                }
-            };
-            let adopted = match occ {
-                Some(occ_id) => {
-                    adopt_existing(&mut tx, &rule, occ_id, due_on, amount_for_post).await?
-                }
-                None => false,
-            };
-            if let (Some(occ_id), false) = (occ, adopted) {
-                generated_total += 1;
-                if rule.mode == "auto_post" {
-                    // Savepoint: if posting fails (e.g. invalid account), leave it pending for review.
-                    let mut sp = tx.begin().await?;
-                    match post_occurrence(&mut sp, &rule, occ_id, due_on, amount_for_post).await {
-                        Ok(_) => sp.commit().await?,
-                        Err(e) => {
-                            tracing::warn!("auto-post failed for rule {}: {e}", rule.id);
-                            sp.rollback().await?;
-                        }
-                    }
-                }
-            }
-            rule.occurrences_generated += 1;
-            let next = rule.next_after(due_on);
-            rule.next_run_on = next;
-            if rule.finished(rule.occurrences_generated, next) {
-                rule.status = "ended".into();
-            }
-        }
-        sqlx::query("UPDATE recurring_rules SET next_run_on = $2, occurrences_generated = $3, status = $4 WHERE id = $1")
-            .bind(rule.id)
-            .bind(rule.next_run_on)
-            .bind(rule.occurrences_generated)
-            .bind(&rule.status)
-            .execute(&mut *tx)
-            .await?;
+        generated_total += catch_up(&mut tx, &mut rule, today).await?;
         tx.commit().await?;
         // Whoever's request or timer brought us here, it is the rule's owner whose figures changed.
         if let Some(c) = cache {
@@ -493,6 +513,7 @@ pub async fn run_reminders(pool: &PgPool) -> AppResult<()> {
          WHERE s.cancelled_at IS NULL AND r.status = 'active'
            AND r.next_run_on BETWEEN (now() AT TIME ZONE u.timezone)::date
                                  AND (now() AT TIME ZONE u.timezone)::date + s.remind_days_before
+           AND NOT EXISTS (SELECT 1 FROM recurring_occurrences o WHERE o.rule_id = r.id AND o.due_on = r.next_run_on AND o.status = 'skipped')
          ON CONFLICT (user_id, dedupe_key) DO NOTHING",
     )
     .execute(pool)
@@ -543,6 +564,16 @@ pub(crate) struct NewRule {
     pub(crate) mode: Option<String>,
     pub(crate) variable: Option<bool>,
     pub(crate) subscription: Option<SubscriptionInput>,
+}
+
+pub(crate) fn billing_cycle(frequency: &str, interval: i32) -> String {
+    match (frequency, interval) {
+        ("monthly", 1) => "monthly".to_string(),
+        ("monthly", 3) => "quarterly".to_string(),
+        ("yearly", 1) => "yearly".to_string(),
+        ("weekly", 1) => "weekly".to_string(),
+        (f, n) => format!("every {n} {f}"),
+    }
 }
 
 pub(crate) async fn insert_rule(
@@ -676,13 +707,7 @@ pub(crate) async fn insert_rule(
         if name.is_empty() {
             return Err(AppError::BadRequest("service name is required".into()));
         }
-        let cycle = match (req.frequency.as_str(), interval) {
-            ("monthly", 1) => "monthly".to_string(),
-            ("monthly", 3) => "quarterly".to_string(),
-            ("yearly", 1) => "yearly".to_string(),
-            ("weekly", 1) => "weekly".to_string(),
-            (f, n) => format!("every {n} {f}"),
-        };
+        let cycle = billing_cycle(&req.frequency, interval);
         let cancel_url = sub
             .cancel_url
             .as_deref()
@@ -729,14 +754,105 @@ async fn load_rule(state: &AppState, user_id: Uuid, id: Uuid) -> AppResult<Rule>
         .await?)
 }
 
-async fn list_rules(State(state): State<AppState>, user: AuthUser) -> AppResult<Json<Vec<Rule>>> {
+/// One date still to come: skipped, or with an amount of its own, if it was changed by itself.
+#[derive(Clone, Serialize)]
+pub(crate) struct Coming {
+    pub date: NaiveDate,
+    pub amount_minor: i64,
+    pub skipped: bool,
+}
+
+/// How many dates ahead can be changed one by one from the list.
+const COMING: usize = 12;
+
+/// The next dates of every active rule, in order.
+pub(crate) async fn coming(
+    state: &AppState,
+    user_id: Uuid,
+    rules: &[Rule],
+) -> AppResult<HashMap<Uuid, Vec<Coming>>> {
+    let marks: HashMap<(Uuid, NaiveDate), (String, Option<i64>)> =
+        sqlx::query_as::<_, (Uuid, NaiveDate, String, Option<i64>)>(
+            "SELECT o.rule_id, o.due_on, o.status, o.amount_override
+             FROM recurring_occurrences o JOIN recurring_rules r ON r.id = o.rule_id
+             WHERE o.user_id = $1 AND o.due_on >= r.next_run_on AND o.status IN ('pending','skipped')",
+        )
+        .bind(user_id)
+        .fetch_all(&state.db)
+        .await?
+        .into_iter()
+        .map(|(r, d, st, a)| ((r, d), (st, a)))
+        .collect();
+    Ok(rules
+        .iter()
+        .filter(|r| r.status == "active")
+        .map(|r| {
+            let (mut dates, mut d, mut n) = (vec![], r.next_run_on, r.occurrences_generated);
+            while dates.len() < COMING && !r.finished(n, d) {
+                let mark = marks.get(&(r.id, d));
+                dates.push(Coming {
+                    date: d,
+                    amount_minor: mark.and_then(|m| m.1).unwrap_or(r.amount_minor),
+                    skipped: mark.is_some_and(|m| m.0 == "skipped"),
+                });
+                n += 1;
+                d = r.next_after(d);
+            }
+            (r.id, dates)
+        })
+        .collect())
+}
+
+/// The next date each active rule will really be paid on, leaving out the ones the user skipped.
+pub(crate) async fn next_paid(
+    state: &AppState,
+    user_id: Uuid,
+) -> AppResult<HashMap<Uuid, NaiveDate>> {
+    let rules = sqlx::query_as::<_, Rule>(&format!(
+        "{RULE_SELECT} WHERE r.user_id = $1 AND r.status = 'active'"
+    ))
+    .bind(user_id)
+    .fetch_all(&state.db)
+    .await?;
+    Ok(coming(state, user_id, &rules)
+        .await?
+        .into_iter()
+        .filter_map(|(id, dates)| Some((id, dates.iter().find(|c| !c.skipped)?.date)))
+        .collect())
+}
+
+#[derive(Serialize)]
+struct Listed {
+    #[serde(flatten)]
+    rule: Rule,
+    coming: Vec<Coming>,
+    /// It pays into an investment plan, which is where it is started again or removed.
+    plan: bool,
+}
+
+async fn list_rules(State(state): State<AppState>, user: AuthUser) -> AppResult<Json<Vec<Listed>>> {
     let sql =
         format!("{RULE_SELECT} WHERE r.user_id = $1 ORDER BY r.status = 'ended', r.next_run_on");
+    let rules = sqlx::query_as::<_, Rule>(&sql)
+        .bind(user.id)
+        .fetch_all(&state.db)
+        .await?;
+    let plans: Vec<Uuid> = sqlx::query_scalar(
+        "SELECT rule_id FROM investment_plans WHERE user_id = $1 AND rule_id IS NOT NULL",
+    )
+    .bind(user.id)
+    .fetch_all(&state.db)
+    .await?;
+    let mut dates = coming(&state, user.id, &rules).await?;
     Ok(Json(
-        sqlx::query_as::<_, Rule>(&sql)
-            .bind(user.id)
-            .fetch_all(&state.db)
-            .await?,
+        rules
+            .into_iter()
+            .map(|rule| Listed {
+                coming: dates.remove(&rule.id).unwrap_or_default(),
+                plan: plans.contains(&rule.id),
+                rule,
+            })
+            .collect(),
     ))
 }
 
@@ -751,169 +867,28 @@ async fn create_rule(
     Ok(Json(load_rule(&state, user.id, id).await?))
 }
 
-#[derive(Deserialize)]
-struct UpdateRule {
-    status: Option<String>,
-    mode: Option<String>,
-    amount_minor: Option<i64>,
-    /// Omit to keep, null (or empty) to clear.
-    #[serde(default, deserialize_with = "double_opt")]
-    payee: Option<Option<String>>,
-    #[serde(default, deserialize_with = "double_opt")]
-    note: Option<Option<String>>,
-    #[serde(default, deserialize_with = "double_opt")]
-    end_on: Option<Option<NaiveDate>>,
-    variable: Option<bool>,
-    /// "future" (default): this and later occurrences. "all": also rewrite transactions already posted by this rule.
-    scope: Option<String>,
-}
-
-/// Edits apply to this rule's future occurrences. Already-posted transactions are left untouched;
-/// use the per-occurrence "post with amount" action for a one-off change.
+/// Changes a rule, for the payments still to come or (scope "all") as if it had been entered this way from the start.
 async fn update_rule(
     State(state): State<AppState>,
     user: AuthUser,
     Path(id): Path<Uuid>,
-    Json(req): Json<UpdateRule>,
+    Json(req): Json<RuleChange>,
 ) -> AppResult<Json<Rule>> {
-    let rule = load_rule(&state, user.id, id).await?;
-    // Everything is validated before the first write.
-    if req
-        .scope
-        .as_deref()
-        .is_some_and(|s| s != "future" && s != "all")
-    {
-        return Err(AppError::BadRequest("scope must be future or all".into()));
-    }
-    if req
-        .amount_minor
-        .is_some_and(|a| !(1..=100_000_000_000_000).contains(&a))
-    {
+    let (today, _) = crate::insights::today_for(&state, user.id).await?;
+    let mut tx = state.db.begin().await?;
+    let plan: bool =
+        sqlx::query_scalar("SELECT EXISTS (SELECT 1 FROM investment_plans WHERE rule_id = $1)")
+            .bind(id)
+            .fetch_one(&mut *tx)
+            .await?;
+    if plan && (req.kind.is_some() || req.to_account_id.is_some()) {
         return Err(AppError::BadRequest(
-            "amount must be greater than zero".into(),
+            "this belongs to an investment plan, so change its type under Investments".into(),
         ));
     }
-    if req
-        .mode
-        .as_deref()
-        .is_some_and(|m| m != "auto_post" && m != "confirm")
-    {
-        return Err(AppError::BadRequest("invalid mode".into()));
-    }
-    if let Some(Some(e)) = req.end_on {
-        let latest = chrono::Utc::now().date_naive() + Duration::days(3660);
-        if e < rule.start_on {
-            return Err(AppError::BadRequest(
-                "the end date can't be before the start date".into(),
-            ));
-        }
-        if e > latest {
-            return Err(AppError::BadRequest(
-                "the end date must be within ten years from now".into(),
-            ));
-        }
-    }
-    let mut new_next = rule.next_run_on;
-    if let Some(s) = &req.status {
-        match (rule.status.as_str(), s.as_str()) {
-            (_, "paused") if rule.status == "active" => {}
-            ("paused", "active") => {
-                // Resuming skips what was missed while paused instead of back-filling it.
-                let today: NaiveDate = sqlx::query_scalar(
-                    "SELECT (now() AT TIME ZONE timezone)::date FROM users WHERE id = $1",
-                )
-                .bind(user.id)
-                .fetch_one(&state.db)
-                .await?;
-                let mut guard = 0;
-                while new_next < today && guard < 5000 {
-                    new_next = rule.next_after(new_next);
-                    guard += 1;
-                }
-            }
-            (_, "ended") => {}
-            (cur, new) if cur == new => {}
-            _ => return Err(AppError::BadRequest("invalid status change".into())),
-        }
-    }
-    let clean = |v: &Option<Option<String>>| -> (bool, Option<String>) {
-        match v {
-            None => (false, None),
-            Some(inner) => (
-                true,
-                inner
-                    .as_deref()
-                    .map(str::trim)
-                    .filter(|s| !s.is_empty())
-                    .map(str::to_string),
-            ),
-        }
-    };
-    let (set_payee, payee) = clean(&req.payee);
-    let (set_note, note) = clean(&req.note);
-    let (set_end, end_on) = match req.end_on {
-        None => (false, None),
-        Some(v) => (true, v),
-    };
-    let mut tx = state.db.begin().await?;
-    sqlx::query(
-        "UPDATE recurring_rules SET status = COALESCE($3, status),
-            mode = CASE WHEN COALESCE($4, variable) THEN 'confirm' ELSE COALESCE($5, mode) END,
-            variable = COALESCE($4, variable),
-            amount_minor = COALESCE($6, amount_minor),
-            payee = CASE WHEN $7 THEN $8 ELSE payee END,
-            note = CASE WHEN $9 THEN $10 ELSE note END,
-            end_on = CASE WHEN $11 THEN $12 ELSE end_on END,
-            next_run_on = $13
-         WHERE id = $1 AND user_id = $2",
-    )
-    .bind(id)
-    .bind(user.id)
-    .bind(&req.status)
-    .bind(req.variable)
-    .bind(&req.mode)
-    .bind(req.amount_minor)
-    .bind(set_payee)
-    .bind(&payee)
-    .bind(set_note)
-    .bind(&note)
-    .bind(set_end)
-    .bind(end_on)
-    .bind(new_next)
-    .execute(&mut *tx)
-    .await?;
-    if req.scope.as_deref() == Some("all") {
-        // Keep the audit trail: snapshot each transaction before it is rewritten.
-        sqlx::query(
-            "INSERT INTO transaction_history (transaction_id, user_id, action, snapshot)
-             SELECT id, user_id, 'rule_edit', to_jsonb(t) FROM transactions t
-             WHERE recurring_rule_id = $1 AND user_id = $2 AND deleted_at IS NULL",
-        )
-        .bind(id)
-        .bind(user.id)
-        .execute(&mut *tx)
-        .await?;
-        sqlx::query(
-            "UPDATE transactions SET amount_minor = COALESCE($3, amount_minor),
-                payee = CASE WHEN $4 THEN $5 ELSE payee END,
-                note = CASE WHEN $6 THEN $7 ELSE note END, updated_at = now()
-             WHERE recurring_rule_id = $1 AND user_id = $2 AND deleted_at IS NULL",
-        )
-        .bind(id)
-        .bind(user.id)
-        .bind(req.amount_minor)
-        .bind(set_payee)
-        .bind(&payee)
-        .bind(set_note)
-        .bind(&note)
-        .execute(&mut *tx)
-        .await?;
-        sqlx::query("SELECT rebalance_splits($1)")
-            .bind(user.id)
-            .execute(&mut *tx)
-            .await?;
-    }
+    change_rule(&mut tx, user.id, id, &req, today).await?;
     tx.commit().await?;
+    run_due(&state.db, state.cache.as_deref()).await?;
     Ok(Json(load_rule(&state, user.id, id).await?))
 }
 
@@ -922,7 +897,7 @@ struct OccurrenceEdit {
     due_on: NaiveDate,
     /// New amount for just this date.
     amount_minor: Option<i64>,
-    /// Skip just this date.
+    /// Skip just this date. False without an amount puts it back to normal.
     skip: Option<bool>,
 }
 
@@ -940,7 +915,9 @@ async fn edit_occurrence(
         ));
     }
     let skip = req.skip.unwrap_or(false);
+    let normal = req.skip == Some(false) && req.amount_minor.is_none();
     if !skip
+        && !normal
         && req
             .amount_minor
             .is_none_or(|a| !(1..=100_000_000_000_000).contains(&a))
@@ -967,6 +944,14 @@ async fn edit_occurrence(
             "that date is not an upcoming occurrence of this rule".into(),
         ));
     }
+    if normal {
+        sqlx::query("DELETE FROM recurring_occurrences WHERE rule_id = $1 AND due_on = $2 AND transaction_id IS NULL")
+            .bind(id)
+            .bind(req.due_on)
+            .execute(&state.db)
+            .await?;
+        return Ok(axum::http::StatusCode::NO_CONTENT);
+    }
     let changed = sqlx::query(
         "INSERT INTO recurring_occurrences (rule_id, user_id, due_on, status, amount_override)
          VALUES ($1,$2,$3,$4,$5)
@@ -989,11 +974,25 @@ async fn edit_occurrence(
     Ok(axum::http::StatusCode::NO_CONTENT)
 }
 
+#[derive(Deserialize)]
+struct EndQuery {
+    /// Remove it altogether, for one that was a mistake. Payments already recorded stay.
+    #[serde(default)]
+    forget: bool,
+}
+
 async fn end_rule(
     State(state): State<AppState>,
     user: AuthUser,
     Path(id): Path<Uuid>,
+    Query(q): Query<EndQuery>,
 ) -> AppResult<Json<serde_json::Value>> {
+    if q.forget {
+        let mut tx = state.db.begin().await?;
+        forget_rule(&mut tx, user.id, id).await?;
+        tx.commit().await?;
+        return Ok(Json(serde_json::json!({ "ok": true })));
+    }
     let n =
         sqlx::query("UPDATE recurring_rules SET status = 'ended' WHERE id = $1 AND user_id = $2")
             .bind(id)
@@ -1391,7 +1390,7 @@ async fn list_subscriptions(
     State(state): State<AppState>,
     user: AuthUser,
 ) -> AppResult<Json<SubsResp>> {
-    let items = sqlx::query_as::<_, SubRow>(
+    let mut items = sqlx::query_as::<_, SubRow>(
         "SELECT s.id, s.rule_id, s.service_name, s.billing_cycle, r.amount_minor,
             ROUND(r.amount_minor::float8 * CASE r.frequency
                 WHEN 'daily' THEN 30.4375 / r.interval_n WHEN 'weekly' THEN 4.348125 / r.interval_n
@@ -1412,6 +1411,12 @@ async fn list_subscriptions(
     .bind(user.id)
     .fetch_all(&state.db)
     .await?;
+    let next = next_paid(&state, user.id).await?;
+    for s in &mut items {
+        if let Some(d) = next.get(&s.rule_id) {
+            s.next_renewal_on = *d;
+        }
+    }
     // Each rounded once from the exact figure, so a yearly plan's yearly total is its real price.
     let (monthly_total_minor, yearly_total_minor) = subscription_totals(&state, user.id).await?;
     let saved_yearly_total_minor: i64 = sqlx::query_scalar(
@@ -1497,7 +1502,7 @@ async fn update_subscription(
         .filter(|s| !s.is_empty());
     let n = sqlx::query(
         "UPDATE subscriptions SET service_name = $3, trial_ends_on = $4, cancel_url = $5, notes = $6, remind_days_before = $7
-         WHERE id = $1 AND user_id = $2 AND cancelled_at IS NULL",
+         WHERE id = $1 AND user_id = $2",
     )
     .bind(id)
     .bind(user.id)
@@ -1533,6 +1538,30 @@ async fn cancel_subscription(
         .execute(&mut *tx)
         .await?;
     tx.commit().await?;
+    Ok(Json(serde_json::json!({ "ok": true })))
+}
+
+/// Undoes a cancellation. It renews again from its next date; nothing is added for the time it was off.
+async fn resume_subscription(
+    State(state): State<AppState>,
+    user: AuthUser,
+    Path(id): Path<Uuid>,
+) -> AppResult<Json<serde_json::Value>> {
+    let (today, _) = crate::insights::today_for(&state, user.id).await?;
+    let mut tx = state.db.begin().await?;
+    let rule_id: Uuid =
+        sqlx::query_scalar("SELECT rule_id FROM subscriptions WHERE id = $1 AND user_id = $2")
+            .bind(id)
+            .bind(user.id)
+            .fetch_one(&mut *tx)
+            .await?;
+    let change = RuleChange {
+        status: Some("active".into()),
+        ..Default::default()
+    };
+    change_rule(&mut tx, user.id, rule_id, &change, today).await?;
+    tx.commit().await?;
+    run_due(&state.db, state.cache.as_deref()).await?;
     Ok(Json(serde_json::json!({ "ok": true })))
 }
 
@@ -1610,8 +1639,9 @@ pub fn routes() -> Router<AppState> {
             axum::routing::patch(update_subscription),
         )
         .route("/subscriptions/{id}/cancel", post(cancel_subscription))
+        .route("/subscriptions/{id}/resume", post(resume_subscription))
         .route("/subscriptions/{id}/price-history", get(price_history))
-        .route("/recurring/suggestions", get(suggestions))
+        .route("/recurring/suggestions", get(list_suggestions))
         .route("/recurring/suggestions/dismiss", post(dismiss_suggestion))
         .route("/notifications", get(list_notifications))
         .route("/notifications/read-all", post(read_all_notifications))
@@ -1667,6 +1697,8 @@ pub(crate) struct Suggestion {
     pub(crate) lapsed: bool,
     /// sip | rd, when the bank's text says so. It only picks the first choice on the form; the user decides.
     investment: Option<&'static str>,
+    /// The user ignored it before. Only listed when asked for.
+    dismissed: bool,
     yearly_cost_minor: i64,
 }
 
@@ -1817,6 +1849,7 @@ fn judge(g: &[Hist], key: String, label: String, today: NaiveDate) -> Option<Sug
         next_on,
         lapsed,
         investment: g.iter().find_map(|h| investment_hint(&h.payee)),
+        dismissed: false,
         yearly_cost_minor: (amt as f64 * (365.0 / typical as f64)).round() as i64,
     })
 }
@@ -1830,10 +1863,26 @@ fn in_order(all: &mut [Suggestion]) {
     });
 }
 
-pub(crate) async fn suggestions(
+#[derive(Deserialize)]
+struct SuggestQuery {
+    /// Look at everything again, including what was ignored before.
+    #[serde(default)]
+    all: bool,
+}
+
+async fn list_suggestions(
     State(state): State<AppState>,
     user: AuthUser,
+    Query(q): Query<SuggestQuery>,
 ) -> AppResult<Json<Vec<Suggestion>>> {
+    Ok(Json(suggestions(&state, user.id, q.all).await?))
+}
+
+pub(crate) async fn suggestions(
+    state: &AppState,
+    user_id: Uuid,
+    all: bool,
+) -> AppResult<Vec<Suggestion>> {
     let rows = sqlx::query_as::<_, Hist>(
         "SELECT btrim(t.payee) AS payee, t.occurred_on, t.amount_minor, t.currency,
                 t.account_id, a.name AS account_name, t.category_id, c.name AS category_name
@@ -1843,13 +1892,13 @@ pub(crate) async fn suggestions(
            AND t.occurred_on >= CURRENT_DATE - $2::int
          ORDER BY t.occurred_on",
     )
-    .bind(user.id)
+    .bind(user_id)
     .bind(LOOK_BACK_DAYS)
     .fetch_all(&state.db)
     .await?;
     let dismissed: std::collections::HashSet<String> =
         sqlx::query_scalar("SELECT payee_key FROM dismissed_suggestions WHERE user_id = $1")
-            .bind(user.id)
+            .bind(user_id)
             .fetch_all(&state.db)
             .await?
             .into_iter()
@@ -1859,7 +1908,7 @@ pub(crate) async fn suggestions(
         "SELECT r.account_id, r.amount_minor, lower(btrim(COALESCE(s.service_name, r.payee, '')))
          FROM recurring_rules r LEFT JOIN subscriptions s ON s.rule_id = r.id WHERE r.user_id = $1 AND r.status <> 'ended'",
     )
-    .bind(user.id)
+    .bind(user_id)
     .fetch_all(&state.db)
     .await?;
     // Already tracked: an active recurring item or subscription on the same account for the same amount.
@@ -1869,7 +1918,7 @@ pub(crate) async fn suggestions(
             .any(|(acct, amt, _)| *acct == s.account_id && *amt == s.amount_minor)
     };
 
-    let (today, _) = crate::insights::today_for(&state, user.id).await?;
+    let (today, _) = crate::insights::today_for(state, user_id).await?;
     let mut out: Vec<Suggestion> = vec![];
     // One group per account and exact amount. A subscription on a credit card is found the same way as one on a bank account.
     let mut by_amount: HashMap<(Uuid, i64), Vec<Hist>> = HashMap::new();
@@ -1881,7 +1930,8 @@ pub(crate) async fn suggestions(
     }
     for ((acct, amount), g) in &by_amount {
         let key = format!("amt:{acct}:{amount}");
-        if dismissed.contains(&key) {
+        let ignored = dismissed.contains(&key);
+        if ignored && !all {
             continue;
         }
         // The name is only a starting point for the user to edit: the bank's own text when it never changes, otherwise generic.
@@ -1891,15 +1941,20 @@ pub(crate) async fn suggestions(
             Some(k) if keys.len() == 1 => title_case(k),
             _ => "Repeated charge".to_string(),
         };
-        if let Some(sg) = judge(g, key, label, today) {
+        if let Some(mut sg) = judge(g, key, label, today) {
+            sg.dismissed = ignored;
             if !is_tracked(&sg) {
                 out.push(sg);
             }
         }
     }
     in_order(&mut out);
-    out.truncate(20);
-    Ok(Json(out))
+    if all {
+        out.sort_by_key(|s| s.dismissed);
+    } else {
+        out.truncate(20);
+    }
+    Ok(out)
 }
 
 #[derive(Deserialize)]

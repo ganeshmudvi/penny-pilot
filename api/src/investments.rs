@@ -15,8 +15,9 @@ use uuid::Uuid;
 use crate::{
     accounts::SIGNED_AMOUNT,
     auth::AuthUser,
+    corrections::{change_rule, undo_rule, RuleChange},
     error::{AppError, AppResult},
-    recurring::{adopt_past_transfers, insert_rule, run_due, NewRule},
+    recurring::{adopt_past_transfers, double_opt, insert_rule, run_due, NewRule},
     AppState,
 };
 
@@ -33,6 +34,8 @@ struct PlanOut {
     currency: String,
     /// What has been put in so far (the plan account's balance).
     invested_minor: i64,
+    /// What had been put in before the first instalment here (the account's opening balance).
+    already_invested_minor: i64,
     /// One instalment (the recurring transfer's amount), if the plan repeats.
     instalment_minor: Option<i64>,
     frequency: Option<String>,
@@ -57,6 +60,7 @@ fn select() -> String {
     format!("SELECT p.id, p.kind, p.name, p.notes, p.account_id, p.rule_id, a.currency,
         (a.opening_balance_minor + COALESCE((SELECT SUM({SIGNED_AMOUNT})
             FROM transactions t WHERE t.account_id = a.id AND t.deleted_at IS NULL), 0))::bigint AS invested_minor,
+        a.opening_balance_minor AS already_invested_minor,
         r.amount_minor AS instalment_minor, r.frequency, r.interval_n,
         CASE WHEN r.status = 'active' THEN r.next_run_on END AS next_instalment_on,
         fa.name AS from_account_name, p.maturity_on,
@@ -72,13 +76,19 @@ fn select() -> String {
 }
 
 async fn list(State(state): State<AppState>, user: AuthUser) -> AppResult<Json<PlansResp>> {
-    let items = sqlx::query_as::<_, PlanOut>(&format!(
+    let mut items = sqlx::query_as::<_, PlanOut>(&format!(
         "{} WHERE p.user_id = $1 ORDER BY (p.closed_at IS NOT NULL), p.created_at",
         select()
     ))
     .bind(user.id)
     .fetch_all(&state.db)
     .await?;
+    let next = crate::recurring::next_paid(&state, user.id).await?;
+    for p in &mut items {
+        if let (Some(due), Some(id)) = (p.next_instalment_on.as_mut(), p.rule_id) {
+            *due = next.get(&id).copied().unwrap_or(*due);
+        }
+    }
     let (invested_total_minor, monthly_total_minor): (i64, i64) = sqlx::query_as(&format!(
         "SELECT COALESCE(SUM(convert_minor(x.invested, x.currency, u.base_currency)), 0)::bigint,
                 COALESCE(SUM(convert_minor(x.monthly, x.currency, u.base_currency)), 0)::bigint
@@ -332,10 +342,28 @@ struct PlanPatch {
     notes: Option<String>,
     /// Always the full value: null clears the date.
     maturity_on: Option<NaiveDate>,
-    /// New instalment for the payments still to come.
-    amount_minor: Option<i64>,
+    kind: Option<String>,
+    already_invested_minor: Option<i64>,
+    /// The instalments: amount, account, dates and how often, for those to come or (scope "all") from the start.
+    #[serde(flatten)]
+    change: RuleFields,
 }
 
+#[derive(Deserialize)]
+struct RuleFields {
+    scope: Option<String>,
+    amount_minor: Option<i64>,
+    from_account_id: Option<Uuid>,
+    frequency: Option<String>,
+    interval_n: Option<i32>,
+    last_day_of_month: Option<bool>,
+    start_on: Option<NaiveDate>,
+    next_run_on: Option<NaiveDate>,
+    #[serde(default, deserialize_with = "double_opt")]
+    end_on: Option<Option<NaiveDate>>,
+}
+
+/// Changes anything about a plan, running or not.
 async fn update(
     State(state): State<AppState>,
     user: AuthUser,
@@ -344,39 +372,199 @@ async fn update(
 ) -> AppResult<Json<PlanOut>> {
     let name = clean_name(&req.name)?;
     let notes = clean_notes(req.notes.as_deref())?;
-    if req.amount_minor.is_some_and(|a| a <= 0) {
+    let f = req.change;
+    if f.amount_minor.is_some_and(|a| a <= 0) {
         return Err(AppError::BadRequest(
             "enter the amount you put in each time".into(),
         ));
     }
+    if req.kind.as_deref().is_some_and(|k| !KINDS.contains(&k)) {
+        return Err(AppError::BadRequest("invalid plan type".into()));
+    }
+    if req
+        .already_invested_minor
+        .is_some_and(|a| !(0..=100_000_000_000_000).contains(&a))
+    {
+        return Err(AppError::BadRequest(
+            "the amount already invested is out of range".into(),
+        ));
+    }
+    let (today, _) = crate::insights::today_for(&state, user.id).await?;
     let mut tx = state.db.begin().await?;
-    let row: Option<(Uuid, Option<Uuid>)> = sqlx::query_as(
-        "UPDATE investment_plans SET name = $3, notes = $4, maturity_on = $5
-         WHERE id = $1 AND user_id = $2 AND closed_at IS NULL RETURNING account_id, rule_id",
+    let (account_id, rule_id, was): (Uuid, Option<Uuid>, String) = sqlx::query_as(
+        "SELECT account_id, rule_id, kind FROM investment_plans WHERE id = $1 AND user_id = $2 FOR UPDATE",
     )
     .bind(id)
     .bind(user.id)
+    .fetch_optional(&mut *tx)
+    .await?
+    .ok_or(AppError::NotFound)?;
+    let kind = req.kind.unwrap_or_else(|| was.clone());
+    sqlx::query(
+        "UPDATE investment_plans SET name = $2, notes = $3, maturity_on = $4, kind = $5 WHERE id = $1",
+    )
+    .bind(id)
     .bind(&name)
     .bind(notes)
     .bind(req.maturity_on)
-    .fetch_optional(&mut *tx)
+    .bind(&kind)
+    .execute(&mut *tx)
     .await?;
-    let (account_id, rule_id) = row.ok_or(AppError::NotFound)?;
-    sqlx::query("UPDATE accounts SET name = $2 WHERE id = $1")
+    sqlx::query("UPDATE accounts SET name = $2, opening_balance_minor = COALESCE($3, opening_balance_minor) WHERE id = $1")
         .bind(account_id)
         .bind(&name)
+        .bind(req.already_invested_minor)
         .execute(&mut *tx)
         .await?;
-    if let (Some(amount), Some(rule_id)) = (req.amount_minor, rule_id) {
-        sqlx::query("UPDATE recurring_rules SET amount_minor = $2, payee = $3 WHERE id = $1 AND status = 'active'")
+    if let Some(from) = f.from_account_id {
+        check_source(&mut tx, user.id, from, account_id).await?;
+    }
+    if let Some(rule_id) = rule_id {
+        let mut change = RuleChange {
+            scope: f.scope,
+            amount_minor: f.amount_minor,
+            account_id: f.from_account_id,
+            frequency: f.frequency,
+            interval_n: f.interval_n,
+            last_day_of_month: f.last_day_of_month,
+            start_on: f.start_on,
+            next_run_on: f.next_run_on,
+            end_on: f.end_on,
+            ..Default::default()
+        };
+        // An FD is one deposit and the others repeat, so going from one to the other was a mistake at the start.
+        if (kind == "fd") != (was == "fd") {
+            change.scope = Some("all".into());
+            change.next_run_on = None;
+            change.max_occurrences = Some((kind == "fd").then_some(1));
+        }
+        if kind == "fd" {
+            change.end_on = Some(None);
+        }
+        // The payments keep the names they have.
+        sqlx::query("UPDATE recurring_rules SET payee = $2 WHERE id = $1")
             .bind(rule_id)
-            .bind(amount)
             .bind(&name)
             .execute(&mut *tx)
             .await?;
+        change_rule(&mut tx, user.id, rule_id, &change, today).await?;
     }
     tx.commit().await?;
+    run_due(&state.db, state.cache.as_deref()).await?;
     Ok(Json(load(&state, user.id, id).await?))
+}
+
+/// The account money comes from: one of the user's own, in the plan's currency. One already in use may be archived.
+async fn check_source(
+    conn: &mut sqlx::PgConnection,
+    uid: Uuid,
+    from: Uuid,
+    plan_account: Uuid,
+) -> AppResult<()> {
+    let found: Option<(String, String)> = sqlx::query_as(
+        "SELECT a.currency, p.currency FROM accounts a, accounts p
+         WHERE a.id = $1 AND a.user_id = $2 AND a.type <> 'investment' AND p.id = $3",
+    )
+    .bind(from)
+    .bind(uid)
+    .bind(plan_account)
+    .fetch_optional(&mut *conn)
+    .await?;
+    let Some((theirs, ours)) = found else {
+        return Err(AppError::BadRequest(
+            "pick the bank or cash account the money comes from".into(),
+        ));
+    };
+    if theirs != ours {
+        return Err(AppError::BadRequest(format!(
+            "this plan is in {ours} and that account is in {theirs}, so money can't move between them. Pick an account in {ours}, or delete the plan and add it again"
+        )));
+    }
+    Ok(())
+}
+
+/// Starts a stopped plan again from its next instalment. The ones missed meanwhile are not made up.
+async fn resume(
+    State(state): State<AppState>,
+    user: AuthUser,
+    Path(id): Path<Uuid>,
+) -> AppResult<Json<PlanOut>> {
+    let (today, _) = crate::insights::today_for(&state, user.id).await?;
+    let mut tx = state.db.begin().await?;
+    let rule_id: Option<Uuid> =
+        sqlx::query_scalar("SELECT rule_id FROM investment_plans WHERE id = $1 AND user_id = $2")
+            .bind(id)
+            .bind(user.id)
+            .fetch_optional(&mut *tx)
+            .await?
+            .ok_or(AppError::NotFound)?;
+    if let Some(rule_id) = rule_id {
+        let change = RuleChange {
+            status: Some("active".into()),
+            ..Default::default()
+        };
+        change_rule(&mut tx, user.id, rule_id, &change, today).await?;
+    }
+    sqlx::query("UPDATE investment_plans SET closed_at = NULL WHERE id = $1")
+        .bind(id)
+        .execute(&mut *tx)
+        .await?;
+    tx.commit().await?;
+    run_due(&state.db, state.cache.as_deref()).await?;
+    Ok(Json(load(&state, user.id, id).await?))
+}
+
+/// Deletes a plan that was a mistake, with its account. Instalments the app added go, and payments that really
+/// happened are ordinary spending again.
+async fn remove(
+    State(state): State<AppState>,
+    user: AuthUser,
+    Path(id): Path<Uuid>,
+) -> AppResult<Json<serde_json::Value>> {
+    let mut tx = state.db.begin().await?;
+    let (account_id, rule_id): (Uuid, Option<Uuid>) = sqlx::query_as(
+        "SELECT account_id, rule_id FROM investment_plans WHERE id = $1 AND user_id = $2 FOR UPDATE",
+    )
+    .bind(id)
+    .bind(user.id)
+    .fetch_optional(&mut *tx)
+    .await?
+    .ok_or(AppError::NotFound)?;
+    if let Some(rule_id) = rule_id {
+        undo_rule(&mut tx, user.id, rule_id).await?;
+    }
+    let (entries, used): (i64, bool) = sqlx::query_as(
+        "SELECT (SELECT count(*) FROM transactions WHERE account_id = $1 AND deleted_at IS NULL),
+                EXISTS (SELECT 1 FROM recurring_rules WHERE account_id = $1 OR to_account_id = $1)
+                OR EXISTS (SELECT 1 FROM import_batches WHERE account_id = $1)",
+    )
+    .bind(account_id)
+    .fetch_one(&mut *tx)
+    .await?;
+    if entries > 0 {
+        return Err(AppError::Conflict(format!(
+            "This plan also has {entries} {} you added yourself. Delete {} or move {} to another account first, then delete the plan.",
+            if entries == 1 { "entry" } else { "entries" },
+            if entries == 1 { "it" } else { "them" },
+            if entries == 1 { "it" } else { "them" },
+        )));
+    }
+    if used {
+        return Err(AppError::Conflict(
+            "This plan's account is used by a recurring item or a statement you imported. Remove that first, then delete the plan.".into(),
+        ));
+    }
+    // Only halves of transfers that are gone are left in it.
+    sqlx::query("DELETE FROM transactions WHERE account_id = $1")
+        .bind(account_id)
+        .execute(&mut *tx)
+        .await?;
+    sqlx::query("DELETE FROM accounts WHERE id = $1")
+        .bind(account_id)
+        .execute(&mut *tx)
+        .await?;
+    tx.commit().await?;
+    Ok(Json(serde_json::json!({ "ok": true })))
 }
 
 /// Stops the plan: no more instalments are created. What was put in so far stays in the account and in history.
@@ -407,6 +595,7 @@ async fn stop(
 pub fn routes() -> Router<AppState> {
     Router::new()
         .route("/investments", get(list).post(create))
-        .route("/investments/{id}", patch(update))
+        .route("/investments/{id}", patch(update).delete(remove))
+        .route("/investments/{id}/resume", post(resume))
         .route("/investments/{id}/stop", post(stop))
 }

@@ -4,6 +4,7 @@ import { api, errMsg, type Suggestion } from "@/lib/api";
 import { useApi } from "@/lib/hooks";
 import { fmtDate, minorDigits, parseAmount } from "@/lib/format";
 import { useSession } from "./session";
+import { ListSkeleton } from "./skeletons";
 import { AmountInput, Button, Card, CardTitle, ErrorNote, Field, Input, Modal, Money, Segmented, Select, cx } from "./ui";
 
 const EVERY: Record<string, string> = { weekly: "every week", monthly: "every month", yearly: "every year" };
@@ -113,6 +114,43 @@ export function SubscriptionSuggestions({ source, title = "Is this a subscriptio
         {picked && <AddFromSuggestion key={picked.key} s={picked} usual={usual} onDone={() => { setPicked(null); bump(); }} />}
       </Modal>
     </Card>
+  );
+}
+
+/** Looks through the transactions again, on request, including what was ignored before. */
+export function FindSubscriptions() {
+  const { bump } = useSession();
+  const { data, error } = useApi<Suggestion[]>("/recurring/suggestions?all=true");
+  const [picked, setPicked] = useState<Suggestion | null>(null);
+  if (error) return <ErrorNote message={error} />;
+  if (!data) return <ListSkeleton rows={4} />;
+  if (picked) {
+    return (
+      <div className="grid grid-cols-1 gap-4">
+        <Button variant="ghost" className="-ml-4 justify-self-start" onClick={() => setPicked(null)}><span aria-hidden>‹</span> Back to the list</Button>
+        <AddFromSuggestion key={picked.key} s={picked} usual="subscription" onDone={() => { setPicked(null); bump(); }} />
+      </div>
+    );
+  }
+  if (data.length === 0) {
+    return <p className="text-sm text-muted">Nothing new was found. We look back 14 months for the same amount leaving the same account on about the same day, at least twice. Import more statements to give it more to go on, or add a subscription yourself.</p>;
+  }
+  return (
+    <>
+      <p className="text-sm text-muted">Payments of the same amount on about the same day, from the last 14 months. Ones you ignored before are included.</p>
+      <ul className="mt-2 divide-y divide-border">
+        {data.map((s) => (
+          <li key={s.key} className="flex items-center gap-3 py-3">
+            <div className="min-w-0 flex-1">
+              <p className="truncate font-medium">{s.payee}</p>
+              <p className="text-xs text-muted"><Money minor={s.amount_minor} currency={s.currency} /> {cadence(s)} from {s.account_name}</p>
+              <p className="text-xs text-muted">{s.dismissed ? "Ignored before · " : ""}{s.lapsed ? "may have ended, last paid" : "last paid"} {fmtDate(s.last_on, { month: "short", day: "numeric", year: "numeric" })}</p>
+            </div>
+            <Button variant="soft" onClick={() => setPicked(s)} aria-label={`Add ${s.payee}`}>Add</Button>
+          </li>
+        ))}
+      </ul>
+    </>
   );
 }
 

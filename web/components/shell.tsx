@@ -199,8 +199,8 @@ export function Shell({ children }: { children: React.ReactNode }) {
     setCollapsed(next);
   };
   const bump = useCallback(() => setRefreshKey((k) => k + 1), []);
-  const [toast, setToast] = useState<{ id: number; text: string } | null>(null);
-  const notify = useCallback((text: string) => setToast((t) => ({ id: (t?.id ?? 0) + 1, text })), []);
+  const [toast, setToast] = useState<{ id: number; text: string; action?: { label: string; run: () => void } } | null>(null);
+  const notify = useCallback((text: string, action?: { label: string; run: () => void }) => setToast((t) => ({ id: (t?.id ?? 0) + 1, text, action })), []);
   const openAdd = useCallback(() => setAdding(true), []);
   useEffect(() => {
     if (!toast) return;
@@ -340,8 +340,9 @@ export function Shell({ children }: { children: React.ReactNode }) {
       </div>
 
       {toast && (
-        <div key={toast.id} role="alert" className="toast fixed inset-x-4 bottom-[calc(6rem+env(safe-area-inset-bottom))] z-40 mx-auto flex max-w-md items-center gap-2 rounded-2xl border border-expense/40 bg-surface py-1.5 pl-4 pr-1.5 text-sm shadow-xl lg:bottom-6">
+        <div key={toast.id} role={toast.action ? "status" : "alert"} className={cx("toast fixed inset-x-4 bottom-[calc(6rem+env(safe-area-inset-bottom))] z-40 mx-auto flex max-w-md items-center gap-2 rounded-2xl border bg-surface py-1.5 pl-4 pr-1.5 text-sm shadow-xl lg:bottom-6", toast.action ? "border-border" : "border-expense/40")}>
           <span className="min-w-0 flex-1 py-1.5">{toast.text}</span>
+          {toast.action && <Button variant="soft" onClick={() => { toast.action?.run(); setToast(null); }}>{toast.action.label}</Button>}
           <button type="button" aria-label="Dismiss message" onClick={() => setToast(null)} className="grid size-11 shrink-0 place-items-center rounded-full text-muted hover:bg-surface-2">✕</button>
         </div>
       )}

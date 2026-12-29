@@ -6,9 +6,9 @@ import { api, errMsg, type Account, type Category, type Txn, type TxnList } from
 import { useApi, useDebounced } from "@/lib/hooks";
 import { fmtDate } from "@/lib/format";
 import { useSession } from "@/components/session";
-import { Button, Card, Empty, ErrorNote, Input, Modal, PageHeader, Select } from "@/components/ui";
+import { Button, Card, Empty, ErrorNote, Input, PageHeader, Select } from "@/components/ui";
 import { TxnRow } from "@/components/txn-row";
-import { TxnForm } from "@/components/txn-form";
+import { TxnEditModal } from "@/components/txn-edit-modal";
 import { CardListSkeleton, ListSkeleton } from "@/components/skeletons";
 
 const PAGE = 50;
@@ -36,7 +36,7 @@ export default function TransactionsPage() {
 }
 
 function Transactions() {
-  const { refreshKey, bump, notify, openAdd } = useSession();
+  const { refreshKey, openAdd } = useSession();
   const accounts = useApi<Account[]>("/accounts");
   const categories = useApi<Category[]>("/categories");
   const params = useSearchParams();
@@ -48,8 +48,6 @@ function Transactions() {
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState<string | null>(null);
   const [editing, setEditing] = useState<Txn | null>(null);
-  const [confirmDelete, setConfirmDelete] = useState(false);
-  const [offering, setOffering] = useState(false);
   // Deleted here and already gone from the list, before the server has confirmed it.
   const [removed, setRemoved] = useState<Set<string>>(new Set());
 
@@ -126,20 +124,6 @@ function Transactions() {
   const setFilter = (k: keyof Filters, v: string) => setFilters((f) => ({ ...f, [k]: v }));
   const active = Object.values(filters).some(Boolean);
 
-  async function remove() {
-    if (!editing) return;
-    const t = editing;
-    setEditing(null);
-    setConfirmDelete(false);
-    setRemoved((s) => new Set(s).add(t.id));
-    try {
-      await api(`/transactions/${t.id}`, { method: "DELETE" });
-      bump();
-    } catch (e) {
-      setRemoved((s) => { const n = new Set(s); n.delete(t.id); return n; });
-      notify(`${t.payee || "That transaction"} is back in the list. ${errMsg(e, "It couldn’t be deleted. Try again.")}`);
-    }
-  }
 
   return (
     <>
@@ -185,24 +169,11 @@ function Transactions() {
         {cursor && !loading && <Button variant="soft" className="mt-4 w-full" onClick={() => load(true, cursor)}>Load more</Button>}
       </Card>
 
-      <Modal open={!!editing} onClose={() => { setEditing(null); setOffering(false); setConfirmDelete(false); }} title="Edit transaction">
-        {editing && (
-          <>
-            <TxnForm initial={editing} onSaved={() => { setEditing(null); setOffering(false); bump(); }} onOffer={setOffering} />
-            {!offering && <div className="mt-3 space-y-2 border-t border-border pt-3">
-              {confirmDelete ? (
-                <div className="flex items-center gap-2">
-                  <span className="flex-1 text-sm">Delete this transaction?</span>
-                  <Button variant="ghost" onClick={() => setConfirmDelete(false)}>Cancel</Button>
-                  <Button variant="danger" onClick={remove}>Delete</Button>
-                </div>
-              ) : (
-                <Button variant="danger" className="w-full" onClick={() => setConfirmDelete(true)}>Delete transaction</Button>
-              )}
-            </div>}
-          </>
-        )}
-      </Modal>
+      <TxnEditModal
+        txn={editing}
+        onClose={() => setEditing(null)}
+        onGone={(id, gone) => setRemoved((s) => { const n = new Set(s); if (gone) n.add(id); else n.delete(id); return n; })}
+      />
     </>
   );
 }

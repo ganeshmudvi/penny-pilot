@@ -12,6 +12,7 @@ use axum_extra::extract::cookie::CookieJar;
 use chrono::NaiveDate;
 use serde::{Deserialize, Serialize};
 
+use crate::accounts::SIGNED_AMOUNT;
 use crate::{
     auth::{self, AuthUser},
     error::{AppError, AppResult},
@@ -156,7 +157,7 @@ async fn patch_settings(
 // ---------- Export and deletion ----------
 
 async fn export_data(State(state): State<AppState>, user: AuthUser) -> AppResult<Response> {
-    let doc: serde_json::Value = sqlx::query_scalar(
+    let doc: serde_json::Value = sqlx::query_scalar(&format!(
         "SELECT jsonb_build_object(
             'exported_at', now(),
             'profile', (SELECT jsonb_build_object('id', u.id, 'email', u.email, 'display_name', u.display_name,
@@ -164,11 +165,19 @@ async fn export_data(State(state): State<AppState>, user: AuthUser) -> AppResult
                 'locale', u.locale, 'timezone', u.timezone, 'date_format', u.date_format,
                 'first_day_of_week', u.first_day_of_week, 'email_notifications', u.email_notifications,
                 'two_factor_enabled', u.totp_enabled, 'created_at', u.created_at) FROM users u WHERE u.id = $1),
-            'accounts', COALESCE((SELECT jsonb_agg(to_jsonb(a)) FROM accounts a WHERE a.user_id = $1), '[]'),
+            'accounts', COALESCE((SELECT jsonb_agg(to_jsonb(a) || jsonb_build_object('balance_minor', a.opening_balance_minor
+                + COALESCE((SELECT sum({SIGNED_AMOUNT}) FROM transactions t WHERE t.account_id = a.id AND t.deleted_at IS NULL), 0))) FROM accounts a WHERE a.user_id = $1), '[]'),
             'categories', COALESCE((SELECT jsonb_agg(to_jsonb(c)) FROM categories c WHERE c.user_id = $1), '[]'),
             'transactions', COALESCE((SELECT jsonb_agg(to_jsonb(t) || jsonb_build_object('tags',
-                COALESCE((SELECT jsonb_agg(g.name) FROM transaction_tags tt JOIN tags g ON g.id = tt.tag_id WHERE tt.transaction_id = t.id), '[]')))
+                COALESCE((SELECT jsonb_agg(g.name) FROM transaction_tags tt JOIN tags g ON g.id = tt.tag_id WHERE tt.transaction_id = t.id), '[]'),
+                'splits', COALESCE((SELECT jsonb_agg(jsonb_build_object('category_id', sp.category_id, 'amount_minor', sp.amount_minor)
+                    ORDER BY sp.amount_minor DESC, sp.id) FROM transaction_splits sp WHERE sp.transaction_id = t.id), '[]')))
                 FROM transactions t WHERE t.user_id = $1 AND t.deleted_at IS NULL), '[]'),
+            'imports', COALESCE((SELECT jsonb_agg(to_jsonb(ib) ORDER BY ib.created_at) FROM import_batches ib WHERE ib.user_id = $1 AND ib.status <> 'staged'), '[]'),
+            'category_rules', COALESCE((SELECT jsonb_agg(to_jsonb(cr)) FROM category_rules cr WHERE cr.user_id = $1), '[]'),
+            'investment_plans', COALESCE((SELECT jsonb_agg(to_jsonb(ip)) FROM investment_plans ip WHERE ip.user_id = $1), '[]'),
+            'envelopes', COALESCE((SELECT jsonb_agg(to_jsonb(en)) FROM envelopes en WHERE en.user_id = $1), '[]'),
+            'saved_reports', COALESCE((SELECT jsonb_agg(to_jsonb(sr)) FROM saved_reports sr WHERE sr.user_id = $1), '[]'),
             'budgets', COALESCE((SELECT jsonb_agg(to_jsonb(b)) FROM budgets b WHERE b.user_id = $1), '[]'),
             'recurring_rules', COALESCE((SELECT jsonb_agg(to_jsonb(r)) FROM recurring_rules r WHERE r.user_id = $1), '[]'),
             'subscriptions', COALESCE((SELECT jsonb_agg(to_jsonb(s)) FROM subscriptions s WHERE s.user_id = $1), '[]'),
@@ -180,8 +189,8 @@ async fn export_data(State(state): State<AppState>, user: AuthUser) -> AppResult
                 FROM holdings h WHERE h.user_id = $1), '[]'),
             'linked_sign_ins', COALESCE((SELECT jsonb_agg(jsonb_build_object('provider', i.provider, 'email', i.email, 'linked_at', i.created_at))
                 FROM auth_identities i WHERE i.user_id = $1), '[]')
-         )",
-    )
+         )"
+    ))
     .bind(user.id)
     .fetch_one(&state.db)
     .await?;

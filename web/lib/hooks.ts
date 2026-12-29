@@ -17,6 +17,23 @@ export function useAllLoaded(...sources: { data: unknown; error: string | null }
   return loaded || now;
 }
 
+/**
+ * GET `path` for a form to start from. useApi may first give what it had from before, and a form keeps the values it
+ * opens with, so it would show (and save back) old ones. This gives nothing until a fresh answer is in, then stays put
+ * so a refresh elsewhere can't disturb what is being typed.
+ */
+export function useFresh<T>(path: string): { data: T | null; error: string | null } {
+  const [st, setSt] = useState<{ data: T | null; error: string | null }>({ data: null, error: null });
+  useEffect(() => {
+    let live = true;
+    api<T>(path)
+      .then((data) => { if (live) setSt({ data, error: null }); })
+      .catch((e) => { if (live) setSt({ data: null, error: errMsg(e) }); });
+    return () => { live = false; };
+  }, [path]);
+  return st;
+}
+
 /** `value` once it has stopped changing for a moment, so typing in a search box sends one request rather than one a letter. */
 export function useDebounced<T>(value: T, ms = 250): T {
   const [settled, setSettled] = useState(value);

@@ -299,6 +299,13 @@ pub fn guess_mapping(rows: &[Vec<String>]) -> Option<Mapping> {
         }
         other => (other.0, other.1),
     };
+    // The same marker under any other heading ("Type", "Dr/Cr"): known by what is in it.
+    if let (None, Some(a)) = (indicator_col, amount) {
+        if debit.is_none() || credit.is_none() {
+            indicator_col = (0..header.len())
+                .find(|&c| c != a && c != date_col && is_marker_col(rows, header_row, c));
+        }
+    }
     let (amount_col, debit_col, credit_col) = match (amount, debit, credit) {
         (_, Some(d), Some(c)) => (None, Some(d), Some(c)),
         (Some(a), _, _) => (Some(a), None, None),
@@ -320,6 +327,70 @@ pub fn guess_mapping(rows: &[Vec<String>]) -> Option<Mapping> {
         invert: false,
         signature: None,
     })
+}
+
+/// What a cell saying only "Cr" or "Dr" means: true for money in, false for money out.
+fn marker(cell: &str) -> Option<bool> {
+    match cell
+        .trim()
+        .trim_end_matches('.')
+        .to_ascii_lowercase()
+        .as_str()
+    {
+        "cr" | "c" | "credit" | "credited" => Some(true),
+        "dr" | "d" | "db" | "debit" | "debited" => Some(false),
+        _ => None,
+    }
+}
+
+/// The marker written after an amount in the same cell ("1,250.00 Cr").
+fn amount_marker(cell: &str) -> Option<bool> {
+    let c = cell.trim();
+    let word = c.trim_start_matches(|ch: char| !ch.is_ascii_digit());
+    marker(word.trim_start_matches(|ch: char| !ch.is_alphabetic()))
+}
+
+/// Every cell that isn't blank is a Cr/Dr marker, and there is at least one.
+fn is_marker_col(rows: &[Vec<String>], header_row: usize, col: usize) -> bool {
+    let (mut marked, mut other) = (0, 0);
+    for r in rows.iter().skip(header_row + 1) {
+        // Totals and footnotes under the table are narrower than its rows.
+        match r.get(col).map(|c| c.trim()).filter(|c| !c.is_empty()) {
+            Some(c) if marker(c).is_some() => marked += 1,
+            Some(_) => other += 1,
+            None => {}
+        }
+    }
+    marked > 0 && other * 10 <= marked
+}
+
+/// Card statements often list purchases as plain positive numbers. When nothing in the file says which way the money
+/// went, most rows being positive means those are the purchases.
+fn lists_spending_as_positive(rows: &[Vec<String>], m: &Mapping, digits: u32) -> bool {
+    let (Some(a), None) = (m.amount_col, m.indicator_col) else {
+        return false;
+    };
+    let (mut plus, mut minus) = (0, 0);
+    for r in rows.iter().skip(m.header_row + 1) {
+        let cell = r.get(a).map(String::as_str).unwrap_or("");
+        if parse_date(
+            r.get(m.date_col).map(String::as_str).unwrap_or(""),
+            &m.date_format,
+        )
+        .is_none()
+        {
+            continue;
+        }
+        if amount_marker(cell).is_some() {
+            return false;
+        }
+        match parse_amount(cell, &m.decimal, digits) {
+            Some(v) if v > 0 => plus += 1,
+            Some(v) if v < 0 => minus += 1,
+            _ => {}
+        }
+    }
+    plus > minus
 }
 
 fn guess_decimal(rows: &[Vec<String>], header_row: usize, col: Option<usize>) -> String {
@@ -683,6 +754,15 @@ fn apply_mapping(rows: &[Vec<String>], m: &Mapping, digits: u32) -> AppResult<Pa
             contains_word(&c, "balance") || contains_word(&c, "bal")
         })
     });
+    // "Cr" after some amounts and nothing after the rest: the rest are money out.
+    let only_credits_marked = m.amount_col.is_some_and(|a| {
+        let mut marks = rows
+            .iter()
+            .skip(m.header_row + 1)
+            .filter_map(|r| amount_marker(r.get(a)?))
+            .peekable();
+        marks.peek().is_some() && marks.all(|cr| cr)
+    });
     for (i, r) in rows.iter().enumerate().skip(m.header_row + 1) {
         let line = i + 1;
         let get = |c: usize| r.get(c).map(|s| s.as_str()).unwrap_or("");
@@ -730,17 +810,18 @@ fn apply_mapping(rows: &[Vec<String>], m: &Mapping, digits: u32) -> AppResult<Pa
                 }
             }
         };
-        let amount = match m.indicator_col {
-            Some(ic) => {
-                let marker = get(ic).trim().to_lowercase();
-                if marker == "cr" || marker == "credit" {
-                    amount.abs()
-                } else {
-                    -amount.abs()
-                }
-            }
-            None if m.invert => -amount,
-            None => amount,
+        let amount = match (
+            m.indicator_col,
+            m.amount_col.and_then(|a| amount_marker(get(a))),
+        ) {
+            (Some(ic), _) if marker(get(ic)) == Some(true) => amount.abs(),
+            (Some(_), _) => -amount.abs(),
+            // A marker beside the number is the bank's own word, so nothing flips it.
+            (None, Some(true)) => amount.abs(),
+            (None, Some(false)) => -amount.abs(),
+            (None, None) if only_credits_marked => -amount.abs(),
+            (None, None) if m.invert => -amount,
+            (None, None) => amount,
         };
         if amount == 0 {
             continue;
@@ -850,10 +931,17 @@ struct Loaded {
     is_pdf: bool,
     /// The balances it prints about itself, outside its table.
     ends: Ends,
+    /// Its text, line by line, for what a card bill says about itself.
+    lines: Vec<String>,
 }
 
-fn ends_in_rows(rows: &[Vec<String>]) -> Ends {
-    let lines: Vec<String> = rows.iter().map(|r| r.join(" ")).collect();
+fn row_lines(rows: &[Vec<String>]) -> Vec<String> {
+    rows.iter()
+        .map(|r| r.join(" ").replace(['\n', '\r'], " "))
+        .collect()
+}
+
+fn ends_in(lines: &[String]) -> Ends {
     balances::find(lines.iter().map(String::as_str))
 }
 
@@ -892,8 +980,10 @@ async fn load_rows(b: &FileBody) -> AppResult<Loaded> {
             })?
             .map_err(|_| unreadable())?
             .ok_or_else(unreadable)?;
+        let lines = row_lines(&rows);
         return Ok(Loaded {
-            ends: ends_in_rows(&rows),
+            ends: ends_in(&lines),
+            lines,
             rows,
             hash,
             is_pdf: false,
@@ -904,20 +994,23 @@ async fn load_rows(b: &FileBody) -> AppResult<Loaded> {
         let text = decode(&bytes);
         let is_pdf = false;
         if let Some(rows) = crate::sheets::fixed_width_rows(&text) {
-            let ends = balances::find(text.lines());
+            let lines: Vec<String> = text.lines().map(String::from).collect();
             return Ok(Loaded {
+                ends: ends_in(&lines),
+                lines,
                 rows,
                 hash,
                 is_pdf,
-                ends,
             });
         }
         let rows = match normalize_tilde(&text) {
             Some(t) => parse_csv(&t, '\t'),
             None => parse_csv(&text, detect_delimiter(&text)),
         };
+        let lines = row_lines(&rows);
         return Ok(Loaded {
-            ends: ends_in_rows(&rows),
+            ends: ends_in(&lines),
+            lines,
             rows,
             hash,
             is_pdf,
@@ -956,6 +1049,7 @@ async fn load_rows(b: &FileBody) -> AppResult<Loaded> {
             hash,
             is_pdf: true,
             ends: balances::find(text.lines()),
+            lines: text.lines().map(String::from).collect(),
         }),
         Ok(_) => Err(AppError::BadRequest(
             "No transactions were found in that PDF. It may be a scan (an image of a page), which can't be read yet, or its layout may be unusual. Try the bank's CSV download.".into(),
@@ -982,11 +1076,15 @@ struct Preview {
     mapping_source: &'static str,
     date_ambiguous: bool,
     already_imported: Option<ImportedBefore>,
+    /// It reads like a credit card bill, which does not belong in a bank account.
+    card_bill: bool,
 }
 
 #[derive(Serialize, FromRow)]
 struct ImportedBefore {
     filename: String,
+    account_id: Uuid,
+    account_name: String,
     committed_at: Option<chrono::DateTime<chrono::Utc>>,
 }
 
@@ -1010,8 +1108,13 @@ async fn preview(
     Json(b): Json<FileBody>,
 ) -> AppResult<Json<Preview>> {
     let Loaded {
-        rows, hash, is_pdf, ..
+        rows,
+        hash,
+        is_pdf,
+        lines,
+        ..
     } = load_rows(&b).await?;
+    let card_bill = balances::bill(lines.iter().map(String::as_str), 2).is_bill;
     let delim = ',';
     if rows.len() < 2 {
         return Err(AppError::BadRequest(
@@ -1045,6 +1148,17 @@ async fn preview(
             source = "guessed";
         }
         mapping = guessed.clone();
+        if let (Some(m), Some(aid)) = (mapping.as_mut(), b.account_id) {
+            let digits: Option<i16> = sqlx::query_scalar(
+                "SELECT c.minor_digits FROM accounts a JOIN currencies c ON c.code = a.currency
+                 WHERE a.id = $1 AND a.user_id = $2 AND a.type = 'credit_card'",
+            )
+            .bind(aid)
+            .bind(user.id)
+            .fetch_optional(&state.db)
+            .await?;
+            m.invert = digits.is_some_and(|d| lists_spending_as_positive(&rows, m, d as u32));
+        }
     }
     let ambiguous = mapping.as_ref().is_some_and(|m| {
         let s: Vec<&str> = rows
@@ -1056,7 +1170,8 @@ async fn preview(
         date_ambiguous(&s)
     });
     let already = sqlx::query_as::<_, ImportedBefore>(
-        "SELECT filename, committed_at FROM import_batches WHERE user_id = $1 AND file_hash = $2 AND status = 'committed' ORDER BY committed_at DESC LIMIT 1",
+        "SELECT b.filename, b.account_id, a.name AS account_name, b.committed_at FROM import_batches b JOIN accounts a ON a.id = b.account_id
+         WHERE b.user_id = $1 AND b.file_hash = $2 AND b.status = 'committed' ORDER BY b.committed_at DESC LIMIT 1",
     )
     .bind(user.id)
     .bind(&hash)
@@ -1071,6 +1186,7 @@ async fn preview(
         mapping_source: source,
         date_ambiguous: ambiguous,
         already_imported: already,
+        card_bill,
     }))
 }
 
@@ -1133,6 +1249,8 @@ struct BatchDetail {
     rejected: Vec<String>,
     /// What this statement means for the account's opening balance, if anything. Only before it is committed.
     balance: Option<balances::Check>,
+    /// For a card bill: what it says is due, and what that changes.
+    bill: Option<balances::BillCheck>,
     /// The same for the accounts on the other side of its transfers.
     other_balances: Vec<balances::Other>,
 }
@@ -1204,6 +1322,7 @@ async fn load_detail(
     let mut conn = state.db.acquire().await?;
     Ok(BatchDetail {
         balance: balances::check(&mut conn, id).await?,
+        bill: balances::bill_check(&mut conn, id).await?,
         other_balances: balances::others(&mut conn, id).await?,
         batch,
         rows,
@@ -1290,7 +1409,11 @@ async fn stage(
         .ok_or_else(|| AppError::BadRequest("a column mapping is required".into()))?;
     let (_, digits) = account_digits(&state, user.id, account_id).await?;
     let Loaded {
-        rows, hash, ends, ..
+        rows,
+        hash,
+        ends,
+        lines,
+        ..
     } = load_rows(&b).await?;
     let outcome = apply_mapping(&rows, &mapping, digits)?;
     mapping.signature = rows.get(mapping.header_row).map(|h| header_signature(h));
@@ -1302,7 +1425,8 @@ async fn stage(
             .unwrap_or_default();
         return Err(AppError::BadRequest(format!("No transactions could be read with this mapping.{why} Check the date format and amount columns.")));
     }
-    let (st_open, st_close) = statement_balances(&outcome.rows, &ends, digits);
+    let (mut st_open, mut st_close) = statement_balances(&outcome.rows, &ends, digits);
+    let mut st_on: Option<NaiveDate> = None;
     if outcome.rows.len() > MAX_ROWS {
         return Err(AppError::BadRequest(format!(
             "That file has over {MAX_ROWS} rows. Import it in smaller date ranges."
@@ -1340,6 +1464,7 @@ async fn stage(
     );
     #[derive(FromRow)]
     struct Existing {
+        id: Uuid,
         occurred_on: NaiveDate,
         signed: i64,
         import_ref: Option<String>,
@@ -1348,7 +1473,7 @@ async fn stage(
         expected: bool,
     }
     let existing = sqlx::query_as::<_, Existing>(
-        "SELECT occurred_on, CASE kind WHEN 'income' THEN amount_minor WHEN 'expense' THEN -amount_minor
+        "SELECT id, occurred_on, CASE kind WHEN 'income' THEN amount_minor WHEN 'expense' THEN -amount_minor
                 WHEN 'transfer' THEN CASE transfer_dir WHEN 'in' THEN amount_minor ELSE -amount_minor END END AS signed, import_ref,
                 (transfer_pair_id IS NOT NULL OR recurring_rule_id IS NOT NULL)
                   AND NOT EXISTS (SELECT 1 FROM import_batches ib WHERE ib.id = transactions.import_batch_id AND ib.account_id = transactions.account_id) AS expected
@@ -1361,17 +1486,27 @@ async fn stage(
     .fetch_all(&state.db)
     .await?;
     let mut claimed = vec![false; existing.len()];
+    if on_card {
+        // A card holds the opposite of what its bill says is due.
+        let total = outcome.rows.iter().map(|r| r.amount).sum();
+        let owed = balances::bill(lines.iter().map(String::as_str), digits).owed(total, max_d);
+        st_close = owed.map(|o| -o.0);
+        st_open = owed.and_then(|o| o.1).map(|before| -before);
+        st_on = owed.map(|o| o.2);
+    }
 
     // Pass 1: exact matches (reference, or same date and amount). Pass 2: near matches (±3 days).
     let mut flags: Vec<&'static str> = vec!["new"; outcome.rows.len()];
+    let mut matched: Vec<Option<Uuid>> = vec![None; outcome.rows.len()];
     for (i, r) in outcome.rows.iter().enumerate() {
         let hit = existing.iter().enumerate().find(|(k, e)| {
             !claimed[*k]
                 && ((r.reference.is_some() && e.import_ref == r.reference && e.signed == r.amount)
                     || (e.occurred_on == r.date && e.signed == r.amount))
         });
-        if let Some((k, _)) = hit {
+        if let Some((k, e)) = hit {
             claimed[k] = true;
+            matched[i] = Some(e.id);
             flags[i] = "duplicate";
         }
     }
@@ -1385,6 +1520,7 @@ async fn stage(
         if let Some((k, e)) = hit {
             claimed[k] = true;
             flags[i] = if e.expected {
+                matched[i] = Some(e.id);
                 "duplicate"
             } else {
                 "possible_duplicate"
@@ -1394,7 +1530,7 @@ async fn stage(
 
     let mut tx = state.db.begin().await?;
     let batch_id: Uuid = sqlx::query_scalar(
-        "INSERT INTO import_batches (user_id, account_id, filename, file_hash, row_count, statement_opening_minor, statement_closing_minor) VALUES ($1,$2,$3,$4,$5,$6,$7) RETURNING id",
+        "INSERT INTO import_batches (user_id, account_id, filename, file_hash, row_count, statement_opening_minor, statement_closing_minor, statement_on) VALUES ($1,$2,$3,$4,$5,$6,$7,$8) RETURNING id",
     )
     .bind(user.id)
     .bind(account_id)
@@ -1403,6 +1539,7 @@ async fn stage(
     .bind(outcome.rows.len() as i32)
     .bind(st_open)
     .bind(st_close)
+    .bind(st_on)
     .fetch_one(&mut *tx)
     .await?;
     let mut payees = Vec::with_capacity(outcome.rows.len());
@@ -1450,10 +1587,10 @@ async fn stage(
     }
     // Every row in one statement: a year of transactions would otherwise be a thousand round trips.
     sqlx::query(
-        "INSERT INTO import_rows (batch_id, idx, occurred_on, amount_minor, description, payee, reference, category_id, category_source, flag, skip)
-         SELECT $1, (x.n - 1)::int, x.occurred_on, x.amount_minor, x.description, x.payee, x.reference, x.category_id, x.category_source, x.flag, x.flag = 'duplicate'
-         FROM unnest($2::date[], $3::bigint[], $4::text[], $5::text[], $6::text[], $7::uuid[], $8::text[], $9::text[]) WITH ORDINALITY
-              AS x(occurred_on, amount_minor, description, payee, reference, category_id, category_source, flag, n)",
+        "INSERT INTO import_rows (batch_id, idx, occurred_on, amount_minor, description, payee, reference, category_id, category_source, flag, matched_txn_id, skip)
+         SELECT $1, (x.n - 1)::int, x.occurred_on, x.amount_minor, x.description, x.payee, x.reference, x.category_id, x.category_source, x.flag, x.matched, x.flag = 'duplicate'
+         FROM unnest($2::date[], $3::bigint[], $4::text[], $5::text[], $6::text[], $7::uuid[], $8::text[], $9::text[], $10::uuid[]) WITH ORDINALITY
+              AS x(occurred_on, amount_minor, description, payee, reference, category_id, category_source, flag, matched, n)",
     )
     .bind(batch_id)
     .bind(outcome.rows.iter().map(|r| r.date).collect::<Vec<_>>())
@@ -1464,6 +1601,7 @@ async fn stage(
     .bind(&cat_ids)
     .bind(&cat_sources)
     .bind(&flags)
+    .bind(&matched)
     .execute(&mut *tx)
     .await?;
     // Money arriving on a credit card is never income: it is a bill payment from another account. When the payer is
@@ -1478,7 +1616,14 @@ async fn stage(
               AND a.currency = card.currency AND a.type NOT IN ('credit_card', 'investment', 'loan')
          ) p
          WHERE ib.id = $1 AND r.batch_id = ib.id AND p.n = 1 AND r.amount_minor > 0 AND NOT r.skip
-           AND {CARD_PAYMENT}",
+           AND {CARD_PAYMENT}
+           -- When the payer's own statement for that day is already here, the payment has to be on it. If it isn't, it
+           -- came from somewhere else, and adding it there would take money from an account that never paid.
+           AND (EXISTS (SELECT 1 FROM transactions t WHERE t.account_id = p.id AND t.deleted_at IS NULL AND t.kind = 'expense'
+                    AND t.amount_minor = r.amount_minor AND t.occurred_on BETWEEN r.occurred_on - 3 AND r.occurred_on + 3)
+                OR NOT EXISTS (SELECT 1 FROM import_batches o CROSS JOIN LATERAL (
+                        SELECT min(x.occurred_on) AS a, max(x.occurred_on) AS z FROM import_rows x WHERE x.batch_id = o.id) d
+                    WHERE o.account_id = p.id AND o.status = 'committed' AND r.occurred_on BETWEEN d.a AND d.z - 3))",
     ))
     .bind(batch_id)
     .execute(&mut *tx)
@@ -1763,6 +1908,7 @@ async fn commit_transfers(
         .fetch_optional(&mut **tx)
         .await?;
         if let Some((tid, prev_cat)) = existing {
+            crate::txns::keep_before(tx, tid).await?;
             sqlx::query(
                 "UPDATE transactions SET kind = 'transfer', category_id = NULL, transfer_pair_id = $2, transfer_dir = $3, updated_at = now() WHERE id = $1",
             )
@@ -1907,6 +2053,22 @@ async fn commit(
                 .await?;
         }
     }
+    // A card bill settles what is owed on its day, unless the user says not to use it.
+    if balances::bill_check(&mut tx, id).await?.is_some() {
+        let choice = if matches!(answer, Some(Opening::Keep)) {
+            "keep"
+        } else {
+            "statement"
+        };
+        sqlx::query(
+            "UPDATE import_batches b SET opening_choice = $2, opening_before_minor = a.opening_balance_minor
+             FROM accounts a WHERE b.id = $1 AND a.id = b.account_id",
+        )
+        .bind(id)
+        .bind(choice)
+        .execute(&mut *tx)
+        .await?;
+    }
     let others = balances::others(&mut tx, id).await?;
     let mut added: i64 = sqlx::query_scalar(
         "WITH ins AS (
@@ -1958,6 +2120,13 @@ async fn commit(
         .bind(added as i32)
         .execute(&mut *tx)
         .await?;
+    balances::settle(&mut tx, account_id).await?;
+    let mut touched: Vec<Uuid> = new.iter().map(|n| n.0).collect();
+    touched.sort();
+    touched.dedup();
+    for a in touched {
+        balances::settle(&mut tx, a).await?;
+    }
     tx.commit().await?;
     crate::alerts::budget_alerts(&state, user.id).await;
     Ok(Json(CommitResult {
@@ -1973,22 +2142,33 @@ async fn undo(
     Path(id): Path<Uuid>,
 ) -> AppResult<Json<serde_json::Value>> {
     let mut tx = state.db.begin().await?;
-    let status: Option<String> = sqlx::query_scalar(
-        "SELECT status FROM import_batches WHERE id = $1 AND user_id = $2 FOR UPDATE",
+    let found: Option<(String, Uuid)> = sqlx::query_as(
+        "SELECT status, account_id FROM import_batches WHERE id = $1 AND user_id = $2 FOR UPDATE",
     )
     .bind(id)
     .bind(user.id)
     .fetch_optional(&mut *tx)
     .await?;
-    match status.as_deref() {
-        None => return Err(AppError::NotFound),
-        Some("committed") => {}
-        Some(_) => {
+    let (status, account_id) = found.ok_or(AppError::NotFound)?;
+    match status.as_str() {
+        "committed" => {}
+        _ => {
             return Err(AppError::Conflict(
                 "only a committed import can be undone".into(),
             ))
         }
     }
+    // First, so that nothing this import showed about other entries counts any more.
+    sqlx::query("UPDATE import_batches SET status = 'undone', undone_at = now() WHERE id = $1")
+        .bind(id)
+        .execute(&mut *tx)
+        .await?;
+    let card_bill: bool = sqlx::query_scalar(
+        "SELECT statement_on IS NOT NULL AND opening_choice IS NOT DISTINCT FROM 'statement' FROM import_batches WHERE id = $1",
+    )
+    .bind(id)
+    .fetch_one(&mut *tx)
+    .await?;
     let removed = sqlx::query("UPDATE transactions SET deleted_at = now() WHERE import_batch_id = $1 AND user_id = $2 AND deleted_at IS NULL")
         .bind(id)
         .bind(user.id)
@@ -2008,25 +2188,28 @@ async fn undo(
     // A transfer can also be linked after the import (by editing). Removing one half must not leave the other as a transfer
     // to nowhere: an entry with a life of its own goes back to income or spending, one that only mirrored the removed
     // half goes with it.
-    let orphan = "transfer_pair_id IS NOT NULL AND t.deleted_at IS NULL AND t.user_id = $2
+    let orphans: Vec<(Uuid, bool)> = sqlx::query_as(&format!(
+        "SELECT t.id, {} FROM transactions t WHERE t.transfer_pair_id IS NOT NULL AND t.deleted_at IS NULL AND t.user_id = $2
          AND EXISTS (SELECT 1 FROM transactions g WHERE g.transfer_pair_id = t.transfer_pair_id AND g.import_batch_id = $1)
-         AND NOT EXISTS (SELECT 1 FROM transactions l WHERE l.transfer_pair_id = t.transfer_pair_id AND l.id <> t.id AND l.deleted_at IS NULL)";
-    let own_life = "(t.import_batch_id IS NOT NULL OR EXISTS (SELECT 1 FROM transaction_history h WHERE h.transaction_id = t.id AND h.snapshot->>'kind' <> 'transfer'))";
-    sqlx::query(&format!(
-        "UPDATE transactions t SET kind = CASE t.transfer_dir WHEN 'in' THEN 'income' ELSE 'expense' END,
-                transfer_pair_id = NULL, transfer_dir = NULL, updated_at = now() WHERE t.{orphan} AND {own_life}"
+         AND NOT EXISTS (SELECT 1 FROM transactions l WHERE l.transfer_pair_id = t.transfer_pair_id AND l.id <> t.id AND l.deleted_at IS NULL)",
+        crate::txns::own_life("t")
     ))
     .bind(id)
     .bind(user.id)
-    .execute(&mut *tx)
+    .fetch_all(&mut *tx)
     .await?;
-    sqlx::query(&format!(
-        "UPDATE transactions t SET deleted_at = now(), updated_at = now() WHERE t.{orphan}"
-    ))
-    .bind(id)
-    .bind(user.id)
-    .execute(&mut *tx)
-    .await?;
+    for (t, own) in orphans {
+        if own {
+            crate::txns::restore_half(&mut tx, t).await?;
+        } else {
+            sqlx::query(
+                "UPDATE transactions SET deleted_at = now(), updated_at = now() WHERE id = $1",
+            )
+            .bind(t)
+            .execute(&mut *tx)
+            .await?;
+        }
+    }
     // Put the opening balance back. A shift past older rows is taken off again whatever happened since; one read from
     // this statement only if it is still in place, because a later change was made knowing better.
     sqlx::query(
@@ -2045,10 +2228,21 @@ async fn undo(
     .bind(id)
     .execute(&mut *tx)
     .await?;
-    sqlx::query("UPDATE import_batches SET status = 'undone', undone_at = now() WHERE id = $1")
-        .bind(id)
-        .execute(&mut *tx)
-        .await?;
+    let touched: Vec<Uuid> = sqlx::query_scalar(
+        "SELECT DISTINCT account_id FROM transactions WHERE import_batch_id = $1 AND account_id <> $2",
+    )
+    .bind(id)
+    .bind(account_id)
+    .fetch_all(&mut *tx)
+    .await?;
+    if card_bill {
+        balances::unsettle(&mut tx, account_id).await?;
+    } else {
+        balances::settle(&mut tx, account_id).await?;
+    }
+    for a in touched {
+        balances::settle(&mut tx, a).await?;
+    }
     tx.commit().await?;
     Ok(Json(serde_json::json!({ "removed": removed })))
 }
@@ -2153,6 +2347,42 @@ mod tests {
         assert_eq!(out.rows.len(), 2);
         assert_eq!(out.rows[0].amount, -450);
         assert_eq!(out.rows[1].amount, 100_000);
+    }
+
+    fn read_amounts(t: &str, card: bool) -> Vec<i64> {
+        let rows = parse_csv(t, ',');
+        let mut m = guess_mapping(&rows).unwrap();
+        m.invert = card && lists_spending_as_positive(&rows, &m, 2);
+        let out = apply_mapping(&rows, &m, 2).unwrap();
+        out.rows.iter().map(|r| r.amount).collect()
+    }
+
+    #[test]
+    fn which_way_the_money_went() {
+        for heading in ["Type", "Dr/Cr", "Txn Kind", "Debit/Credit"] {
+            let t = format!("Date,Description,Amount,{heading}\n02/12/2026,Books,100.00,Dr\n03/12/2026,Payment,50.00,Cr\n");
+            assert_eq!(read_amounts(&t, true), [-10_000, 5_000], "{heading}");
+            assert_eq!(read_amounts(&t, false), [-10_000, 5_000], "{heading}");
+        }
+        // Only money in is marked, in its own column or after the number.
+        let own =
+            "Date,Description,Amount,Type\n02/12/2026,Books,100.00,\n03/12/2026,Payment,50.00,CR\n";
+        assert_eq!(read_amounts(own, true), [-10_000, 5_000]);
+        let beside =
+            "Date,Description,Amount\n02/12/2026,Books,100.00\n03/12/2026,Payment,50.00 Cr\n";
+        assert_eq!(read_amounts(beside, true), [-10_000, 5_000]);
+        // A column that says something else is left alone.
+        let kind = "Date,Description,Amount,Type\n02/12/2026,Books,-100.00,Purchase\n03/12/2026,Payment,50.00,Payment\n";
+        assert_eq!(read_amounts(kind, true), [-10_000, 5_000]);
+    }
+
+    #[test]
+    fn plain_card_amounts_are_purchases() {
+        let plain = "Date,Description,Amount\n02/12/2026,Books,100.00\n03/12/2026,Tea,20.00\n04/12/2026,Payment,-50.00\n";
+        assert_eq!(read_amounts(plain, true), [-10_000, -2_000, 5_000]);
+        assert_eq!(read_amounts(plain, false), [10_000, 2_000, -5_000]);
+        let signed = "Date,Description,Amount\n02/12/2026,Books,-100.00\n03/12/2026,Tea,-20.00\n04/12/2026,Payment,50.00\n";
+        assert_eq!(read_amounts(signed, true), [-10_000, -2_000, 5_000]);
     }
 
     #[test]

@@ -1,7 +1,7 @@
 "use client";
 import { useState } from "react";
 import { Area, AreaChart, CartesianGrid, ResponsiveContainer, Tooltip, XAxis, YAxis } from "recharts";
-import { api, errMsg, type CurrenciesResp, type Holding, type NetWorth, type Tracking } from "@/lib/api";
+import { api, errMsg, type CurrenciesResp, type Holding, type HoldingValue, type NetWorth, type Tracking } from "@/lib/api";
 import { useApi } from "@/lib/hooks";
 import { fmtDate, formatMoney, minorDigits, minorToInput, parseAmount, todayStr } from "@/lib/format";
 import { checkForm } from "@/lib/validate";
@@ -26,9 +26,11 @@ function HoldingForm({ holding, onSaved }: { holding?: Holding; onSaved: () => v
   const [currency, setCurrency] = useState(holding?.currency ?? profile.base_currency);
   const [value, setValue] = useState(holding?.value_minor != null ? minorToInput(holding.value_minor, holding.currency) : "");
   const [asOf, setAsOf] = useState(todayStr());
+  const { data: history } = useApi<HoldingValue[]>(holding ? `/holdings/${holding.id}/values` : null);
+  const { bump } = useSession();
   const [error, setError] = useState<string | null>(null);
   const [busy, setBusy] = useState(false);
-  const liability = holding ? holding.is_liability : cls === "loan";
+  const liability = holding && cls === holding.class ? holding.is_liability : cls === "loan";
 
   async function submit(e: React.FormEvent) {
     const problem = checkForm(e as React.FormEvent<HTMLFormElement>);
@@ -38,6 +40,11 @@ function HoldingForm({ holding, onSaved }: { holding?: Holding; onSaved: () => v
     if (minor === null || minor < 0) return setError("That doesn’t look like an amount. Use digits and one decimal point, for example 250000.00.");
     setBusy(true);
     try {
+      if (holding && (name.trim() !== holding.name || cls !== holding.class || currency !== holding.currency)) {
+        await api(`/holdings/${holding.id}`, { method: "PATCH", body: { name, is_liability: liability, class: cls, currency } });
+      }
+      // Renaming it isn’t a new valuation.
+      if (holding && minor === holding.value_minor && (asOf === todayStr() || asOf === holding.value_as_of)) return onSaved();
       if (holding) await api(`/holdings/${holding.id}/values`, { method: "POST", body: { value_minor: minor, as_of: asOf } });
       else await api("/holdings", { method: "POST", body: { name, class: cls, currency, value_minor: minor, as_of: asOf } });
       onSaved();
@@ -48,23 +55,43 @@ function HoldingForm({ holding, onSaved }: { holding?: Holding; onSaved: () => v
     }
   }
 
+  async function removeValue(day: string) {
+    try {
+      await api(`/holdings/${holding!.id}/values/${day}`, { method: "DELETE" });
+      setError(null);
+      bump();
+    } catch (err) {
+      setError(errMsg(err, "Couldn’t remove that value. Try again."));
+    }
+  }
+
   return (
     <form onSubmit={submit} noValidate className="space-y-3">
-      {!holding && (
-        <>
-          <Field label="Name"><Input required data-missing="Give it a name you will recognise, such as “Flat in Pune” or “HDFC FD”." maxLength={80} value={name} onChange={(e) => setName(e.target.value)} /></Field>
-          <div className="grid grid-cols-1 gap-3 sm:grid-cols-2">
-            <Field label="Type"><Select value={cls} onChange={(e) => setCls(e.target.value)}>{HOLDING_CLASSES.map((c) => <option key={c} value={c}>{CLASS_LABEL[c]}</option>)}</Select></Field>
-            <Field label="Currency"><Select value={currency} onChange={(e) => setCurrency(e.target.value)}>{(cur?.items ?? [{ code: currency }]).map((c) => <option key={c.code} value={c.code}>{c.code}</option>)}</Select></Field>
-          </div>
-        </>
-      )}
+      <Field label="Name"><Input required data-missing="Give it a name you will recognise, such as “Flat in Pune” or “HDFC FD”." maxLength={80} value={name} onChange={(e) => setName(e.target.value)} /></Field>
+      <div className="grid grid-cols-1 gap-3 sm:grid-cols-2">
+        <Field label="Type"><Select value={cls} onChange={(e) => setCls(e.target.value)}>{HOLDING_CLASSES.map((c) => <option key={c} value={c}>{CLASS_LABEL[c]}</option>)}</Select></Field>
+        <Field label="Currency"><Select value={currency} onChange={(e) => setCurrency(e.target.value)}>{(cur?.items ?? [{ code: currency }]).map((c) => <option key={c.code} value={c.code}>{c.code}</option>)}</Select></Field>
+      </div>
       <Field label={liability ? "Amount still owed" : "Current value"} hint={liability ? "Counted against your net worth." : undefined}>
         <AmountInput currency={currency} required data-missing="Enter a value, even a rough one. You can refine it later." value={value} onChange={(e) => setValue(e.target.value)} placeholder="0.00" />
       </Field>
       <Field label="As of"><DateField required data-missing="Choose the date this value is accurate for." value={asOf} onChange={setAsOf} /></Field>
       <ErrorNote message={error} />
-      <Button type="submit" disabled={busy} className="w-full">{holding ? "Save new value" : "Add"}</Button>
+      <Button type="submit" disabled={busy} className="w-full">{holding ? "Save changes" : "Add"}</Button>
+      {holding && (history?.length ?? 0) > 1 && (
+        <div className="border-t border-border pt-3">
+          <h3 className="text-sm font-semibold text-muted">Values so far</h3>
+          <ul className="divide-y divide-border text-sm">
+            {history!.map((h) => (
+              <li key={h.as_of} className="flex items-center gap-3 py-1">
+                <span className="min-w-0 flex-1 text-muted">{fmtDate(h.as_of, { month: "short", day: "numeric", year: "numeric" })}</span>
+                <Money minor={h.value_minor} currency={holding.currency} className="font-medium" />
+                <Button type="button" variant="ghost" className="-mr-3" onClick={() => removeValue(h.as_of)} aria-label={`Remove the value of ${fmtDate(h.as_of)}`}>Remove</Button>
+              </li>
+            ))}
+          </ul>
+        </div>
+      )}
     </form>
   );
 }
@@ -236,7 +263,7 @@ export default function NetWorthPage() {
                       {h.currency !== cur && h.base_value_minor != null && <p className="text-xs text-muted"><Money minor={h.base_value_minor} currency={cur} /></p>}
                     </div>
                     <div className="flex gap-1">
-                      <Button variant="ghost" onClick={() => setEditing(h)}>Update</Button>
+                      <Button variant="ghost" onClick={() => setEditing(h)}>Edit</Button>
                       {!h.is_liability && !h.archived && <Button variant="ghost" onClick={() => setTracking(h)}>{trackOf(h.id) ? "Price" : "Track price"}</Button>}
                       <Button variant="ghost" onClick={() => archive(h)}>{h.archived ? "Restore" : "Archive"}</Button>
                       <Button variant="ghost" onClick={() => setDeleting(h)}>Delete</Button>
@@ -257,7 +284,7 @@ export default function NetWorthPage() {
         danger
         onConfirm={() => deleting && remove(deleting)}
       />
-      <Modal open={editing !== null} onClose={() => setEditing(null)} title={editing === "new" ? "Add an asset or loan" : `Update ${editing?.name ?? ""}`}>
+      <Modal open={editing !== null} onClose={() => setEditing(null)} title={editing === "new" ? "Add an asset or loan" : `Edit ${editing?.name ?? ""}`}>
         {editing !== null && <HoldingForm key={editing === "new" ? "new" : editing.id} holding={editing === "new" ? undefined : editing} onSaved={() => { setEditing(null); refresh(); }} />}
       </Modal>
       <Modal open={tracking !== null} onClose={() => setTracking(null)} title={tracking ? `Track price of ${tracking.name}` : ""}>
