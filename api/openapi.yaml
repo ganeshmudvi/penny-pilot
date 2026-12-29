@@ -199,7 +199,7 @@ paths:
   /accounts/{id}:
     patch:
       tags: [Accounts]
-      summary: Rename, archive, change the opening balance or limit, or fix the currency (relabel or convert)
+      summary: Rename, archive, change the opening balance or limit, or fix the type or the currency (relabel or convert). A card needs credit_limit_minor
       parameters: [{ $ref: '#/components/parameters/Id' }]
       requestBody: { required: true, content: { application/json: { schema: { type: object, properties: { name: { type: string }, archived: { type: boolean }, opening_balance_minor: { type: integer, format: int64 }, credit_limit_minor: { type: integer, format: int64 }, currency: { type: string }, currency_mode: { type: string, enum: [relabel, convert] } } } } } }
       responses:
@@ -220,7 +220,7 @@ paths:
   /categories/{id}:
     patch:
       tags: [Categories]
-      summary: Rename a category
+      summary: Edit a category (name, icon, color, parent_id with null for the top level, and kind while nothing uses it)
       parameters: [{ $ref: '#/components/parameters/Id' }]
       requestBody: { required: true, content: { application/json: { schema: { type: object } } } }
       responses:
@@ -268,17 +268,26 @@ paths:
   /transactions/{id}:
     put:
       tags: [Transactions]
-      summary: Replace a transaction (previous version is kept in its history)
+      summary: Replace a transaction (previous version is kept in its history). A transfer turned into income or spending keeps the half that is an entry of its own (own_account_id); the other half goes, or stays as a separate entry if it is on its own account's statement
       parameters: [{ $ref: '#/components/parameters/Id' }]
       requestBody: { required: true, content: { application/json: { schema: { $ref: '#/components/schemas/NewTransaction' } } } }
       responses:
         '200': { description: Updated }
     delete:
       tags: [Transactions]
-      summary: Soft-delete a transaction
+      summary: Soft-delete a transaction. The other half of a transfer goes too, unless it is on its own account's statement; kept_on then names that account
       parameters: [{ $ref: '#/components/parameters/Id' }]
       responses:
         '200': { description: Deleted }
+  /transactions/{id}/restore:
+    post:
+      tags: [Transactions]
+      summary: Take back a deletion. Both halves of a transfer return if both were deleted; 409 if the other half stayed as an entry of its own
+      parameters: [{ $ref: '#/components/parameters/Id' }]
+      responses:
+        '200': { description: The restored transaction }
+        '404': { $ref: '#/components/responses/Error' }
+        '409': { $ref: '#/components/responses/Error' }
   /transactions/{id}/history:
     get:
       tags: [Transactions]
@@ -342,7 +351,7 @@ paths:
   /recurring:
     get:
       tags: [Recurring]
-      summary: Recurring rules
+      summary: Recurring rules, each with its next dates (coming), including skipped ones
       responses:
         '200': { description: Rules }
     post:
@@ -354,7 +363,7 @@ paths:
   /recurring/{id}:
     patch:
       tags: [Recurring]
-      summary: Edit a rule, or pause/resume it. scope=future (default) applies to later occurrences, scope=all also rewrites transactions already posted.
+      summary: 'Edit anything about a rule, or pause, resume or end it. scope=future (default) applies to the payments still to come (next_run_on moves the next one). scope=all corrects it as if it had been entered this way from the start (start_on moves the first one): payments the app made from the schedule move, change or go, and payments that are on a statement or were entered by hand keep their date and amount, or become ordinary entries again if they no longer belong. Also accepts kind, account_id, to_account_id, category_id, frequency, interval_n, last_day_of_month and max_occurrences.'
       parameters: [{ $ref: '#/components/parameters/Id' }]
       requestBody: { required: true, content: { application/json: { schema: { type: object, properties: { scope: { type: string, enum: [future, all] }, status: { type: string, enum: [active, paused, ended] }, amount_minor: { type: integer, format: int64 }, mode: { type: string, enum: [auto_post, confirm] }, payee: { type: string, nullable: true, description: 'Omit to keep, null or empty to clear' }, note: { type: string, nullable: true, description: 'Omit to keep, null or empty to clear' }, end_on: { type: string, format: date, nullable: true, description: 'Omit to keep, null to clear' }, variable: { type: boolean, description: The amount is an estimate; always confirmed before posting } } } } } }
       responses:
@@ -362,14 +371,14 @@ paths:
         '400': { $ref: '#/components/responses/Error' }
     delete:
       tags: [Recurring]
-      summary: End a rule (past transactions are kept)
-      parameters: [{ $ref: '#/components/parameters/Id' }]
+      summary: End a rule (past transactions are kept). With forget=true, remove one that was a mistake, with its subscription; past transactions are still kept
+      parameters: [{ $ref: '#/components/parameters/Id' }, { name: forget, in: query, schema: { type: boolean, default: false } }]
       responses:
         '200': { description: Ended }
   /recurring/{id}/occurrences:
     post:
       tags: [Recurring]
-      summary: Change or skip a single upcoming date of a rule ("this occurrence only")
+      summary: Change or skip a single upcoming date of a rule ("this occurrence only"). skip=false without an amount puts the date back to normal
       parameters: [{ $ref: '#/components/parameters/Id' }]
       requestBody: { required: true, content: { application/json: { schema: { type: object, required: [due_on], properties: { due_on: { type: string, format: date }, amount_minor: { type: integer, format: int64 }, skip: { type: boolean } } } } } }
       responses:
@@ -421,12 +430,27 @@ paths:
   /investments/{id}:
     patch:
       tags: [Investments]
-      summary: Edit a plan's name, notes, maturity date and the instalment for payments still to come. Active plans only
+      summary: 'Edit anything about a plan, running or stopped: name, notes, maturity_on, kind, already_invested_minor, and its instalments (amount_minor, from_account_id, frequency, interval_n, start_on or next_run_on, end_on). scope works as for a recurring rule; changing to or from an FD always corrects it from the start'
       parameters: [{ $ref: '#/components/parameters/Id' }]
       requestBody: { required: true, content: { application/json: { schema: { type: object } } } }
       responses:
         '200': { description: The plan }
-        '404': { description: Not found, or already stopped }
+        '404': { description: Not found }
+    delete:
+      tags: [Investments]
+      summary: Delete a plan and its account. Instalments the app added are removed; payments that really happened become ordinary spending again. Refused with 409 while the account has entries of its own
+      parameters: [{ $ref: '#/components/parameters/Id' }]
+      responses:
+        '200': { description: Deleted }
+        '409': { $ref: '#/components/responses/Error' }
+  /investments/{id}/resume:
+    post:
+      tags: [Investments]
+      summary: Start a stopped plan again from its next instalment. Missed ones are not made up
+      parameters: [{ $ref: '#/components/parameters/Id' }]
+      responses:
+        '200': { description: The plan }
+        '400': { $ref: '#/components/responses/Error' }
   /investments/{id}/stop:
     post:
       tags: [Investments]
@@ -450,12 +474,12 @@ paths:
   /subscriptions/{id}:
     patch:
       tags: [Subscriptions]
-      summary: Edit a subscription's name, trial end, cancel link, notes and reminder days (price and schedule are edited on its recurring item). Active subscriptions only
+      summary: Edit a subscription's name, trial end, cancel link, notes and reminder days (price, account and schedule are edited on its recurring item)
       parameters: [{ $ref: '#/components/parameters/Id' }]
       requestBody: { required: true, content: { application/json: { schema: { type: object } } } }
       responses:
         '200': { description: Saved }
-        '404': { description: Not found, or already cancelled }
+        '404': { description: Not found }
   /subscriptions/{id}/cancel:
     post:
       tags: [Subscriptions]
@@ -463,6 +487,14 @@ paths:
       parameters: [{ $ref: '#/components/parameters/Id' }]
       responses:
         '200': { description: Cancelled }
+  /subscriptions/{id}/resume:
+    post:
+      tags: [Subscriptions]
+      summary: Undo a cancellation. It renews again from its next date
+      parameters: [{ $ref: '#/components/parameters/Id' }]
+      responses:
+        '200': { description: Active again }
+        '400': { $ref: '#/components/responses/Error' }
   /notifications:
     get:
       tags: [Subscriptions]
@@ -504,7 +536,7 @@ paths:
   /holdings/{id}:
     patch:
       tags: [Planning]
-      summary: Rename or archive a holding
+      summary: Edit or archive a holding (name, class, is_liability, archived, or currency, which keeps the numbers)
       parameters: [{ $ref: '#/components/parameters/Id' }]
       requestBody: { required: true, content: { application/json: { schema: { type: object } } } }
       responses:
@@ -529,6 +561,14 @@ paths:
       requestBody: { required: true, content: { application/json: { schema: { type: object, required: [value_minor], properties: { value_minor: { type: integer, format: int64 }, as_of: { type: string, format: date } } } } } }
       responses:
         '200': { description: Updated holding }
+  /holdings/{id}/values/{as_of}:
+    delete:
+      tags: [Planning]
+      summary: Remove the value entered for a day. The only one left can't be removed
+      parameters: [{ $ref: '#/components/parameters/Id' }, { name: as_of, in: path, required: true, schema: { type: string, format: date } }]
+      responses:
+        '200': { description: Updated holding }
+        '400': { $ref: '#/components/responses/Error' }
   /market/status:
     get:
       tags: [Planning]
@@ -594,7 +634,7 @@ paths:
   /envelopes/{id}:
     patch:
       tags: [Planning]
-      summary: Rename or archive an envelope
+      summary: Edit or archive an envelope (name, archived, category_id; null for none)
       parameters: [{ $ref: '#/components/parameters/Id' }]
       requestBody: { required: true, content: { application/json: { schema: { type: object } } } }
       responses:
@@ -728,7 +768,7 @@ paths:
   /goals/{id}:
     patch:
       tags: [Planning]
-      summary: Edit or archive a goal
+      summary: Edit or archive a goal (name, target_minor, target_date, account_id, kind, archived). null clears the date or the account
       parameters: [{ $ref: '#/components/parameters/Id' }]
       requestBody: { required: true, content: { application/json: { schema: { type: object } } } }
       responses:
@@ -739,7 +779,21 @@ paths:
       parameters: [{ $ref: '#/components/parameters/Id' }]
       responses:
         '204': { description: Deleted }
+  /goals/{id}/contributions/{contribution}:
+    delete:
+      tags: [Planning]
+      summary: Remove a contribution entered by mistake
+      parameters: [{ $ref: '#/components/parameters/Id' }, { name: contribution, in: path, required: true, schema: { type: string, format: uuid } }]
+      responses:
+        '200': { description: Updated goal }
+        '400': { $ref: '#/components/responses/Error' }
   /goals/{id}/contributions:
+    get:
+      tags: [Planning]
+      summary: What was added and taken out, newest first
+      parameters: [{ $ref: '#/components/parameters/Id' }]
+      responses:
+        '200': { description: Contributions }
     post:
       tags: [Planning]
       summary: Add (or with a negative amount, withdraw) a contribution to an unlinked goal. Milestones at 25/50/75/100% create notifications.
@@ -809,7 +863,7 @@ paths:
   /imports/{id}:
     get:
       tags: [Import]
-      summary: Batch with its staged rows, summary and, before it is committed, what the statement means for the account's opening balance (balance.kind is set, ask, differs or unclear; null when nothing applies) and for the accounts its transfers reach (other_balances)
+      summary: Batch with its staged rows, summary and, before it is committed, what the statement means for the account's opening balance (balance.kind is set, ask, differs or unclear; null when nothing applies) for a card bill what it says is due (bill), and for the accounts its transfers reach (other_balances)
       parameters: [{ $ref: '#/components/parameters/Id' }]
       responses:
         '200': { description: Batch detail }
@@ -829,7 +883,7 @@ paths:
   /imports/{id}/commit:
     post:
       tags: [Import]
-      summary: Create transactions from every non-skipped row, atomically. When balance.kind is ask, opening says whether to use the statement's opening balance or keep what the account holds; without it the opening balance stays as it is. For an account in other_balances without a first entry, included says whether the balance it was given already contains the transfers; without it they are added on top
+      summary: Create transactions from every non-skipped row, atomically. When balance.kind is ask, opening says whether to use the statement's opening balance or keep what the account holds; without it the opening balance stays as it is. For an account in other_balances without a first entry, included says whether the balance it was given already contains the transfers; without it they are added on top. For a card bill, keep leaves what the card owes to its transactions; otherwise the latest bill's amount due settles it
       requestBody: { content: { application/json: { schema: { type: object, properties: { opening: { type: string, enum: [statement, keep] }, included: { type: object, additionalProperties: { type: boolean } } } } } } }
       parameters: [{ $ref: '#/components/parameters/Id' }]
       responses:
@@ -1009,7 +1063,8 @@ paths:
   /recurring/suggestions:
     get:
       tags: [Recurring]
-      summary: Repeating charges (same account, amount and day) that could become recurring items. Those with lapsed=true missed their last expected charge, may have ended, and come last
+      summary: Repeating charges (same account, amount and day) that could become recurring items. Those with lapsed=true missed their last expected charge, may have ended, and come last. With all=true, the ones ignored before are listed too (dismissed=true)
+      parameters: [{ name: all, in: query, schema: { type: boolean, default: false } }]
       responses:
         '200': { description: Suggestions }
   /recurring/suggestions/dismiss:

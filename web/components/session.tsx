@@ -8,8 +8,8 @@ interface Ctx {
   refreshKey: number;
   /** Bump to make data views refetch (after a mutation made elsewhere, e.g. quick-add). */
   bump: () => void;
-  /** Shows a short message above the page, for a change that was undone because the server didn't accept it. */
-  notify: (message: string) => void;
+  /** Shows a short message above the page: a change the server didn't accept, or one that can still be undone (`action`). */
+  notify: (message: string, action?: { label: string; run: () => void }) => void;
   /** Opens the add-transaction dialog. */
   openAdd: () => void;
 }

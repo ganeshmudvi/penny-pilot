@@ -164,6 +164,9 @@ async fn create(
 #[derive(Deserialize)]
 struct UpdateEnvelope {
     name: Option<String>,
+    /// Omit to keep, null for none.
+    #[serde(default, deserialize_with = "crate::recurring::double_opt")]
+    category_id: Option<Option<Uuid>>,
     archived: Option<bool>,
 }
 
@@ -174,9 +177,20 @@ async fn update(
     Json(b): Json<UpdateEnvelope>,
 ) -> AppResult<Json<Envelope>> {
     let name = b.name.as_deref().map(clean_name).transpose()?;
-    let n = sqlx::query("UPDATE envelopes SET name = COALESCE($3, name), archived = COALESCE($4, archived) WHERE id = $1 AND user_id = $2")
-        .bind(id).bind(user.id).bind(name).bind(b.archived)
-        .execute(&s.db).await?.rows_affected();
+    check_category(&s, user.id, b.category_id.flatten()).await?;
+    let n = sqlx::query(
+        "UPDATE envelopes SET name = COALESCE($3, name), archived = COALESCE($4, archived),
+            category_id = CASE WHEN $5 THEN $6 ELSE category_id END WHERE id = $1 AND user_id = $2",
+    )
+    .bind(id)
+    .bind(user.id)
+    .bind(name)
+    .bind(b.archived)
+    .bind(b.category_id.is_some())
+    .bind(b.category_id.flatten())
+    .execute(&s.db)
+    .await?
+    .rows_affected();
     if n == 0 {
         return Err(AppError::NotFound);
     }

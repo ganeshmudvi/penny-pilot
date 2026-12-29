@@ -122,6 +122,8 @@ async fn list_budgets(
 
 #[derive(Deserialize)]
 struct SetBudget {
+    /// The budget being edited, so that it can move to another category.
+    id: Option<Uuid>,
     category_id: Option<Uuid>,
     amount_minor: i64,
     /// weekly, monthly (default), quarterly or yearly
@@ -161,6 +163,27 @@ async fn set_budget(
         return Err(AppError::BadRequest(
             "period must be weekly, monthly, quarterly or yearly".into(),
         ));
+    }
+    if let Some(id) = req.id {
+        let taken: bool = sqlx::query_scalar(
+            "SELECT EXISTS (SELECT 1 FROM budgets WHERE user_id = $1 AND category_id IS NOT DISTINCT FROM $2 AND id <> $3)",
+        )
+        .bind(user.id)
+        .bind(req.category_id)
+        .bind(id)
+        .fetch_one(&state.db)
+        .await?;
+        if taken {
+            return Err(AppError::Conflict(
+                "There's already a budget for that. Edit or delete that one instead.".into(),
+            ));
+        }
+        sqlx::query("UPDATE budgets SET category_id = $3 WHERE id = $1 AND user_id = $2")
+            .bind(id)
+            .bind(user.id)
+            .bind(req.category_id)
+            .execute(&state.db)
+            .await?;
     }
     sqlx::query(
         "INSERT INTO budgets (user_id, category_id, amount_minor, period, rollover) VALUES ($1,$2,$3,$4,$5)
@@ -336,8 +359,8 @@ async fn dashboard(
     let subscription_monthly_minor = subscription_monthly_total(&state, user.id).await?;
 
     let recent_sql = format!(
-        "{TXN_SELECT} WHERE t.user_id = $1 AND t.deleted_at IS NULL AND (t.transfer_dir IS NULL OR t.transfer_dir = 'out')
-         ORDER BY t.occurred_on DESC, t.created_at DESC LIMIT 8"
+        "{} WHERE t.user_id = $1 AND t.deleted_at IS NULL AND (t.transfer_dir IS NULL OR t.transfer_dir = 'out')
+         ORDER BY t.occurred_on DESC, t.created_at DESC LIMIT 8", *TXN_SELECT
     );
     let recent = sqlx::query_as::<_, TxnRow>(&recent_sql)
         .bind(user.id)

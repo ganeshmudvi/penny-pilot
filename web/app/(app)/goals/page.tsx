@@ -1,8 +1,8 @@
 "use client";
 import { useState } from "react";
-import { api, errMsg, type Account, type Goal } from "@/lib/api";
+import { api, errMsg, type Account, type Contribution, type Goal } from "@/lib/api";
 import { useApi } from "@/lib/hooks";
-import { fmtDate, formatMoney, parseAmount, todayStr } from "@/lib/format";
+import { fmtDate, formatMoney, minorToInput, parseAmount, todayStr } from "@/lib/format";
 import { checkForm } from "@/lib/validate";
 import { useSession } from "@/components/session";
 import { DateField } from "@/components/date-field";
@@ -17,18 +17,18 @@ const STATUS: Record<Goal["status"], { text: string; cls: string }> = {
   in_progress: { text: "In progress", cls: "bg-surface-2 text-muted" },
 };
 
-function GoalForm({ onSaved }: { onSaved: () => void }) {
+function GoalForm({ goal, onSaved }: { goal?: Goal; onSaved: () => void }) {
   const { profile } = useSession();
   const { data: accounts } = useApi<Account[]>("/accounts");
-  const [name, setName] = useState("");
-  const [target, setTarget] = useState("");
-  const [date, setDate] = useState("");
-  const [accountId, setAccountId] = useState("");
-  const [sinking, setSinking] = useState(false);
+  const [name, setName] = useState(goal?.name ?? "");
+  const [target, setTarget] = useState(goal ? minorToInput(goal.target_minor, goal.currency) : "");
+  const [date, setDate] = useState(goal?.target_date ?? "");
+  const [accountId, setAccountId] = useState(goal?.account_id ?? "");
+  const [sinking, setSinking] = useState(goal?.kind === "sinking");
   const [error, setError] = useState<string | null>(null);
   const [busy, setBusy] = useState(false);
   const acct = accounts?.find((a) => a.id === accountId);
-  const currency = acct?.currency ?? profile.base_currency;
+  const currency = (sinking ? undefined : acct?.currency) ?? goal?.currency ?? profile.base_currency;
 
   async function submit(e: React.FormEvent) {
     const problem = checkForm(e as React.FormEvent<HTMLFormElement>);
@@ -37,10 +37,12 @@ function GoalForm({ onSaved }: { onSaved: () => void }) {
     const minor = parseAmount(target, currency);
     if (minor === null || minor <= 0) return setError("A goal needs a target above zero. Enter the total you’d like to reach.");
     if (sinking && !date) return setError("A sinking fund needs a due date, so we can work out what to set aside each month.");
-    if (date && date <= todayStr()) return setError("The target date should be in the future. Pick a day you can still plan towards.");
+    if (date && date !== goal?.target_date && date <= todayStr()) return setError("The target date should be in the future. Pick a day you can still plan towards.");
     setBusy(true);
     try {
-      await api("/goals", { method: "POST", body: { name, target_minor: minor, target_date: date || null, account_id: sinking ? null : accountId || null, currency, kind: sinking ? "sinking" : "goal" } });
+      const body = { name, target_minor: minor, target_date: date || null, account_id: sinking ? null : accountId || null, kind: sinking ? "sinking" : "goal" };
+      if (goal) await api(`/goals/${goal.id}`, { method: "PATCH", body });
+      else await api("/goals", { method: "POST", body: { ...body, currency } });
       onSaved();
     } catch (err) {
       setError(errMsg(err, "Couldn’t save that. Try again."));
@@ -62,12 +64,47 @@ function GoalForm({ onSaved }: { onSaved: () => void }) {
       {!sinking && <Field label="Track an account (optional)" hint={accountId ? "Progress follows this account’s balance. Move money into it to make progress." : "Leave empty to add contributions by hand."}>
         <Select value={accountId} onChange={(e) => setAccountId(e.target.value)}>
           <option value="">No, I’ll add contributions myself</option>
-          {(accounts ?? []).filter((a) => !a.archived && a.type !== "credit_card").map((a) => <option key={a.id} value={a.id}>{a.name} ({a.currency})</option>)}
+          {(accounts ?? []).filter((a) => (!a.archived || a.id === goal?.account_id) && a.type !== "credit_card").map((a) => <option key={a.id} value={a.id}>{a.name} ({a.currency})</option>)}
         </Select>
       </Field>}
       <ErrorNote message={error} />
-      <Button type="submit" disabled={busy} className="w-full">{sinking ? "Create sinking fund" : "Create goal"}</Button>
+      <Button type="submit" disabled={busy} className="w-full">{goal ? "Save changes" : sinking ? "Create sinking fund" : "Create goal"}</Button>
     </form>
+  );
+}
+
+/** What was added and taken out so far, so that a mistake can be removed. */
+function Contributions({ goal }: { goal: Goal }) {
+  const { bump } = useSession();
+  const { data } = useApi<Contribution[]>(`/goals/${goal.id}/contributions`);
+  const [error, setError] = useState<string | null>(null);
+  const [asking, setAsking] = useState<string | null>(null);
+  if (!data || data.length === 0) return null;
+  async function remove(c: Contribution) {
+    try {
+      await api(`/goals/${goal.id}/contributions/${c.id}`, { method: "DELETE" });
+      setError(null);
+      bump();
+    } catch (e) {
+      setError(errMsg(e, "Couldn’t remove that. Try again."));
+    }
+  }
+  return (
+    <div className="border-t border-border pt-3">
+      <h3 className="text-sm font-semibold text-muted">So far</h3>
+      <ErrorNote message={error} />
+      <ul className="divide-y divide-border text-sm">
+        {data.map((c) => (
+          <li key={c.id} className="flex items-center gap-3 py-1">
+            <span className="min-w-0 flex-1">{c.amount_minor < 0 ? "Taken out" : "Added"} <span className="text-muted">{fmtDate(c.made_on, { month: "short", day: "numeric", year: "numeric" })}</span></span>
+            <Money minor={Math.abs(c.amount_minor)} currency={goal.currency} className="font-medium" />
+            {asking === c.id
+              ? <><Button type="button" variant="ghost" onClick={() => setAsking(null)}>Keep</Button><Button type="button" variant="danger" onClick={() => remove(c)} aria-label={`Yes, remove the entry of ${fmtDate(c.made_on)}`}>Remove</Button></>
+              : <Button type="button" variant="ghost" className="-mr-3" onClick={() => setAsking(c.id)} aria-label={`Remove the entry of ${fmtDate(c.made_on)}`}>Remove</Button>}
+          </li>
+        ))}
+      </ul>
+    </div>
   );
 }
 
@@ -105,6 +142,7 @@ function ContributeForm({ goal, onSaved }: { goal: Goal; onSaved: () => void }) 
       <Field label="Date"><DateField required data-missing="Choose the date." value={on} onChange={setOn} /></Field>
       <ErrorNote message={error} />
       <Button type="submit" disabled={busy} className="w-full">{withdraw ? "Take out" : "Add to goal"}</Button>
+      <Contributions goal={goal} />
     </form>
   );
 }
@@ -114,6 +152,7 @@ export default function GoalsPage() {
   const { data, error, loading, optimistic } = useApi<Goal[]>("/goals");
   const [adding, setAdding] = useState(false);
   const [contrib, setContrib] = useState<Goal | null>(null);
+  const [editing, setEditing] = useState<Goal | null>(null);
   const [deleting, setDeleting] = useState<Goal | null>(null);
 
   const refresh = () => bump();
@@ -136,7 +175,7 @@ export default function GoalsPage() {
       <PageHeader title="Goals" action={<Button onClick={() => setAdding(true)}>+ Goal</Button>} />
       <ErrorNote message={error} />
       {loading && !data && <CardGridSkeleton n={2} tall />}
-      {data && active.length === 0 && <Card className={done.length > 0 ? "mb-4" : ""}><Empty title="No goals yet" hint="A trip, an emergency fund, a new laptop. Set a target and watch it fill." action={<Button variant="soft" onClick={() => setAdding(true)}>Set your first goal</Button>} /></Card>}
+      {data && active.length === 0 && <Card className={done.length > 0 ? "mb-4" : ""}><Empty title={done.length > 0 ? "No goals in progress" : "No goals yet"} hint="A trip, an emergency fund, a new laptop. Set a target and watch it fill." action={<Button variant="soft" onClick={() => setAdding(true)}>{done.length > 0 ? "Set a goal" : "Set your first goal"}</Button>} /></Card>}
       <div className="grid grid-cols-1 gap-4 md:grid-cols-2">
         {active.map((g) => (
           <Card key={g.id}>
@@ -157,8 +196,9 @@ export default function GoalsPage() {
               {g.projected_completion && g.remaining_minor > 0 && <li>At your recent pace: {fmtDate(g.projected_completion, { month: "short", year: "numeric" })}.</li>}
               {g.remaining_minor === 0 && <li>Target reached. Nicely done.</li>}
             </ul>
-            <div className="mt-3 flex flex-wrap gap-1">
+            <div className="mt-3 flex flex-wrap gap-1 max-sm:[&>button]:flex-auto max-sm:[&>button]:px-2.5">
               {!g.account_id && <Button variant="soft" onClick={() => setContrib(g)}>Add or take out</Button>}
+              <Button variant="ghost" onClick={() => setEditing(g)}>Edit</Button>
               <Button variant="ghost" onClick={() => archive(g)}>Archive</Button>
               <Button variant="ghost" onClick={() => setDeleting(g)}>Delete</Button>
             </div>
@@ -183,6 +223,9 @@ export default function GoalsPage() {
         onConfirm={() => deleting && remove(deleting)}
       />
       <Modal open={adding} onClose={() => setAdding(false)} title="New goal"><GoalForm onSaved={() => { setAdding(false); refresh(); }} /></Modal>
+      <Modal open={editing !== null} onClose={() => setEditing(null)} title="Edit goal">
+        {editing && <GoalForm key={editing.id} goal={editing} onSaved={() => { setEditing(null); refresh(); }} />}
+      </Modal>
       <Modal open={contrib !== null} onClose={() => setContrib(null)} title={contrib ? `Contribute to ${contrib.name}` : ""}>
         {contrib && <ContributeForm goal={contrib} onSaved={() => { setContrib(null); refresh(); }} />}
       </Modal>

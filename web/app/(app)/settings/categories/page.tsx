@@ -7,7 +7,7 @@ import { checkForm } from "@/lib/validate";
 import { Button, Card, Empty, ErrorNote, Field, Input, Modal, PageHeader, Segmented, Select } from "@/components/ui";
 import { CardListSkeleton } from "@/components/skeletons";
 
-type Editing = { id?: string; name: string; parentId: string; children: number };
+type Editing = { id?: string; name: string; kind: "expense" | "income"; parentId: string; children: number };
 
 export default function CategoriesPage() {
   const { data, error, loading, reload } = useApi<Category[]>("/categories");
@@ -24,12 +24,12 @@ export default function CategoriesPage() {
   function openNew() {
     setFormError(null);
     setConfirmDelete(false);
-    setEditing({ name: "", parentId: "", children: 0 });
+    setEditing({ name: "", kind, parentId: "", children: 0 });
   }
   function openEdit(c: Category) {
     setFormError(null);
     setConfirmDelete(false);
-    setEditing({ id: c.id, name: c.name, parentId: c.parent_id ?? "", children: childrenOf(c.id).length });
+    setEditing({ id: c.id, name: c.name, kind: c.kind, parentId: c.parent_id ?? "", children: childrenOf(c.id).length });
   }
   function close() {
     setEditing(null);
@@ -43,8 +43,8 @@ export default function CategoriesPage() {
     if (problem || !editing) return;
     setBusy(true);
     try {
-      if (editing.id) await api(`/categories/${editing.id}`, { method: "PATCH", body: { name: editing.name.trim() } });
-      else await api("/categories", { method: "POST", body: { name: editing.name.trim(), kind, parent_id: editing.parentId || null } });
+      if (editing.id) await api(`/categories/${editing.id}`, { method: "PATCH", body: { name: editing.name.trim(), ...(editing.children ? {} : { kind: editing.kind, parent_id: editing.parentId || null }) } });
+      else await api("/categories", { method: "POST", body: { name: editing.name.trim(), kind: editing.kind, parent_id: editing.parentId || null } });
       close();
       reload();
     } catch (err) {
@@ -130,24 +130,28 @@ export default function CategoriesPage() {
                 placeholder={kind === "expense" ? "Coffee, Pet care…" : "Freelance, Interest…"}
               />
             </Field>
-            {!editing.id && (
+            {editing.id && editing.children === 0 && (
+              <Segmented label="Category type" value={editing.kind} onChange={(k) => setEditing({ ...editing, kind: k, parentId: "" })} options={[{ value: "expense", label: "Expense" }, { value: "income", label: "Income" }]} />
+            )}
+            {editing.children > 0 ? (
+              <p className="text-xs text-muted">It has {editing.children} sub-categor{editing.children === 1 ? "y" : "ies"}. Move or delete {editing.children === 1 ? "it" : "them"} first to change its type, place this under another category, or delete it.</p>
+            ) : (
               <Field label="Place it" hint="Sub-categories roll up into their parent in reports.">
                 <Select value={editing.parentId} onChange={(e) => setEditing({ ...editing, parentId: e.target.value })}>
                   <option value="">Top level</option>
-                  {parents.map((p) => <option key={p.id} value={p.id}>Under {p.name}</option>)}
+                  {(data ?? []).filter((p) => p.kind === editing.kind && !p.parent_id && p.id !== editing.id).map((p) => <option key={p.id} value={p.id}>Under {p.name}</option>)}
                 </Select>
               </Field>
             )}
             <ErrorNote message={formError} />
             <Button type="submit" className="w-full" disabled={busy}>{editing.id ? "Save changes" : "Add category"}</Button>
-            {editing.id && !confirmDelete && (
+            {editing.id && editing.children === 0 && !confirmDelete && (
               <Button type="button" variant="danger" className="w-full" disabled={busy} onClick={() => setConfirmDelete(true)}>Delete category</Button>
             )}
             {editing.id && confirmDelete && (
               <div role="alert" className="space-y-2 rounded-xl border border-expense/40 bg-expense/5 p-3 text-sm">
                 <p>
                   Delete “{editing.name}”? Its transactions stay, but become uncategorized, and any budget for it is removed.
-                  {editing.children > 0 && ` Its ${editing.children} sub-categor${editing.children === 1 ? "y" : "ies"} will be deleted too.`}
                 </p>
                 <div className="flex gap-2">
                   <Button type="button" variant="ghost" className="flex-1" disabled={busy} onClick={() => setConfirmDelete(false)}>Keep it</Button>

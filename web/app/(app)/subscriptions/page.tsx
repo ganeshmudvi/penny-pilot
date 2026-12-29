@@ -1,17 +1,17 @@
 "use client";
 import { useState } from "react";
-import { api, type Subscription, type SubsResp } from "@/lib/api";
+import { api, errMsg, type Subscription, type SubsResp } from "@/lib/api";
 import { useAllLoaded, useApi } from "@/lib/hooks";
 import { fmtDate, httpUrl, todayStr } from "@/lib/format";
 import { useSession } from "@/components/session";
 import { Button, Card, ConfirmModal, Empty, ErrorNote, Modal, Money, PageHeader, Select, Figure } from "@/components/ui";
 import { RuleForm } from "@/components/rule-form";
 import { SubscriptionEditForm } from "@/components/subscription-edit-form";
-import { SubscriptionSuggestions, useSuggestions } from "@/components/subscription-suggestions";
+import { FindSubscriptions, SubscriptionSuggestions, useSuggestions } from "@/components/subscription-suggestions";
 import { StatsSkeleton } from "@/components/skeletons";
 
 export default function SubscriptionsPage() {
-  const { bump } = useSession();
+  const { bump, notify } = useSession();
   const subs = useApi<SubsResp>("/subscriptions");
   const { data, error } = subs;
   const suggestions = useSuggestions();
@@ -25,15 +25,27 @@ export default function SubscriptionsPage() {
   const sorted = [...active].sort((a, b) => (sort === "cost" ? b.monthly_equivalent_minor - a.monthly_equivalent_minor : a.next_renewal_on.localeCompare(b.next_renewal_on)));
 
   const [editing, setEditing] = useState<Subscription | null>(null);
+  const [finding, setFinding] = useState(false);
+  const [removing, setRemoving] = useState<Subscription | null>(null);
   const [cancelling, setCancelling] = useState<{ id: string; name: string } | null>(null);
   async function cancel(id: string) {
     await api(`/subscriptions/${id}/cancel`, { method: "POST", body: {} });
     bump();
   }
 
+  async function resume(s: Subscription) {
+    try {
+      await api(`/subscriptions/${s.id}/resume`, { method: "POST", body: {} });
+      bump();
+    } catch (e) {
+      notify(`${s.service_name} wasn’t started again. ${errMsg(e, "Try again in a moment.")}`);
+    }
+  }
+
   return (
     <>
       <PageHeader title="Subscriptions" action={<Button onClick={() => setAdding(true)}>+ Subscription</Button>} />
+      <Button variant="soft" className="mb-4 w-full border border-border !bg-surface sm:w-auto" onClick={() => setFinding(true)}>Find subscriptions in my transactions</Button>
       <ErrorNote message={error} />
       {!ready && <StatsSkeleton n={2} rows={4} />}
       {ready && <SubscriptionSuggestions source={suggestions} />}
@@ -44,7 +56,7 @@ export default function SubscriptionsPage() {
             <Card><p className="text-sm text-muted">Per year</p><Figure><Money minor={data.yearly_total_minor} /></Figure></Card>
           </div>
           {active.length === 0 ? (
-            <Card><Empty title="No subscriptions yet" hint="Track streaming, software, memberships and more. You'll get a reminder before each renewal." action={<Button variant="soft" onClick={() => setAdding(true)}>Add your first</Button>} /></Card>
+            <Card><Empty title={inactive.length > 0 ? "No active subscriptions" : "No subscriptions yet"} hint="Track streaming, software, memberships and more. You'll get a reminder before each renewal." action={<Button variant="soft" onClick={() => setAdding(true)}>{inactive.length > 0 ? "Add one" : "Add your first"}</Button>} /></Card>
           ) : (
             <Card>
               <div className="mb-3 flex items-center justify-between">
@@ -90,7 +102,14 @@ export default function SubscriptionsPage() {
               </div>
               <ul className="divide-y divide-border text-sm">
                 {inactive.map((s) => (
-                  <li key={s.id} className="flex justify-between py-2 text-muted"><span>{s.service_name}</span><span>Saves <Money minor={s.yearly_equivalent_minor} currency={s.currency} />/yr</span></li>
+                  <li key={s.id} className="flex flex-wrap items-center gap-x-3 gap-y-1 py-2 text-muted">
+                    <div className="flex min-w-0 grow basis-full justify-between gap-3 sm:basis-0"><span className="truncate">{s.service_name}</span><span className="shrink-0">Saves <Money minor={s.yearly_equivalent_minor} currency={s.currency} />/yr</span></div>
+                    <div className="-ml-4 flex gap-1 sm:ml-0">
+                      <Button variant="ghost" onClick={() => setEditing(s)} aria-label={`Edit ${s.service_name}`}>Edit</Button>
+                      <Button variant="ghost" onClick={() => resume(s)} aria-label={`Start ${s.service_name} again`}>Start again</Button>
+                      <Button variant="ghost" onClick={() => setRemoving(s)} aria-label={`Remove ${s.service_name}`}>Remove</Button>
+                    </div>
+                  </li>
                 ))}
               </ul>
             </Card>
@@ -109,6 +128,18 @@ export default function SubscriptionsPage() {
         danger
         onConfirm={() => cancelling && cancel(cancelling.id)}
       />
+      <ConfirmModal
+        open={removing !== null}
+        onClose={() => setRemoving(null)}
+        title="Remove this subscription?"
+        message={<>{removing?.service_name} will be gone from this list and from your savings total. Payments already recorded stay in your transactions.</>}
+        confirmLabel="Remove"
+        danger
+        onConfirm={async () => { if (removing) { await api(`/recurring/${removing.rule_id}?forget=true`, { method: "DELETE" }); bump(); } }}
+      />
+      <Modal open={finding} onClose={() => setFinding(false)} title="Find subscriptions">
+        {finding && <FindSubscriptions />}
+      </Modal>
       <Modal open={adding} onClose={() => setAdding(false)} title="New subscription">
         <RuleForm subscription onSaved={() => { setAdding(false); bump(); }} />
       </Modal>

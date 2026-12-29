@@ -147,7 +147,7 @@ docker compose up -d --scale api=4 --scale web=3
 
 ## Importing statements
 
-Open **Import**, choose the account, then drop in the file. Penny Pilot detects the layout and suggests a column mapping that it remembers for next time. For a password-protected PDF, enter the password in the field on that page or when asked; it is used once and never stored. For bank accounts, the opening balance is read from the statement when it prints one; you are asked only when it disagrees with the balance you already have. Review the rows, fix categories, then commit. **Undo** removes the whole batch.
+Open **Import**, choose the account, then drop in the file. Penny Pilot detects the layout and suggests a column mapping that it remembers for next time. For a password-protected PDF, enter the password in the field on that page or when asked; it is used once and never stored. For bank accounts, the opening balance is read from the statement when it prints one; you are asked only when it disagrees with the balance you already have. For credit cards, the latest bill's amount due sets what the card owes on that day, in whatever order you import your bills. Review the rows, fix categories, then commit. **Undo** removes the whole batch.
 
 ## Currencies
 

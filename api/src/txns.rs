@@ -169,7 +169,11 @@ async fn set_tags(
     Ok(())
 }
 
-async fn record_history(conn: &mut PgConnection, txn_id: Uuid, action: &str) -> AppResult<()> {
+pub(crate) async fn record_history(
+    conn: &mut PgConnection,
+    txn_id: Uuid,
+    action: &str,
+) -> AppResult<()> {
     sqlx::query(
         "INSERT INTO transaction_history (transaction_id, user_id, action, snapshot)
          SELECT id, user_id, $2, to_jsonb(t) FROM transactions t WHERE id = $1",
@@ -179,6 +183,142 @@ async fn record_history(conn: &mut PgConnection, txn_id: Uuid, action: &str) -> 
     .execute(&mut *conn)
     .await?;
     Ok(())
+}
+
+/// True for an entry (`t` is its alias) that stands on its own, not only as the other half of a transfer: it is on its
+/// own account's statement, or it was income or spending before. Taking the transfer apart must not remove it.
+pub(crate) fn own_life(t: &str) -> String {
+    format!(
+        "(EXISTS (SELECT 1 FROM import_batches ob WHERE ob.id = {t}.import_batch_id AND ob.account_id = {t}.account_id AND ob.status = 'committed')
+          OR EXISTS (SELECT 1 FROM import_rows ir JOIN import_batches ob ON ob.id = ir.batch_id
+                     WHERE ir.matched_txn_id = {t}.id AND ob.account_id = {t}.account_id AND ob.status = 'committed')
+          OR EXISTS (SELECT 1 FROM import_rows ir JOIN import_batches ob ON ob.id = ir.batch_id
+                     WHERE ir.linked_txn_id = {t}.id AND ob.status = 'committed')
+          OR EXISTS (SELECT 1 FROM transaction_history oh WHERE oh.transaction_id = {t}.id AND oh.snapshot->>'kind' <> 'transfer'))"
+    )
+}
+
+/// The category a transfer half had while it was income or spending, if it still exists.
+fn category_before(t: &str) -> String {
+    format!(
+        "(SELECT bc.id FROM categories bc WHERE bc.user_id = {t}.user_id AND bc.id = COALESCE(
+            (SELECT (oh.snapshot->>'category_id')::uuid FROM transaction_history oh WHERE oh.transaction_id = {t}.id
+              AND oh.snapshot->>'kind' = CASE {t}.transfer_dir WHEN 'in' THEN 'income' ELSE 'expense' END ORDER BY oh.id DESC LIMIT 1),
+            (SELECT ir.linked_prev_category_id FROM import_rows ir WHERE ir.linked_txn_id = {t}.id LIMIT 1)))"
+    )
+}
+
+/// Notes what an entry looked like before it becomes half of a transfer. Imported entries have no history until then.
+pub(crate) async fn keep_before(conn: &mut PgConnection, id: Uuid) -> AppResult<()> {
+    sqlx::query(
+        "INSERT INTO transaction_history (transaction_id, user_id, action, changed_at, snapshot)
+         SELECT t.id, t.user_id, 'create', t.created_at, to_jsonb(t) FROM transactions t
+         WHERE t.id = $1 AND t.kind <> 'transfer' AND NOT EXISTS (SELECT 1 FROM transaction_history h WHERE h.transaction_id = t.id)",
+    )
+    .bind(id)
+    .execute(&mut *conn)
+    .await?;
+    Ok(())
+}
+
+/// Half of a transfer goes back to being income or spending. Its account and direction stay, so no balance changes.
+pub(crate) async fn restore_half(conn: &mut PgConnection, id: Uuid) -> AppResult<()> {
+    sqlx::query(&format!(
+        "UPDATE transactions t SET kind = CASE t.transfer_dir WHEN 'in' THEN 'income' ELSE 'expense' END, category_id = {},
+            transfer_pair_id = NULL, transfer_dir = NULL, updated_at = now() WHERE t.id = $1 AND t.transfer_pair_id IS NOT NULL",
+        category_before("t")
+    ))
+    .bind(id)
+    .execute(&mut *conn)
+    .await?;
+    record_history(conn, id, "update").await
+}
+
+/// The destination of a transfer, checked.
+async fn transfer_to(
+    conn: &mut PgConnection,
+    user_id: Uuid,
+    req: &NewTxn,
+    currency: &str,
+) -> AppResult<Uuid> {
+    let to = req
+        .to_account_id
+        .ok_or_else(|| AppError::BadRequest("transfer needs a destination account".into()))?;
+    if to == req.account_id {
+        return Err(AppError::BadRequest(
+            "source and destination must differ".into(),
+        ));
+    }
+    if req.category_id.is_some() {
+        return Err(AppError::BadRequest(
+            "transfers cannot have a category".into(),
+        ));
+    }
+    if account_currency(conn, user_id, to, true).await? != currency {
+        return Err(AppError::BadRequest(
+            "Transfers between accounts in different currencies aren't supported yet. Record it as an expense on one account and income on the other".into(),
+        ));
+    }
+    Ok(to)
+}
+
+/// Gives a transfer its other half on `account`. It may already exist as a plain entry (a card bill paid is an expense
+/// on the bank statement and a credit on the card's), which is used rather than counting the same money twice.
+async fn add_half(
+    conn: &mut PgConnection,
+    (user_id, pair): (Uuid, Uuid),
+    (account, dir): (Uuid, &str),
+    req: &NewTxn,
+    currency: &str,
+) -> AppResult<Uuid> {
+    let there: Option<Uuid> = sqlx::query_scalar(
+        "SELECT t.id FROM transactions t
+         WHERE t.user_id = $1 AND t.account_id = $2 AND t.kind = $3 AND t.amount_minor = $4
+           AND t.deleted_at IS NULL AND t.occurred_on BETWEEN $5::date - 3 AND $5::date + 3
+         ORDER BY abs(t.occurred_on - $5::date), t.created_at LIMIT 1 FOR UPDATE",
+    )
+    .bind(user_id)
+    .bind(account)
+    .bind(if dir == "in" { "income" } else { "expense" })
+    .bind(req.amount_minor)
+    .bind(req.occurred_on)
+    .fetch_optional(&mut *conn)
+    .await?;
+    if let Some(id) = there {
+        keep_before(conn, id).await?;
+        sqlx::query(
+            "UPDATE transactions SET category_id = NULL, kind = 'transfer', transfer_pair_id = $2, transfer_dir = $3, updated_at = now()
+             WHERE id = $1",
+        )
+        .bind(id)
+        .bind(pair)
+        .bind(dir)
+        .execute(&mut *conn)
+        .await?;
+        sqlx::query("DELETE FROM transaction_splits WHERE transaction_id = $1")
+            .bind(id)
+            .execute(&mut *conn)
+            .await?;
+        record_history(conn, id, "update").await?;
+        return Ok(id);
+    }
+    let id: Uuid = sqlx::query_scalar(
+        "INSERT INTO transactions (user_id, account_id, kind, amount_minor, currency, occurred_on, payee, note, transfer_pair_id, transfer_dir)
+         VALUES ($1,$2,'transfer',$3,$4,$5,$6,$7,$8,$9) RETURNING id",
+    )
+    .bind(user_id)
+    .bind(account)
+    .bind(req.amount_minor)
+    .bind(currency)
+    .bind(req.occurred_on)
+    .bind(clean(&req.payee, 200)?)
+    .bind(clean(&req.note, 1000)?)
+    .bind(pair)
+    .bind(dir)
+    .fetch_one(&mut *conn)
+    .await?;
+    record_history(conn, id, "create").await?;
+    Ok(id)
 }
 
 fn validate_common(n: &NewTxn) -> AppResult<()> {
@@ -393,22 +533,32 @@ pub struct TxnRow {
     /// Money credited to a credit card: `refund` (reduces spending) or `payment` (a bill payment not linked to the
     /// account it came from, counted in neither income nor spending).
     pub card_credit: Option<String>,
+    /// For a transfer: the account and category of the half that is an entry of its own (from a statement, or income or
+    /// spending before). Turning the transfer back into one returns to these.
+    pub own_account_id: Option<Uuid>,
+    pub own_category_id: Option<Uuid>,
 }
 
-pub const TXN_SELECT: &str = "SELECT t.id, t.account_id, a.name AS account_name, t.category_id, c.name AS category_name,
+pub static TXN_SELECT: std::sync::LazyLock<String> = std::sync::LazyLock::new(|| {
+    let (mine, theirs) = (own_life("t"), own_life("cp"));
+    let (my_cat, their_cat) = (category_before("t"), category_before("cp"));
+    format!("SELECT t.id, t.account_id, a.name AS account_name, t.category_id, c.name AS category_name,
         t.kind, t.amount_minor, t.currency, t.occurred_on, t.payee, t.note, t.transfer_pair_id, t.transfer_dir,
         cp.account_id AS counterpart_account_id, ca.name AS counterpart_account_name, t.recurring_rule_id,
         COALESCE((SELECT array_agg(g.name ORDER BY g.name) FROM transaction_tags tt JOIN tags g ON g.id = tt.tag_id
-                  WHERE tt.transaction_id = t.id), '{}') AS tags,
-        COALESCE((SELECT array_agg(s.category_id ORDER BY s.amount_minor DESC, s.id) FROM transaction_splits s WHERE s.transaction_id = t.id), '{}') AS split_category_ids,
-        COALESCE((SELECT array_agg(sc.name ORDER BY s.amount_minor DESC, s.id) FROM transaction_splits s JOIN categories sc ON sc.id = s.category_id WHERE s.transaction_id = t.id), '{}') AS split_category_names,
-        COALESCE((SELECT array_agg(s.amount_minor ORDER BY s.amount_minor DESC, s.id) FROM transaction_splits s WHERE s.transaction_id = t.id), '{}') AS split_amounts,
-        (SELECT f.card_credit FROM txn_flow f WHERE f.id = t.id) AS card_credit
+                  WHERE tt.transaction_id = t.id), '{{}}') AS tags,
+        COALESCE((SELECT array_agg(s.category_id ORDER BY s.amount_minor DESC, s.id) FROM transaction_splits s WHERE s.transaction_id = t.id), '{{}}') AS split_category_ids,
+        COALESCE((SELECT array_agg(sc.name ORDER BY s.amount_minor DESC, s.id) FROM transaction_splits s JOIN categories sc ON sc.id = s.category_id WHERE s.transaction_id = t.id), '{{}}') AS split_category_names,
+        COALESCE((SELECT array_agg(s.amount_minor ORDER BY s.amount_minor DESC, s.id) FROM transaction_splits s WHERE s.transaction_id = t.id), '{{}}') AS split_amounts,
+        (SELECT f.card_credit FROM txn_flow f WHERE f.id = t.id) AS card_credit,
+        CASE WHEN t.kind <> 'transfer' THEN NULL WHEN {mine} THEN t.account_id WHEN {theirs} THEN cp.account_id END AS own_account_id,
+        CASE WHEN t.kind <> 'transfer' THEN NULL WHEN {mine} THEN {my_cat} WHEN {theirs} THEN {their_cat} END AS own_category_id
      FROM transactions t
      JOIN accounts a ON a.id = t.account_id
      LEFT JOIN categories c ON c.id = t.category_id
      LEFT JOIN transactions cp ON cp.transfer_pair_id = t.transfer_pair_id AND cp.id <> t.id AND cp.deleted_at IS NULL
-     LEFT JOIN accounts ca ON ca.id = cp.account_id";
+     LEFT JOIN accounts ca ON ca.id = cp.account_id")
+});
 
 #[derive(Deserialize, Default)]
 pub struct ListQuery {
@@ -437,7 +587,7 @@ async fn list(
     Query(q): Query<ListQuery>,
 ) -> AppResult<Json<ListResp>> {
     let limit = q.limit.unwrap_or(50).clamp(1, 200);
-    let mut qb: QueryBuilder<Postgres> = QueryBuilder::new(TXN_SELECT);
+    let mut qb: QueryBuilder<Postgres> = QueryBuilder::new(TXN_SELECT.as_str());
     qb.push(" WHERE t.user_id = ")
         .push_bind(user.id)
         .push(" AND t.deleted_at IS NULL");
@@ -529,7 +679,10 @@ async fn list(
 }
 
 async fn fetch_one(conn: &mut PgConnection, user_id: Uuid, id: Uuid) -> AppResult<TxnRow> {
-    let sql = format!("{TXN_SELECT} WHERE t.id = $1 AND t.user_id = $2 AND t.deleted_at IS NULL");
+    let sql = format!(
+        "{} WHERE t.id = $1 AND t.user_id = $2 AND t.deleted_at IS NULL",
+        *TXN_SELECT
+    );
     Ok(sqlx::query_as::<_, TxnRow>(&sql)
         .bind(id)
         .bind(user_id)
@@ -568,109 +721,28 @@ async fn update(
     let tags = normalize_tags(&req.tags)?;
     let mut tx = state.db.begin().await?;
 
-    let cur: (String, Option<Uuid>) = sqlx::query_as(
-        "SELECT kind, transfer_pair_id FROM transactions
+    let cur: (String, Option<Uuid>, Uuid) = sqlx::query_as(
+        "SELECT kind, transfer_pair_id, account_id FROM transactions
          WHERE id = $1 AND user_id = $2 AND deleted_at IS NULL FOR UPDATE",
     )
     .bind(id)
     .bind(user.id)
     .fetch_one(&mut *tx)
     .await?;
-    let (cur_kind, pair) = cur;
+    let (cur_kind, pair, cur_account) = cur;
     let currency = account_currency(&mut tx, user.id, req.account_id, true).await?;
 
-    // A plain entry becomes a transfer: this row becomes the outgoing leg (the one the list shows and edits) and the
-    // receiving leg is created.
+    // A plain entry becomes a transfer: it keeps its place on its own account as one half, and gets the other half.
     if cur_kind != "transfer" && req.kind == "transfer" {
-        let to = req
-            .to_account_id
-            .ok_or_else(|| AppError::BadRequest("transfer needs a destination account".into()))?;
-        if to == req.account_id {
-            return Err(AppError::BadRequest(
-                "source and destination must differ".into(),
-            ));
-        }
-        if req.category_id.is_some() {
-            return Err(AppError::BadRequest(
-                "transfers cannot have a category".into(),
-            ));
-        }
-        if account_currency(&mut tx, user.id, to, true).await? != currency {
-            return Err(AppError::BadRequest(
-                "Transfers between accounts in different currencies aren't supported yet. Record it as an expense on one account and income on the other".into(),
-            ));
-        }
-        // The other half may already exist as a plain entry (a card bill paid shows up on the bank statement as an
-        // expense and on the card statement as a credit). Reuse it instead of counting the same money twice.
-        let (cand_kind, cand_acct) = if cur_kind == "income" {
-            ("expense", req.account_id)
+        let to = transfer_to(&mut tx, user.id, &req, &currency).await?;
+        let money_in = cur_account == to || (cur_account != req.account_id && cur_kind == "income");
+        let (mine, my_dir, theirs, their_dir) = if money_in {
+            (to, "in", req.account_id, "out")
         } else {
-            ("income", to)
+            (req.account_id, "out", to, "in")
         };
-        let cand: Option<Uuid> = sqlx::query_scalar(
-            "SELECT t.id FROM transactions t
-             WHERE t.user_id = $1 AND t.id <> $2 AND t.account_id = $3 AND t.kind = $4 AND t.amount_minor = $5
-               AND t.deleted_at IS NULL AND t.occurred_on BETWEEN $6::date - 3 AND $6::date + 3
-             ORDER BY abs(t.occurred_on - $6::date), t.created_at LIMIT 1 FOR UPDATE",
-        )
-        .bind(user.id)
-        .bind(id)
-        .bind(cand_acct)
-        .bind(cand_kind)
-        .bind(req.amount_minor)
-        .bind(req.occurred_on)
-        .fetch_optional(&mut *tx)
-        .await?;
-        if let Some(cid) = cand {
-            let pair = Uuid::new_v4();
-            // This row keeps its own side; the matching entry becomes the other side.
-            let (mine_acct, mine_dir, theirs_dir) = if cur_kind == "income" {
-                (to, "in", "out")
-            } else {
-                (req.account_id, "out", "in")
-            };
-            sqlx::query(
-                "UPDATE transactions SET account_id = $3, category_id = NULL, kind = 'transfer', amount_minor = $4, currency = $5,
-                    occurred_on = $6, payee = $7, note = $8, transfer_pair_id = $9, transfer_dir = $10, updated_at = now()
-                 WHERE id = $1 AND user_id = $2",
-            )
-            .bind(id)
-            .bind(user.id)
-            .bind(mine_acct)
-            .bind(req.amount_minor)
-            .bind(&currency)
-            .bind(req.occurred_on)
-            .bind(&payee)
-            .bind(&note)
-            .bind(pair)
-            .bind(mine_dir)
-            .execute(&mut *tx)
-            .await?;
-            sqlx::query(
-                "UPDATE transactions SET category_id = NULL, kind = 'transfer', transfer_pair_id = $3, transfer_dir = $4, updated_at = now()
-                 WHERE id = $1 AND user_id = $2",
-            )
-            .bind(cid)
-            .bind(user.id)
-            .bind(pair)
-            .bind(theirs_dir)
-            .execute(&mut *tx)
-            .await?;
-            sqlx::query("DELETE FROM transaction_splits WHERE transaction_id = ANY($1)")
-                .bind(vec![id, cid])
-                .execute(&mut *tx)
-                .await?;
-            record_history(&mut tx, id, "update").await?;
-            record_history(&mut tx, cid, "update").await?;
-            set_tags(&mut tx, user.id, id, &tags).await?;
-            // The list shows the outgoing leg, so answer with that one.
-            let shown = if mine_dir == "out" { id } else { cid };
-            let row = fetch_one(&mut tx, user.id, shown).await?;
-            tx.commit().await?;
-            crate::alerts::budget_alerts(&state, user.id).await;
-            return Ok(Json(row));
-        }
         let pair = Uuid::new_v4();
+        keep_before(&mut tx, id).await?;
         sqlx::query(
             "UPDATE transactions SET account_id = $3, category_id = NULL, kind = 'transfer', amount_minor = $4, currency = $5,
                 occurred_on = $6, payee = $7, note = $8, transfer_pair_id = $9, transfer_dir = $10, updated_at = now()
@@ -678,45 +750,39 @@ async fn update(
         )
         .bind(id)
         .bind(user.id)
-        .bind(req.account_id)
+        .bind(mine)
         .bind(req.amount_minor)
         .bind(&currency)
         .bind(req.occurred_on)
         .bind(&payee)
         .bind(&note)
         .bind(pair)
-        .bind("out")
+        .bind(my_dir)
         .execute(&mut *tx)
         .await?;
         sqlx::query("DELETE FROM transaction_splits WHERE transaction_id = $1")
             .bind(id)
             .execute(&mut *tx)
             .await?;
-        let other: Uuid = sqlx::query_scalar(
-            "INSERT INTO transactions (user_id, account_id, kind, amount_minor, currency, occurred_on, payee, note, transfer_pair_id, transfer_dir)
-             VALUES ($1,$2,'transfer',$3,$4,$5,$6,$7,$8,$9) RETURNING id",
-        )
-        .bind(user.id)
-        .bind(to)
-        .bind(req.amount_minor)
-        .bind(&currency)
-        .bind(req.occurred_on)
-        .bind(&payee)
-        .bind(&note)
-        .bind(pair)
-        .bind("in")
-        .fetch_one(&mut *tx)
-        .await?;
         record_history(&mut tx, id, "update").await?;
-        record_history(&mut tx, other, "create").await?;
+        let other = add_half(
+            &mut tx,
+            (user.id, pair),
+            (theirs, their_dir),
+            &req,
+            &currency,
+        )
+        .await?;
         set_tags(&mut tx, user.id, id, &tags).await?;
-        let row = fetch_one(&mut tx, user.id, id).await?;
+        // The list shows the outgoing half, so answer with that one.
+        let row = fetch_one(&mut tx, user.id, if money_in { other } else { id }).await?;
         tx.commit().await?;
         crate::alerts::budget_alerts(&state, user.id).await;
         return Ok(Json(row));
     }
 
-    // A transfer becomes a plain entry: this leg turns into the income or expense and the other leg is removed.
+    // A transfer becomes a plain entry. The half that is an entry of its own is the one that turns; a half that only
+    // mirrored it goes, and one that is on another account's statement stays there as what it was.
     if cur_kind == "transfer" && req.kind != "transfer" {
         if req.to_account_id.is_some() {
             return Err(AppError::BadRequest(
@@ -726,18 +792,43 @@ async fn update(
         if let Some(cid) = req.category_id {
             check_category(&mut tx, user.id, cid, req.account_id, &req.kind).await?;
         }
-        let gone: Vec<Uuid> = sqlx::query_scalar(
-            "UPDATE transactions SET deleted_at = now(), updated_at = now()
-             WHERE transfer_pair_id = $1 AND id <> $2 AND user_id = $3 AND deleted_at IS NULL RETURNING id",
-        )
+        let halves: Vec<(Uuid, bool)> = sqlx::query_as(&format!(
+            "SELECT t.id, {} FROM transactions t WHERE t.transfer_pair_id = $1 AND t.user_id = $2 AND t.deleted_at IS NULL FOR UPDATE",
+            own_life("t")
+        ))
         .bind(pair)
-        .bind(id)
         .bind(user.id)
         .fetch_all(&mut *tx)
         .await?;
-        for g in gone {
-            record_history(&mut tx, g, "delete").await?;
+        let mine_own = halves.iter().any(|(h, own)| *h == id && *own);
+        let other = halves.iter().find(|(h, _)| *h != id).copied();
+        let target = match other {
+            Some((o, true)) if !mine_own => o,
+            _ => id,
+        };
+        for (h, own) in halves.into_iter().filter(|(h, _)| *h != target) {
+            if own {
+                restore_half(&mut tx, h).await?;
+                continue;
+            }
+            for table in ["receipts", "recurring_occurrences"] {
+                sqlx::query(&format!(
+                    "UPDATE {table} SET transaction_id = $2 WHERE transaction_id = $1"
+                ))
+                .bind(h)
+                .bind(target)
+                .execute(&mut *tx)
+                .await?;
+            }
+            sqlx::query(
+                "UPDATE transactions SET deleted_at = now(), updated_at = now() WHERE id = $1",
+            )
+            .bind(h)
+            .execute(&mut *tx)
+            .await?;
+            record_history(&mut tx, h, "delete").await?;
         }
+        let id = target;
         sqlx::query(
             "UPDATE transactions SET account_id = $3, category_id = $4, kind = $5, amount_minor = $6, currency = $7,
                 occurred_on = $8, payee = $9, note = $10, transfer_pair_id = NULL, transfer_dir = NULL, updated_at = now()
@@ -766,25 +857,46 @@ async fn update(
 
     if cur_kind == "transfer" {
         // Either half can be edited: `account_id` is always where the money left and `to_account_id` where it arrived.
-        let to = req
-            .to_account_id
-            .ok_or_else(|| AppError::BadRequest("transfer needs a destination account".into()))?;
-        if to == req.account_id {
-            return Err(AppError::BadRequest(
-                "source and destination must differ".into(),
-            ));
-        }
-        if req.category_id.is_some() {
-            return Err(AppError::BadRequest(
-                "transfers cannot have a category".into(),
-            ));
-        }
-        if account_currency(&mut tx, user.id, to, true).await? != currency {
-            return Err(AppError::BadRequest(
-                "Transfers between accounts in different currencies aren't supported yet. Record it as an expense on one account and income on the other".into(),
-            ));
-        }
+        let to = transfer_to(&mut tx, user.id, &req, &currency).await?;
+        // The two accounts trade places: the money went the other way. Each half stays on its account.
+        sqlx::query(
+            "UPDATE transactions SET transfer_dir = CASE transfer_dir WHEN 'in' THEN 'out' ELSE 'in' END
+             WHERE transfer_pair_id = $1 AND deleted_at IS NULL AND 2 = (SELECT count(*) FROM transactions h
+                WHERE h.transfer_pair_id = $1 AND h.deleted_at IS NULL
+                  AND h.account_id = CASE h.transfer_dir WHEN 'out' THEN $3 ELSE $2 END)",
+        )
+        .bind(pair)
+        .bind(req.account_id)
+        .bind(to)
+        .execute(&mut *tx)
+        .await?;
         for (acct, d) in [(req.account_id, "out"), (to, "in")] {
+            // The other half moves to another account. If it is on its own account's statement it stays there, as what
+            // it was. Either way the new account may already have the entry that belongs to this transfer.
+            let moved: Option<(Uuid, bool)> = sqlx::query_as(&format!(
+                "SELECT t.id, {} FROM transactions t WHERE t.transfer_pair_id = $1 AND t.transfer_dir = $2 AND t.id <> $3
+                    AND t.account_id <> $4 AND t.deleted_at IS NULL",
+                own_life("t")
+            ))
+            .bind(pair)
+            .bind(d)
+            .bind(id)
+            .bind(acct)
+            .fetch_optional(&mut *tx)
+            .await?;
+            if let (Some((h, own)), Some(pair)) = (moved, pair) {
+                if own {
+                    restore_half(&mut tx, h).await?;
+                } else {
+                    sqlx::query("UPDATE transactions SET deleted_at = now(), updated_at = now() WHERE id = $1")
+                        .bind(h)
+                        .execute(&mut *tx)
+                        .await?;
+                    record_history(&mut tx, h, "delete").await?;
+                }
+                add_half(&mut tx, (user.id, pair), (acct, d), &req, &currency).await?;
+                continue;
+            }
             let leg: Uuid = sqlx::query_scalar(
                 "UPDATE transactions SET account_id = $3, amount_minor = $4, currency = $5, occurred_on = $6,
                     payee = $7, note = $8, updated_at = now()
@@ -852,6 +964,20 @@ async fn delete(
     .bind(user.id)
     .fetch_one(&mut *tx)
     .await?;
+    // The other half of a transfer goes too, unless it is an entry of its own: money that is on another account's
+    // statement is still there when this entry goes.
+    let kept: Option<(Uuid, String)> = sqlx::query_as(&format!(
+        "SELECT t.id, a.name FROM transactions t JOIN accounts a ON a.id = t.account_id
+         WHERE t.transfer_pair_id = $1 AND t.id <> $2 AND t.deleted_at IS NULL AND {}",
+        own_life("t")
+    ))
+    .bind(pair)
+    .bind(id)
+    .fetch_optional(&mut *tx)
+    .await?;
+    if let Some((k, _)) = &kept {
+        restore_half(&mut tx, *k).await?;
+    }
     let ids: Vec<Uuid> = sqlx::query_scalar(
         "UPDATE transactions SET deleted_at = now(), updated_at = now()
          WHERE user_id = $1 AND deleted_at IS NULL AND (id = $2 OR ($3::uuid IS NOT NULL AND transfer_pair_id = $3))
@@ -871,7 +997,64 @@ async fn delete(
         .execute(&mut *tx)
         .await?;
     tx.commit().await?;
-    Ok(Json(serde_json::json!({ "ok": true })))
+    Ok(Json(
+        serde_json::json!({ "ok": true, "kept_on": kept.map(|k| k.1) }),
+    ))
+}
+
+/// Takes back a deletion: the entry returns as it was, with the other half of its transfer if that went with it.
+async fn restore(
+    State(state): State<AppState>,
+    user: AuthUser,
+    Path(id): Path<Uuid>,
+) -> AppResult<Json<TxnRow>> {
+    let mut tx = state.db.begin().await?;
+    let gone: Option<(Option<Uuid>, chrono::DateTime<chrono::Utc>)> = sqlx::query_as(
+        "SELECT t.transfer_pair_id, t.deleted_at FROM transactions t
+         WHERE t.id = $1 AND t.user_id = $2 AND t.deleted_at IS NOT NULL
+           AND (SELECT h.action FROM transaction_history h WHERE h.transaction_id = t.id ORDER BY h.id DESC LIMIT 1) = 'delete'
+         FOR UPDATE",
+    )
+    .bind(id)
+    .bind(user.id)
+    .fetch_optional(&mut *tx)
+    .await?;
+    let (pair, when) = gone.ok_or(AppError::NotFound)?;
+    let ids: Vec<Uuid> = sqlx::query_scalar(
+        "UPDATE transactions SET deleted_at = NULL, updated_at = now()
+         WHERE user_id = $1 AND (id = $2 OR ($3::uuid IS NOT NULL AND transfer_pair_id = $3 AND deleted_at = $4))
+         RETURNING id",
+    )
+    .bind(user.id)
+    .bind(id)
+    .bind(pair)
+    .bind(when)
+    .fetch_all(&mut *tx)
+    .await?;
+    if pair.is_some() && ids.len() != 2 {
+        // Its other half stayed as an entry of its own, so there is no transfer to go back to.
+        return Err(AppError::Conflict(
+            "The other side of that transfer is a separate entry now. Open it and change its type to Transfer to join them again.".into(),
+        ));
+    }
+    for tid in &ids {
+        record_history(&mut tx, *tid, "update").await?;
+    }
+    // The payment it was for counts as made again. Its key names the due date; a changed date is matched to the nearest.
+    sqlx::query(
+        "UPDATE recurring_occurrences o SET status = 'posted', transaction_id = $1
+         WHERE o.id = (SELECT x.id FROM recurring_occurrences x JOIN transactions t ON t.id = $1 AND t.recurring_rule_id = x.rule_id
+            WHERE x.status = 'skipped' AND x.transaction_id IS NULL
+              AND (t.idempotency_key = 'rec:' || x.rule_id || ':' || x.due_on OR abs(x.due_on - t.occurred_on) <= 3)
+            ORDER BY t.idempotency_key = 'rec:' || x.rule_id || ':' || x.due_on DESC NULLS LAST, abs(x.due_on - t.occurred_on) LIMIT 1)",
+    )
+    .bind(id)
+    .execute(&mut *tx)
+    .await?;
+    let row = fetch_one(&mut tx, user.id, id).await?;
+    tx.commit().await?;
+    crate::alerts::budget_alerts(&state, user.id).await;
+    Ok(Json(row))
 }
 
 #[derive(Serialize, FromRow)]
@@ -981,6 +1164,7 @@ pub fn routes() -> Router<AppState> {
     Router::new()
         .route("/transactions", get(list).post(create))
         .route("/transactions/{id}", put(update).delete(delete))
+        .route("/transactions/{id}/restore", post(restore))
         .route("/transactions/{id}/history", get(history))
         .route("/transactions/{id}/similar", get(similar))
         .route("/transactions/{id}/apply-category", post(apply_category))

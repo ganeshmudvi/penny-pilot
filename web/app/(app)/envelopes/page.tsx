@@ -8,10 +8,10 @@ import { useSession } from "@/components/session";
 import { AmountInput, Button, Card, ConfirmModal, Empty, ErrorNote, Field, Input, Modal, Money, PageHeader, Progress, Select, Figure } from "@/components/ui";
 import { CardGridSkeleton } from "@/components/skeletons";
 
-function NewForm({ onSaved }: { onSaved: () => void }) {
+function EnvelopeForm({ envelope, onSaved }: { envelope?: Envelope; onSaved: () => void }) {
   const { data: cats } = useApi<Category[]>("/categories");
-  const [name, setName] = useState("");
-  const [cat, setCat] = useState("");
+  const [name, setName] = useState(envelope?.name ?? "");
+  const [cat, setCat] = useState(envelope?.category_id ?? "");
   const [error, setError] = useState<string | null>(null);
   const [busy, setBusy] = useState(false);
   async function submit(e: React.FormEvent) {
@@ -20,7 +20,7 @@ function NewForm({ onSaved }: { onSaved: () => void }) {
     if (problem) return;
     setBusy(true);
     try {
-      await api("/envelopes", { method: "POST", body: { name, category_id: cat || null } });
+      await api(envelope ? `/envelopes/${envelope.id}` : "/envelopes", { method: envelope ? "PATCH" : "POST", body: { name, category_id: cat || null } });
       onSaved();
     } catch (err) {
       setError(errMsg(err, "Couldn’t save that. Try again."));
@@ -37,7 +37,7 @@ function NewForm({ onSaved }: { onSaved: () => void }) {
         </Select>
       </Field>
       <ErrorNote message={error} />
-      <Button type="submit" disabled={busy} className="w-full">Create envelope</Button>
+      <Button type="submit" disabled={busy} className="w-full">{envelope ? "Save changes" : "Create envelope"}</Button>
     </form>
   );
 }
@@ -85,6 +85,7 @@ export default function EnvelopesPage() {
   const { bump, notify } = useSession();
   const { data, error, loading, optimistic } = useApi<EnvelopeOverview>("/envelopes");
   const [adding, setAdding] = useState(false);
+  const [editing, setEditing] = useState<Envelope | null>(null);
   const [moving, setMoving] = useState<Envelope | null>(null);
   const [deleting, setDeleting] = useState<Envelope | null>(null);
   const refresh = () => bump();
@@ -114,7 +115,7 @@ export default function EnvelopesPage() {
             <Figure className={data.to_assign_minor < 0 ? "text-expense" : ""}><Money minor={data.to_assign_minor} currency={cur} /></Figure>
             <p className="mt-1 text-xs text-muted">Income this month <Money minor={data.income_this_month_minor} currency={cur} /> · moved into envelopes <Money minor={data.assigned_this_month_minor} currency={cur} />. Give every bit of it a job, then spend from the envelope.</p>
           </Card>
-          {active.length === 0 && <Card><Empty title="No envelopes yet" hint="Create one per purpose, like Groceries or Rent, and move income into it." action={<Button variant="soft" onClick={() => setAdding(true)}>Create an envelope</Button>} /></Card>}
+          {active.length === 0 && <Card><Empty title={archived.length > 0 ? "No envelopes in use" : "No envelopes yet"} hint="Create one per purpose, like Groceries or Rent, and move income into it." action={<Button variant="soft" onClick={() => setAdding(true)}>Create an envelope</Button>} /></Card>}
           <div className="grid grid-cols-1 gap-4 md:grid-cols-2">
             {active.map((e) => (
               <Card key={e.id}>
@@ -123,9 +124,10 @@ export default function EnvelopesPage() {
                 <p className={`mt-3 text-2xl font-semibold ${e.remaining_minor < 0 ? "text-expense" : ""}`}><Money minor={e.remaining_minor} currency={cur} /> <span className="text-sm font-normal text-muted">left</span></p>
                 <div className="mt-2"><Progress value={Math.max(e.spent_minor, 0)} max={Math.max(e.allocated_minor, 1)} label={`${e.name} spent`} /></div>
                 <p className="mt-2 text-xs text-muted">Put in <Money minor={e.allocated_minor} currency={cur} /> · spent <Money minor={e.spent_minor} currency={cur} /></p>
-                {e.remaining_minor < 0 && <p className="mt-1 text-sm text-expense">Overspent. Move money in from another envelope to cover it.</p>}
-                <div className="mt-3 flex flex-wrap gap-1">
+                {e.remaining_minor < 0 && <p className="mt-1 text-sm text-expense">Overspent. Move money in{active.length > 1 ? " from this month’s income or another envelope" : " from this month’s income"} to cover it.</p>}
+                <div className="mt-3 flex flex-wrap gap-1 max-sm:[&>button]:flex-auto max-sm:[&>button]:px-2.5">
                   <Button variant="soft" onClick={() => setMoving(e)}>Move money</Button>
+                  <Button variant="ghost" onClick={() => setEditing(e)}>Edit</Button>
                   <Button variant="ghost" onClick={() => archive(e)}>Archive</Button>
                   <Button variant="ghost" onClick={() => setDeleting(e)}>Delete</Button>
                 </div>
@@ -149,7 +151,10 @@ export default function EnvelopesPage() {
         danger
         onConfirm={() => deleting && remove(deleting)}
       />
-      <Modal open={adding} onClose={() => setAdding(false)} title="New envelope"><NewForm onSaved={() => { setAdding(false); refresh(); }} /></Modal>
+      <Modal open={adding} onClose={() => setAdding(false)} title="New envelope"><EnvelopeForm onSaved={() => { setAdding(false); refresh(); }} /></Modal>
+      <Modal open={editing !== null} onClose={() => setEditing(null)} title="Edit envelope">
+        {editing && <EnvelopeForm key={editing.id} envelope={editing} onSaved={() => { setEditing(null); refresh(); }} />}
+      </Modal>
       <Modal open={moving !== null} onClose={() => setMoving(null)} title={moving ? `Move money: ${moving.name}` : ""}>
         {moving && data && <MoveForm env={moving} all={data.envelopes} currency={cur} onSaved={() => { setMoving(null); refresh(); }} />}
       </Modal>

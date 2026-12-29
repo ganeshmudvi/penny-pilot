@@ -99,7 +99,7 @@ export default function AccountsPage() {
   const { profile, bump, notify } = useSession();
   const { data, error, loading, optimistic } = useApi<Account[]>("/accounts");
   const currencies = useApi<CurrenciesResp>("/fx/currencies");
-  const [form, setForm] = useState<{ id?: string; name: string; type: string; currency: string; opening: string; limit: string; origCurrency?: string; origOpening?: string; origLimit?: string; mode: "relabel" | "convert" } | null>(null);
+  const [form, setForm] = useState<{ id?: string; name: string; type: string; currency: string; opening: string; limit: string; origType?: string; origCurrency?: string; origOpening?: string; origLimit?: string; mode: "relabel" | "convert" } | null>(null);
   const [formError, setFormError] = useState<string | null>(null);
   const [busy, setBusy] = useState(false);
 
@@ -132,14 +132,15 @@ export default function AccountsPage() {
     saving.current = true;
     setBusy(true);
     try {
+      const type = form.id && form.type !== form.origType ? { type: form.type } : {};
       // When the currency changes, the server relabels/converts the opening balance and limit itself.
       if (form.id) await api(`/accounts/${form.id}`, { method: "PATCH", body: serverAdjusts
         ? {
-            name: form.name, currency: form.currency, currency_mode: form.mode,
+            ...type, name: form.name, currency: form.currency, currency_mode: form.mode,
             ...(form.opening.trim() !== "" ? { opening_balance_minor: openingMinor } : {}),
             ...(limitMinor !== null ? { credit_limit_minor: limitMinor } : {}),
           }
-        : { name: form.name, ...(currencyChanged ? { currency: form.currency, currency_mode: form.mode } : {}), opening_balance_minor: openingMinor, credit_limit_minor: limitMinor } });
+        : { ...type, name: form.name, ...(currencyChanged ? { currency: form.currency, currency_mode: form.mode } : {}), opening_balance_minor: openingMinor, credit_limit_minor: limitMinor } });
       else await api("/accounts", { method: "POST", body: { name: form.name, type: form.type, currency: form.currency, opening_balance_minor: openingMinor, credit_limit_minor: limitMinor } });
       setForm(null);
       setFormError(null);
@@ -159,12 +160,14 @@ export default function AccountsPage() {
       notify(errMsg(err, `Couldn’t ${archived ? "archive" : "restore"} ${a.name}. Try again.`));
     }
   }
+  const [archiving, setArchiving] = useState(false);
   async function archiveFromForm(id: string) {
     setBusy(true);
     setFormError(null);
     try {
       await api(`/accounts/${id}`, { method: "PATCH", body: { archived: true } });
       setForm(null);
+      setArchiving(false);
       bump();
     } catch (err) {
       setFormError(errMsg(err, "Couldn’t archive that account. Try again."));
@@ -174,6 +177,13 @@ export default function AccountsPage() {
   }
 
   const openNew = () => { setFormError(null); setForm({ name: "", type: "bank", currency: profile.base_currency, opening: "", limit: "", mode: "relabel" }); };
+  /** A card's opening amount is typed as what is owed, any other account's as what is held, so the sign turns with the type. */
+  function changeType(type: string) {
+    if (!form) return;
+    const flip = (type === "credit_card") !== (form.type === "credit_card") && /[1-9]/.test(form.opening);
+    const turned = form.opening.trim().startsWith("-") ? form.opening.trim().slice(1) : `-${form.opening.trim()}`;
+    setForm({ ...form, type, opening: flip && form.id ? turned : form.opening });
+  }
   const auto = !!form?.id && form.currency !== form.origCurrency && form.mode === "convert";
 
   return (
@@ -190,7 +200,7 @@ export default function AccountsPage() {
                 <h2 className="font-semibold">{a.name}</h2>
                 <p className="text-xs text-muted">{label(a.type)} · {a.currency}</p>
               </div>
-              <Button variant="ghost" onClick={() => { setFormError(null); setForm({ id: a.id, name: a.name, type: a.type, currency: a.currency, opening: minorToInput(a.type === "credit_card" ? -a.opening_balance_minor : a.opening_balance_minor, a.currency), limit: a.credit_limit_minor ? minorToInput(a.credit_limit_minor, a.currency) : "", origCurrency: a.currency, origOpening: minorToInput(a.type === "credit_card" ? -a.opening_balance_minor : a.opening_balance_minor, a.currency), origLimit: a.credit_limit_minor ? minorToInput(a.credit_limit_minor, a.currency) : "", mode: "relabel" }); }}>Edit</Button>
+              <Button variant="ghost" onClick={() => { setFormError(null); setForm({ id: a.id, name: a.name, type: a.type, currency: a.currency, opening: minorToInput(a.type === "credit_card" ? -a.opening_balance_minor : a.opening_balance_minor, a.currency), limit: a.credit_limit_minor ? minorToInput(a.credit_limit_minor, a.currency) : "", origType: a.type, origCurrency: a.currency, origOpening: minorToInput(a.type === "credit_card" ? -a.opening_balance_minor : a.opening_balance_minor, a.currency), origLimit: a.credit_limit_minor ? minorToInput(a.credit_limit_minor, a.currency) : "", mode: "relabel" }); }}>Edit</Button>
             </div>
             {a.type === "credit_card" ? <CardUsage a={a} /> : (
               <p className={`mt-3 text-2xl font-semibold ${a.balance_minor < 0 ? "text-expense" : ""}`}><Money minor={a.balance_minor} currency={a.currency} /></p>
@@ -212,18 +222,25 @@ export default function AccountsPage() {
         </Card>
       )}
 
-      <Modal open={!!form} onClose={() => setForm(null)} title={form?.id ? "Edit account" : "New account"}>
+      <Modal open={!!form} onClose={() => { setForm(null); setArchiving(false); }} title={form?.id ? "Edit account" : "New account"}>
         {form && (
           <form onSubmit={save} noValidate className="space-y-4">
             <Field label="Name"><Input required data-autofocus maxLength={100} data-missing="Name this account so you can tell it apart later, for example “HDFC Savings” or “Travel Card”." value={form.name} onChange={(e) => setForm({ ...form, name: e.target.value })} placeholder="Everyday checking" /></Field>
             <div className="grid grid-cols-1 gap-3 sm:grid-cols-2">
-              <Field label="Type"><Select disabled={!!form.id} value={form.type} onChange={(e) => setForm({ ...form, type: e.target.value })}>{TYPES.map((t) => <option key={t.value} value={t.value}>{t.label}</option>)}</Select></Field>
+              <Field label="Type"><Select value={form.type} onChange={(e) => changeType(e.target.value)}>{TYPES.map((t) => <option key={t.value} value={t.value}>{t.label}</option>)}</Select></Field>
               <Field label="Currency">
                 <Select value={form.currency} onChange={(e) => setForm({ ...form, currency: e.target.value })}>
                   {(currencies.data?.items ?? [{ code: form.currency, name: form.currency }]).map((c) => <option key={c.code} value={c.code}>{c.code} · {c.name}</option>)}
                 </Select>
               </Field>
             </div>
+            {form.id && (form.type === "credit_card") !== (form.origType === "credit_card") && (
+              <p className="rounded-xl bg-surface-2 px-3 py-2 text-sm text-muted">
+                {form.type === "credit_card"
+                  ? "Its entries stay. Money in counts as a payment or refund on a card instead of income, so income categories on this account are cleared."
+                  : "Its entries stay. Money in counts as income instead of a card refund or payment, so refund categories on this account are cleared, and so is the credit limit. They come back if you turn it into a card again."}
+              </p>
+            )}
             {form.id && form.origCurrency && form.currency !== form.origCurrency && (
               <fieldset className="space-y-2 rounded-xl border border-border p-3">
                 <legend className="px-1 text-sm font-medium">Changing {form.origCurrency} to {form.currency}: what about existing amounts?</legend>
@@ -241,14 +258,27 @@ export default function AccountsPage() {
             {form.type === "credit_card" ? (
               <>
                 <Field label="Credit limit"><AmountInput currency={form.currency} required={!auto} data-missing="Enter the card’s credit limit. You will find it on your statement or in the bank’s app." value={form.limit} onChange={(e) => setForm({ ...form, limit: e.target.value })} placeholder={auto ? "Converted automatically" : minorDigits(form.currency) === 0 ? "0" : "0.00"} /></Field>
-                <Field label="Owed before your first entry" hint="Optional. What you owed on this card before the earliest transaction you recorded. To match what the card owes today, use Match to my statement instead."><AmountInput currency={form.currency} value={form.opening} onChange={(e) => setForm({ ...form, opening: e.target.value })} placeholder={auto ? "Converted automatically" : minorDigits(form.currency) === 0 ? "0" : "0.00"} /></Field>
+                <Field label="Owed before your first entry" hint="Optional. What you owed on this card before the earliest transaction you recorded. To match what the card owes today, use Match to my statement instead."><AmountInput currency={form.currency} allowNegative value={form.opening} onChange={(e) => setForm({ ...form, opening: e.target.value })} placeholder={auto ? "Converted automatically" : minorDigits(form.currency) === 0 ? "0" : "0.00"} /></Field>
               </>
             ) : (
               <Field label="Opening balance" hint="Start with - if the account is overdrawn."><AmountInput currency={form.currency} allowNegative value={form.opening} onChange={(e) => setForm({ ...form, opening: e.target.value })} placeholder={auto ? "Converted automatically" : minorDigits(form.currency) === 0 ? "0" : "0.00"} /></Field>
             )}
             <ErrorNote message={formError} />
             <Button type="submit" disabled={busy} className="w-full">{busy ? "Saving…" : "Save account"}</Button>
-            {form.id && <Button type="button" variant="danger" disabled={busy} className="w-full" onClick={() => archiveFromForm(form.id!)}>Archive account</Button>}
+            {form.id && (archiving ? (
+              <div className="rounded-xl bg-surface-2 p-3 text-sm">
+                <p>{(() => {
+                  const a = active.find((x) => x.id === form.id);
+                  return a && a.balance_minor !== 0
+                    ? <>{a.balance_minor < 0 ? "The " : "Its "}<Money minor={Math.abs(a.balance_minor)} currency={a.currency} className="font-semibold" />{a.balance_minor < 0 ? " owed on it" : ""} will no longer count in your balance or net worth. </>
+                    : null;
+                })()}Its transactions stay in your history, and you can restore it from this page.</p>
+                <div className="mt-2 flex justify-end gap-2">
+                  <Button type="button" variant="ghost" onClick={() => setArchiving(false)}>Cancel</Button>
+                  <Button type="button" variant="danger" disabled={busy} onClick={() => archiveFromForm(form.id!)}>Archive</Button>
+                </div>
+              </div>
+            ) : <Button type="button" variant="danger" disabled={busy} className="w-full" onClick={() => setArchiving(true)}>Archive account</Button>)}
           </form>
         )}
       </Modal>

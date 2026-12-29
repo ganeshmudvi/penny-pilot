@@ -33,7 +33,7 @@ export default function BudgetsPage() {
     if (minor <= 0) return setError("A budget of zero would be over before the month begins. Set a limit above zero.");
     setBusy(true);
     try {
-      await api("/budgets", { method: "PUT", body: { category_id: editing.category_id || null, amount_minor: minor, period: editing.period, rollover: editing.rollover } });
+      await api("/budgets", { method: "PUT", body: { id: editing.id, category_id: editing.category_id || null, amount_minor: minor, period: editing.period, rollover: editing.rollover } });
       setEditing(null);
       setError(null);
       bump();
@@ -44,6 +44,7 @@ export default function BudgetsPage() {
     }
   }
 
+  const [asking, setAsking] = useState(false);
   async function remove(id: string) {
     setBusy(true);
     setError(null);
@@ -87,7 +88,7 @@ export default function BudgetsPage() {
                   <p className="text-sm text-muted"><Money minor={b.spent_minor} /> of <Money minor={avail} /> · {pct}%</p>
                   <p className="text-xs text-muted">{b.period === "monthly" ? "Monthly" : b.period === "weekly" ? "Weekly" : b.period === "quarterly" ? "Quarterly" : "Yearly"}{span ? ` · ${span}` : ""}{b.carried_minor > 0 && <> · incl. <Money minor={b.carried_minor} /> carried over</>}</p>
                 </div>
-                <Button variant="ghost" onClick={() => { setError(null); setEditing({ id: b.id, category_id: b.category_id ?? "", amount: minorToInput(b.amount_minor, cur), period: b.period, rollover: b.rollover }); }}>Edit</Button>
+                <Button variant="ghost" onClick={() => { setError(null); setAsking(false); setEditing({ id: b.id, category_id: b.category_id ?? "", amount: minorToInput(b.amount_minor, cur), period: b.period, rollover: b.rollover }); }}>Edit</Button>
               </div>
               <div className="my-3"><Progress value={b.spent_minor} max={avail} label={`${name} used`} /></div>
               {b.recurring_spent_minor + b.upcoming_committed_minor > 0 && (
@@ -108,9 +109,9 @@ export default function BudgetsPage() {
         {editing && (
           <form onSubmit={save} noValidate className="space-y-4">
             <Field label="Applies to">
-              <Select value={editing.category_id} disabled={!!editing.id} onChange={(e) => setEditing({ ...editing, category_id: e.target.value })}>
-                {!used.has("") && <option value="">Overall (all expenses)</option>}
-                {choices.filter((c) => !used.has(c.id) || c.id === editing.category_id).map((c) => <option key={c.id} value={c.id}>{c.name}</option>)}
+              <Select value={editing.category_id} onChange={(e) => setEditing({ ...editing, category_id: e.target.value })}>
+                {(!used.has("") || (budgets.data ?? []).some((b) => b.id === editing.id && !b.category_id)) && <option value="">Overall (all expenses)</option>}
+                {choices.filter((c) => !used.has(c.id) || c.id === (budgets.data ?? []).find((b) => b.id === editing.id)?.category_id).map((c) => <option key={c.id} value={c.id}>{c.name}</option>)}
               </Select>
             </Field>
             <Field label="Repeats">
@@ -127,7 +128,13 @@ export default function BudgetsPage() {
             <label className="flex items-start gap-3 text-sm"><input type="checkbox" className="mt-0.5 size-5" checked={editing.rollover} onChange={(e) => setEditing({ ...editing, rollover: e.target.checked })} /><span>Carry unused money forward<span className="block text-xs text-muted">What you don’t spend this period is added to the next one. Overspending isn’t carried.</span></span></label>
             <ErrorNote message={error} />
             <Button type="submit" disabled={busy} className="w-full">{busy ? "Saving…" : "Save budget"}</Button>
-            {editing.id && <Button type="button" variant="danger" disabled={busy} className="w-full" onClick={() => remove(editing.id!)}>Delete budget</Button>}
+            {editing.id && (asking ? (
+              <div className="flex items-center gap-2">
+                <span className="flex-1 text-sm">Delete this budget? Your spending stays.</span>
+                <Button type="button" variant="ghost" onClick={() => setAsking(false)}>Cancel</Button>
+                <Button type="button" variant="danger" disabled={busy} onClick={() => remove(editing.id!)}>Delete</Button>
+              </div>
+            ) : <Button type="button" variant="danger" disabled={busy} className="w-full" onClick={() => setAsking(true)}>Delete budget</Button>)}
           </form>
         )}
       </Modal>

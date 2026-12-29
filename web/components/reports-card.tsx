@@ -26,6 +26,7 @@ export function ReportsCard() {
   const [error, setError] = useState<string | null>(null);
   const [note, setNote] = useState<string | null>(null);
   const [busy, setBusy] = useState(false);
+  const [openId, setOpenId] = useState<string | null>(null);
   const [deleting, setDeleting] = useState<SavedReport | null>(null);
   const set = (p: Partial<ReportSpec>) => { setSpec({ ...spec, ...p }); setNote(null); };
   const clean = (): ReportSpec => ({ ...spec, from: spec.range === "custom" ? spec.from : null, to: spec.range === "custom" ? spec.to : null, payee: spec.payee?.trim() || null });
@@ -60,8 +61,9 @@ export function ReportsCard() {
     const bad = rangeProblem();
     if (bad) return setError(bad);
     try {
-      await api("/reports/saved", { method: "POST", body: { name, spec: clean(), schedule } });
-      setName(""); setNote(schedule === "none" ? "Saved." : `Saved. It will be emailed ${schedule}.`);
+      const existing = saved.data?.find((r) => r.id === openId);
+      await api(existing ? `/reports/saved/${existing.id}` : "/reports/saved", { method: existing ? "PUT" : "POST", body: { name, spec: clean(), schedule } });
+      setName(""); setOpenId(null); setSchedule("none"); setNote(schedule === "none" ? "Saved." : `Saved. It will be emailed ${schedule}.`);
       saved.reload();
     } catch (err) { setError(errMsg(err, "Couldn’t save that report. Try again.")); }
   }
@@ -119,7 +121,7 @@ export function ReportsCard() {
               ) : spec.chart === "line" ? (
                 <LineChart data={data}><CartesianGrid strokeDasharray="3 3" vertical={false} stroke="var(--border)" /><XAxis dataKey="name" tick={{ fontSize: 11, fill: "var(--muted)" }} tickLine={false} axisLine={false} minTickGap={16} /><YAxis tick={{ fontSize: 11, fill: "var(--muted)" }} tickLine={false} axisLine={false} width={48} tickFormatter={(v: number) => compactNumber(v, profile.locale)} /><Tooltip formatter={tip} contentStyle={tipStyle} /><Line type="monotone" dataKey="value" stroke="var(--brand)" strokeWidth={2.5} isAnimationActive={false} /></LineChart>
               ) : (
-                <BarChart data={data.slice(0, 12)}><CartesianGrid strokeDasharray="3 3" vertical={false} stroke="var(--border)" /><XAxis dataKey="name" tick={{ fontSize: 11, fill: "var(--muted)" }} tickLine={false} axisLine={false} interval={0} tickFormatter={(v: string) => (v.length > 9 ? `${v.slice(0, 8)}…` : v)} /><YAxis tick={{ fontSize: 11, fill: "var(--muted)" }} tickLine={false} axisLine={false} width={48} tickFormatter={(v: number) => compactNumber(v, profile.locale)} /><Tooltip formatter={tip} contentStyle={tipStyle} /><Bar dataKey="value" fill="var(--brand)" radius={[6, 6, 0, 0]} isAnimationActive={false} /></BarChart>
+                <BarChart data={data.slice(0, 12)}><CartesianGrid strokeDasharray="3 3" vertical={false} stroke="var(--border)" /><XAxis dataKey="name" tick={{ fontSize: 11, fill: "var(--muted)" }} tickLine={false} axisLine={false} interval={0} {...(data.length > 3 ? { angle: -40, textAnchor: "end" as const, height: 64 } : {})} tickFormatter={(v: string) => (v.length > 11 ? `${v.slice(0, 10)}…` : v)} /><YAxis tick={{ fontSize: 11, fill: "var(--muted)" }} tickLine={false} axisLine={false} width={48} tickFormatter={(v: number) => compactNumber(v, profile.locale)} /><Tooltip formatter={tip} contentStyle={tipStyle} /><Bar dataKey="value" fill="var(--brand)" radius={[6, 6, 0, 0]} isAnimationActive={false} /></BarChart>
               )}
             </ResponsiveContainer>
           </div>
@@ -128,16 +130,17 @@ export function ReportsCard() {
         </div>
       ))}
       <form onSubmit={save} noValidate className="mt-4 grid grid-cols-1 gap-3 border-t border-border pt-4 sm:grid-cols-6">
-        <div className="sm:col-span-3"><Field label="Save this report as"><Input required data-missing="Name the report so you can find it again." maxLength={80} value={name} onChange={(e) => setName(e.target.value)} /></Field></div>
+        <div className="sm:col-span-3"><Field label={openId ? "Report name" : "Save this report as"}><Input required data-missing="Name the report so you can find it again." maxLength={80} value={name} onChange={(e) => setName(e.target.value)} /></Field></div>
         <div className="sm:col-span-2"><Field label="Email me a copy"><Select value={schedule} onChange={(e) => setSchedule(e.target.value as typeof schedule)}><option value="none">Never</option><option value="weekly">Every week</option><option value="monthly">Every month</option></Select></Field></div>
-        <div className="flex items-end"><Button type="submit" variant="soft" className="w-full">Save</Button></div>
+        <div className="flex items-end"><Button type="submit" variant="soft" className="w-full">{openId ? "Update" : "Save"}</Button></div>
+        {openId && <p className="text-xs text-muted sm:col-span-6">You’re changing a saved report. <button type="button" className="min-h-11 font-medium text-brand sm:min-h-8" onClick={() => { setOpenId(null); }}>Save as a new one instead</button></p>}
       </form>
       {(saved.data?.length ?? 0) > 0 && (
         <ul className="mt-3 divide-y divide-border text-sm">
           {saved.data!.map((r) => (
             <li key={r.id} className="flex flex-wrap items-center gap-2 py-2">
-              <span className="min-w-0 flex-1 truncate font-medium">{r.name}<span className="ml-2 text-xs font-normal text-muted">{DIM[r.spec.dimension]} · {RANGE[r.spec.range]}</span></span>
-              <Button variant="ghost" onClick={() => { setSpec(r.spec); setName(r.name); setNote(null); setResult(null); }}>Open</Button>
+              <span className="min-w-0 grow basis-full font-medium [overflow-wrap:anywhere] sm:basis-0">{r.name}<span className="ml-2 text-xs font-normal text-muted">{DIM[r.spec.dimension]} · {RANGE[r.spec.range]}</span></span>
+              <Button variant="ghost" onClick={() => { setSpec(r.spec); setName(r.name); setSchedule(r.schedule); setOpenId(r.id); setNote(null); setResult(null); }}>Open</Button>
               <Button variant="ghost" onClick={() => cycle(r)} title="Change how often it is emailed">Email: {r.schedule === "none" ? "off" : r.schedule}</Button>
               <Button variant="ghost" onClick={() => setDeleting(r)}>Delete</Button>
             </li>

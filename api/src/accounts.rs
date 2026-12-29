@@ -161,6 +161,9 @@ async fn create_account(
 #[derive(Deserialize)]
 struct UpdateAccount {
     name: Option<String>,
+    /// Fix a wrongly chosen type.
+    #[serde(rename = "type")]
+    kind: Option<String>,
     opening_balance_minor: Option<i64>,
     archived: Option<bool>,
     credit_limit_minor: Option<i64>,
@@ -316,6 +319,15 @@ async fn change_account_currency(
         .bind(user_id)
         .execute(&mut *tx)
         .await?;
+    // What its statements said was in the old currency.
+    sqlx::query("UPDATE import_batches SET statement_on = NULL WHERE account_id = $1")
+        .bind(id)
+        .execute(&mut *tx)
+        .await?;
+    sqlx::query("UPDATE accounts SET matched_on = NULL WHERE id = $1")
+        .bind(id)
+        .execute(&mut *tx)
+        .await?;
     if mode == "relabel" {
         relabel_goals(&mut tx, user_id, &from, &to, Some(id)).await?;
     }
@@ -369,6 +381,17 @@ async fn reconcile(
     if done.rows_affected() == 0 {
         return Err(AppError::NotFound);
     }
+    // Remembered for a card, so that importing older bills later doesn't undo it.
+    sqlx::query(
+        "UPDATE accounts a SET matched_minor = $2, matched_on = COALESCE($3,
+            (SELECT (now() AT TIME ZONE u.timezone)::date FROM users u WHERE u.id = a.user_id))
+         WHERE a.id = $1 AND a.type = 'credit_card'",
+    )
+    .bind(id)
+    .bind(req.balance_minor)
+    .bind(req.as_of)
+    .execute(&mut *tx)
+    .await?;
     check_opening(
         sqlx::query_scalar::<_, i64>("SELECT opening_balance_minor FROM accounts WHERE id = $1")
             .bind(id)
@@ -382,6 +405,94 @@ async fn reconcile(
         .next()
         .ok_or(AppError::NotFound)?;
     Ok(Json(acc))
+}
+
+/// Corrects an account's type. Its entries stay; only what the new type can't have is cleared.
+async fn change_type(
+    state: &AppState,
+    user_id: Uuid,
+    id: Uuid,
+    (from, to): (&str, &str),
+    limit: Option<i64>,
+) -> AppResult<()> {
+    if !ACCOUNT_TYPES.contains(&to) {
+        return Err(AppError::BadRequest("invalid account type".into()));
+    }
+    let plan: bool =
+        sqlx::query_scalar("SELECT EXISTS (SELECT 1 FROM investment_plans WHERE account_id = $1)")
+            .bind(id)
+            .fetch_one(&state.db)
+            .await?;
+    if plan {
+        return Err(AppError::Conflict(
+            "This account belongs to an investment plan, so its type can't change. Edit or delete the plan under Investments instead.".into(),
+        ));
+    }
+    if to == "credit_card" && limit.is_none() {
+        return Err(AppError::BadRequest("enter the card's credit limit".into()));
+    }
+    let mut tx = state.db.begin().await?;
+    if (from == "credit_card") != (to == "credit_card") {
+        // Money coming in is filed under spending on a card (a refund) and under income anywhere else.
+        let fits = if to == "credit_card" {
+            "expense"
+        } else {
+            "income"
+        };
+        sqlx::query(
+            "INSERT INTO transaction_history (transaction_id, user_id, action, snapshot)
+             SELECT t.id, t.user_id, 'update', to_jsonb(t) FROM transactions t JOIN categories c ON c.id = t.category_id
+             WHERE t.account_id = $1 AND t.kind = 'income' AND t.deleted_at IS NULL AND c.kind <> $2",
+        )
+        .bind(id)
+        .bind(fits)
+        .execute(&mut *tx)
+        .await?;
+        for table in ["transactions", "recurring_rules"] {
+            sqlx::query(&format!(
+                "UPDATE {table} t SET category_id = NULL FROM categories c
+                 WHERE c.id = t.category_id AND t.account_id = $1 AND t.kind = 'income' AND c.kind <> $2"
+            ))
+            .bind(id)
+            .bind(fits)
+            .execute(&mut *tx)
+            .await?;
+        }
+        sqlx::query(
+            "DELETE FROM transaction_splits s USING transactions t, categories c
+             WHERE t.id = s.transaction_id AND c.id = s.category_id AND t.account_id = $1 AND t.kind = 'income' AND c.kind <> $2",
+        )
+        .bind(id)
+        .bind(fits)
+        .execute(&mut *tx)
+        .await?;
+        // Changing the type and back is a slip put right: what the first change cleared, and nobody has touched since,
+        // returns.
+        sqlx::query(
+            "UPDATE transactions t SET category_id = c.id FROM transaction_history h, categories c
+             WHERE t.account_id = $1 AND t.kind = 'income' AND t.deleted_at IS NULL AND t.category_id IS NULL
+               AND h.id = (SELECT max(x.id) FROM transaction_history x WHERE x.transaction_id = t.id)
+               AND h.snapshot->>'kind' = 'income' AND c.id = (h.snapshot->>'category_id')::uuid
+               AND c.user_id = t.user_id AND c.kind = $2
+               AND NOT EXISTS (SELECT 1 FROM transaction_splits s WHERE s.transaction_id = t.id)",
+        )
+        .bind(id)
+        .bind(fits)
+        .execute(&mut *tx)
+        .await?;
+    }
+    sqlx::query(
+        "UPDATE accounts SET type = $3, matched_on = CASE WHEN $3 = 'credit_card' THEN matched_on END,
+            credit_limit_minor = CASE WHEN $3 = 'credit_card' THEN $4 END WHERE id = $1 AND user_id = $2",
+    )
+    .bind(id)
+    .bind(user_id)
+    .bind(to)
+    .bind(limit)
+    .execute(&mut *tx)
+    .await?;
+    tx.commit().await?;
+    Ok(())
 }
 
 async fn update_account(
@@ -398,13 +509,19 @@ async fn update_account(
             .fetch_optional(&state.db)
             .await?
             .ok_or(AppError::NotFound)?;
-    check_limit(&kind, req.credit_limit_minor)?;
+    let to = req.kind.clone().unwrap_or_else(|| kind.clone());
+    check_limit(&to, req.credit_limit_minor)?;
+    if to != kind {
+        change_type(&state, user.id, id, (&kind, &to), req.credit_limit_minor).await?;
+    }
     if let Some(cur) = &req.currency {
         let mode = req.currency_mode.as_deref().unwrap_or("relabel");
         change_account_currency(&state, user.id, id, cur, mode).await?;
     }
+    let mut tx = state.db.begin().await?;
     let n = sqlx::query(
         "UPDATE accounts SET name = COALESCE($3, name),
+            matched_on = CASE WHEN $4 <> opening_balance_minor THEN NULL ELSE matched_on END,
             opening_balance_minor = COALESCE($4, opening_balance_minor),
             archived = COALESCE($5, archived),
             credit_limit_minor = COALESCE($6, credit_limit_minor)
@@ -420,12 +537,17 @@ async fn update_account(
     .bind(req.opening_balance_minor)
     .bind(req.archived)
     .bind(req.credit_limit_minor)
-    .execute(&state.db)
+    .execute(&mut *tx)
     .await?
     .rows_affected();
     if n == 0 {
         return Err(AppError::NotFound);
     }
+    if to != kind {
+        // A card's own bills say what it owes, whatever was typed.
+        crate::balances::settle(&mut tx, id).await?;
+    }
+    tx.commit().await?;
     let acc = fetch_accounts(&state, user.id, Some(id))
         .await?
         .into_iter()
@@ -517,6 +639,11 @@ struct UpdateCategory {
     name: Option<String>,
     icon: Option<String>,
     color: Option<String>,
+    /// Omit to keep, null for the top level.
+    #[serde(default, deserialize_with = "crate::recurring::double_opt")]
+    parent_id: Option<Option<Uuid>>,
+    /// Only while nothing uses it: a spending category can't hold income.
+    kind: Option<String>,
 }
 
 async fn update_category(
@@ -525,17 +652,81 @@ async fn update_category(
     Path(id): Path<Uuid>,
     Json(req): Json<UpdateCategory>,
 ) -> AppResult<Json<Category>> {
-    let cat = sqlx::query_as::<_, Category>(
-        "UPDATE categories SET name = COALESCE($3, name), icon = COALESCE($4, icon), color = COALESCE($5, color)
-         WHERE id = $1 AND user_id = $2 RETURNING id, parent_id, name, kind, icon, color",
+    let mut tx = state.db.begin().await?;
+    let (was_parent, was_kind): (Option<Uuid>, String) = sqlx::query_as(
+        "SELECT parent_id, kind FROM categories WHERE id = $1 AND user_id = $2 FOR UPDATE",
     )
     .bind(id)
     .bind(user.id)
+    .fetch_optional(&mut *tx)
+    .await?
+    .ok_or(AppError::NotFound)?;
+    let kind = req.kind.unwrap_or_else(|| was_kind.clone());
+    if kind != "income" && kind != "expense" {
+        return Err(AppError::BadRequest(
+            "kind must be income or expense".into(),
+        ));
+    }
+    let changed = kind != was_kind;
+    // One of another kind can't stay under its old parent.
+    let parent = match req.parent_id {
+        Some(p) => p,
+        None if changed => None,
+        None => was_parent,
+    };
+    let children: bool =
+        sqlx::query_scalar("SELECT EXISTS (SELECT 1 FROM categories WHERE parent_id = $1)")
+            .bind(id)
+            .fetch_one(&mut *tx)
+            .await?;
+    if children && (parent.is_some() || changed) {
+        return Err(AppError::Conflict(
+            "This category has subcategories. Move or delete them first, then change where it belongs.".into(),
+        ));
+    }
+    if changed {
+        let used: bool = sqlx::query_scalar(
+            "SELECT EXISTS (SELECT 1 FROM transactions WHERE category_id = $1 AND deleted_at IS NULL)
+                 OR EXISTS (SELECT 1 FROM transaction_splits WHERE category_id = $1)
+                 OR EXISTS (SELECT 1 FROM recurring_rules WHERE category_id = $1 AND status <> 'ended')
+                 OR EXISTS (SELECT 1 FROM budgets WHERE category_id = $1)",
+        )
+        .bind(id)
+        .fetch_one(&mut *tx)
+        .await?;
+        if used {
+            return Err(AppError::Conflict(
+                "Transactions, a budget or a recurring item use this category, so it can't switch between income and expense. Give them another category first.".into(),
+            ));
+        }
+    }
+    if let Some(pid) = parent.filter(|_| parent != was_parent) {
+        let ok: bool = sqlx::query_scalar(
+            "SELECT EXISTS (SELECT 1 FROM categories WHERE id = $1 AND id <> $4 AND user_id = $2 AND kind = $3 AND parent_id IS NULL)",
+        )
+        .bind(pid)
+        .bind(user.id)
+        .bind(&kind)
+        .bind(id)
+        .fetch_one(&mut *tx)
+        .await?;
+        if !ok {
+            return Err(AppError::BadRequest("invalid parent category".into()));
+        }
+    }
+    let cat = sqlx::query_as::<_, Category>(
+        "UPDATE categories SET name = COALESCE($2, name), icon = COALESCE($3, icon), color = COALESCE($4, color),
+            parent_id = $5, kind = $6 WHERE id = $1 RETURNING id, parent_id, name, kind, icon, color",
+    )
+    .bind(id)
     .bind(req.name.map(|s| s.trim().chars().take(100).collect::<String>()).filter(|s| !s.is_empty()))
     .bind(req.icon)
     .bind(req.color)
-    .fetch_one(&state.db)
+    .bind(parent)
+    .bind(&kind)
+    .fetch_one(&mut *tx)
     .await?;
+    tx.commit().await?;
     Ok(Json(cat))
 }
 

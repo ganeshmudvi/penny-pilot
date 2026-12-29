@@ -10,6 +10,7 @@ mod balances;
 mod breaker;
 mod budgets;
 mod cache;
+mod corrections;
 mod emails;
 mod envelopes;
 mod error;

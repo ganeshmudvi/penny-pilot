@@ -97,7 +97,7 @@ export function RuleForm({ subscription, onSaved }: { subscription?: boolean; on
       <div className="grid grid-cols-1 gap-3 sm:grid-cols-2">
         <Field label={`Amount (${acct.currency})`}><AmountInput currency={acct.currency} required data-missing="Enter what each payment costs. If the price varies, use your best estimate and adjust when it posts." value={amount} onChange={(e) => setAmount(e.target.value)} placeholder="0.00" /></Field>
         <Field label={k === "transfer" ? "From account" : subscription ? "Paid from" : "Account"}>
-          <Select value={acctId} onChange={(e) => { const next = accs.find((a) => a.id === e.target.value); if (next && catKindFor(next) !== catKindFor(acct)) setCategoryId(""); setAccountId(e.target.value); }}>{accs.map((a) => <option key={a.id} value={a.id}>{a.name}</option>)}</Select>
+          <Select value={acctId} onChange={(e) => { const next = accs.find((a) => a.id === e.target.value); if (next && catKindFor(next) !== catKindFor(acct)) setCategoryId(""); setAccountId(e.target.value); }}>{accs.filter((a) => k === "transfer" || a.type !== "investment" || a.id === acctId).map((a) => <option key={a.id} value={a.id}>{a.name}</option>)}</Select>
         </Field>
         {k === "transfer" ? (
           <Field label="To account">

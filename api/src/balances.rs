@@ -1,6 +1,8 @@
 //! The opening and closing balance a statement prints about itself, in a summary at its start or end, and what they
 //! mean for the account's own opening balance when the statement is imported.
 
+use std::collections::HashSet;
+
 use chrono::NaiveDate;
 use serde::Serialize;
 use sqlx::PgConnection;
@@ -194,6 +196,361 @@ pub fn find<'a>(lines: impl Iterator<Item = &'a str>) -> Ends {
         }
     }
     ends
+}
+
+/// What a credit card bill says about itself. Amounts are in minor units, positive when money is owed.
+#[derive(Default, Clone, Debug, PartialEq)]
+pub struct Bill {
+    /// It reads like a card bill at all.
+    pub is_bill: bool,
+    pub due: Option<i64>,
+    /// The day it was made.
+    pub on: Option<NaiveDate>,
+    /// Every amount printed in it, to check the due with.
+    printed: HashSet<i64>,
+    /// One whole rupee, dollar or yen in minor units.
+    unit: i64,
+}
+
+/// An amount printed with its decimals. Rupee signs often come out of a PDF as a stray letter or mark in front.
+fn printed(raw: &str, digits: u32) -> Option<i64> {
+    let t = raw.trim_matches(['|', ':', '*']);
+    let low = t.to_lowercase();
+    let credit = low.ends_with("cr") || t.starts_with('-') || t.ends_with('-');
+    let t = low.trim_end_matches(['c', 'r', 'd', '-', '.']);
+    let from = t.find(|c: char| c.is_ascii_digit())?;
+    if t[..from].chars().filter(|c| *c != '.').count() > 3 {
+        return None;
+    }
+    let (v, cents) = number(&t[from..])?;
+    if !cents {
+        return None;
+    }
+    let v = crate::imports::parse_amount(&v, ".", digits)?;
+    Some(if credit { -v } else { v })
+}
+
+/// Amounts printed without a space between them ("1,000.00250.50"), one by one.
+fn unglued(word: &str) -> Vec<&str> {
+    let mut out = vec![];
+    let mut rest = word;
+    while let Some(i) = rest.find('.') {
+        let b = rest.as_bytes();
+        let more = b.len() > i + 3 && b[i + 1..i + 4].iter().all(u8::is_ascii_digit);
+        if !more {
+            break;
+        }
+        out.push(&rest[..i + 3]);
+        rest = &rest[i + 3..];
+    }
+    out.push(rest);
+    out
+}
+
+/// A date such as "13 Dec, 2026" or "13/12/2026" at the start of some words, and how many of them it takes.
+fn written_date(words: &[&str]) -> Option<(NaiveDate, usize)> {
+    for n in [1, 3] {
+        let Some(part) = words.get(..n) else { continue };
+        let t = part.join(" ").replace([',', '|'], "");
+        for f in [
+            "%d/%m/%Y", "%d-%m-%Y", "%d.%m.%Y", "%d-%b-%Y", "%d %b %Y", "%d %B %Y", "%b %d %Y",
+            "%B %d %Y",
+        ] {
+            // A year of two digits would be read as the year 26.
+            let long = t.rsplit(['/', '-', '.', ' ']).next().unwrap_or("").len() == 4;
+            let (t, f) = if long {
+                (t.clone(), f.to_string())
+            } else {
+                (t.clone(), f.replace("%Y", "%y"))
+            };
+            if let Ok(d) = NaiveDate::parse_from_str(&t, &f) {
+                return Some((d, n));
+            }
+        }
+    }
+    None
+}
+
+/// Reads the summary of a credit card bill, wherever its text has it.
+pub fn bill<'a>(lines: impl Iterator<Item = &'a str>, digits: u32) -> Bill {
+    let lines: Vec<&str> = lines.filter(|l| !l.trim().is_empty()).collect();
+    let mut b = Bill {
+        unit: 10i64.pow(digits),
+        ..Bill::default()
+    };
+    let (mut minimum, mut limit) = (false, false);
+    let mut period: Option<NaiveDate> = None;
+    for (n, line) in lines.iter().enumerate() {
+        let low = line.to_lowercase();
+        minimum |= ["minimum amount due", "minimum due", "minimum payment due"]
+            .iter()
+            .any(|w| low.contains(w));
+        limit |= low.contains("credit limit");
+        let words: Vec<&str> = line.split_whitespace().filter(|w| *w != "|").collect();
+        b.printed.extend(
+            words
+                .iter()
+                .flat_map(|w| unglued(w))
+                .filter_map(|w| printed(w, digits)),
+        );
+        let next: Vec<&str> = lines
+            .get(n + 1)
+            .map(|l| l.split_whitespace().filter(|w| *w != "|").collect())
+            .unwrap_or_default();
+        let plain: Vec<String> = words
+            .iter()
+            .map(|w| {
+                w.to_lowercase()
+                    .trim_matches(|c: char| !c.is_alphanumeric())
+                    .to_string()
+            })
+            .collect();
+        let after = |label: &[&str]| {
+            plain
+                .windows(label.len())
+                .position(|w| w.iter().zip(label).all(|(a, b)| a == b))
+                .map(|i| (i, i + label.len()))
+        };
+        if b.due.is_none() {
+            let label = [
+                &["total", "amount", "due"][..],
+                &["total", "payment", "due"],
+                &["total", "amount", "payable"],
+                &["total", "dues"],
+                &["total", "due"],
+            ]
+            .iter()
+            .find_map(|l| after(l));
+            if let Some((start, end)) = label {
+                let mut rest = words[end..]
+                    .iter()
+                    .filter(|w| !is_filler(&w.to_lowercase()));
+                b.due = match rest.next() {
+                    Some(w) => printed(w, digits).map(|v| {
+                        let credit = rest.next().is_some_and(|w| w.eq_ignore_ascii_case("cr"));
+                        if credit {
+                            -v.abs()
+                        } else {
+                            v
+                        }
+                    }),
+                    // Under the label: alone, or the last of a row of figures that ends with it.
+                    None => {
+                        let values: Option<Vec<i64>> = next
+                            .iter()
+                            .filter(|w| !is_filler(&w.to_lowercase()))
+                            .map(|w| printed(w, digits))
+                            .collect();
+                        values.and_then(|v| {
+                            if start == 0 {
+                                v.first().copied()
+                            } else {
+                                v.last().copied()
+                            }
+                        })
+                    }
+                };
+            }
+        }
+        if b.on.is_none() {
+            if let Some((_, end)) =
+                after(&["statement", "date"]).or_else(|| after(&["bill", "date"]))
+            {
+                let rest: Vec<&str> = words[end..]
+                    .iter()
+                    .copied()
+                    .filter(|w| *w != ":" && *w != "-")
+                    .collect();
+                b.on = if rest.is_empty() {
+                    written_date(&next)
+                } else {
+                    written_date(&rest)
+                }
+                .map(|d| d.0);
+            }
+        }
+        // "14 Nov, 2026 - 13 Dec, 2026": a month or so, which ends on the day of the bill.
+        if period.is_none() {
+            for i in 0..words.len() {
+                let Some((from, n)) = written_date(&words[i..]) else {
+                    continue;
+                };
+                let rest = &words[i + n..];
+                let skip = usize::from(
+                    rest.first()
+                        .is_some_and(|w| matches!(*w, "-" | "–" | "to" | "To")),
+                );
+                if let Some((to, _)) = written_date(&rest[skip.min(rest.len())..]) {
+                    if (25..=35).contains(&(to - from).num_days()) {
+                        period = Some(to);
+                    }
+                }
+                break;
+            }
+        }
+    }
+    b.on = b.on.or(period);
+    b.is_bill = minimum && limit;
+    b
+}
+
+impl Bill {
+    /// What was owed when the bill was made, what was owed before it if the bill's own figures bear that out, and the
+    /// day. `total` is the sum of its rows (payments positive), `last` the date of the last one.
+    pub fn owed(&self, total: i64, last: NaiveDate) -> Option<(i64, Option<i64>, NaiveDate)> {
+        let due = self.due.or_else(|| {
+            // The label and its figure got apart. The due is the amount that, with the rows, leads back to another
+            // printed amount: what was due before. Only if just one does.
+            if !self.is_bill || total == 0 {
+                return None;
+            }
+            let mut fits = self
+                .printed
+                .iter()
+                .filter(|d| **d > 0 && self.printed.contains(&(**d + total)));
+            fits.next().copied().filter(|_| fits.next().is_none())
+        })?;
+        // Some banks round the due to a whole rupee, so the figure before it can be off by less than one.
+        let rows = due + total;
+        let before = if rows == 0 {
+            Some(0)
+        } else {
+            let near = self
+                .printed
+                .iter()
+                .filter(|p| (*p - rows).abs() < self.unit);
+            near.min_by_key(|p| (*p - rows).abs()).copied()
+        };
+        let on = self
+            .on
+            .filter(|d| *d >= last && (*d - last).num_days() <= 45)
+            .unwrap_or(last);
+        Some((due, before, on))
+    }
+}
+
+/// What importing a card bill means for what the card owes.
+#[derive(Serialize, Debug, PartialEq)]
+pub struct BillCheck {
+    pub due_minor: i64,
+    pub on: NaiveDate,
+    /// The rows read lead from the bill's previous due to this one.
+    pub checked: bool,
+    /// No later bill is known, so this one settles what is owed.
+    pub latest: bool,
+    /// What the card would owe that day otherwise: without using this bill, or, when a later one settles it, as things
+    /// stand after the import.
+    pub owed_otherwise_minor: i64,
+}
+
+/// The last day on which it is known what an account held, and how much: from its bills, or typed in by hand.
+async fn known(conn: &mut PgConnection, account: Uuid) -> AppResult<Option<(NaiveDate, i64)>> {
+    Ok(sqlx::query_as(
+        "SELECT day, held FROM (
+            SELECT statement_on AS day, statement_closing_minor AS held, 0 AS by_hand, committed_at AS at FROM import_batches
+            WHERE account_id = $1 AND status = 'committed' AND opening_choice = 'statement'
+              AND statement_on IS NOT NULL AND statement_closing_minor IS NOT NULL
+            UNION ALL
+            SELECT matched_on, matched_minor, 1, NULL FROM accounts WHERE id = $1 AND matched_on IS NOT NULL) k
+         ORDER BY day DESC, by_hand DESC, at DESC LIMIT 1",
+    )
+    .bind(account)
+    .fetch_optional(conn)
+    .await?)
+}
+
+/// The sum of an account's entries up to and including a day.
+async fn sum_to(conn: &mut PgConnection, account: Uuid, day: NaiveDate) -> AppResult<i64> {
+    Ok(sqlx::query_scalar(&format!(
+        "SELECT COALESCE(sum({SIGNED_AMOUNT}), 0)::bigint FROM transactions t
+         WHERE t.account_id = $1 AND t.deleted_at IS NULL AND t.occurred_on <= $2"
+    ))
+    .bind(account)
+    .bind(day)
+    .fetch_one(conn)
+    .await?)
+}
+
+/// For a staged card bill whose due could be read.
+pub async fn bill_check(conn: &mut PgConnection, batch: Uuid) -> AppResult<Option<BillCheck>> {
+    let row: Option<(Uuid, i64, i64, Option<i64>, NaiveDate)> = sqlx::query_as(
+        "SELECT a.id, a.opening_balance_minor, b.statement_closing_minor, b.statement_opening_minor, b.statement_on
+         FROM import_batches b JOIN accounts a ON a.id = b.account_id
+         WHERE b.id = $1 AND b.status = 'staged' AND a.type = 'credit_card'
+           AND b.statement_closing_minor IS NOT NULL AND b.statement_on IS NOT NULL",
+    )
+    .bind(batch)
+    .fetch_optional(&mut *conn)
+    .await?;
+    let Some((account, opening, closing, before, on)) = row else {
+        return Ok(None);
+    };
+    let adding = |day: NaiveDate| {
+        sqlx::query_scalar::<_, i64>(
+            "SELECT COALESCE(sum(amount_minor), 0)::bigint FROM import_rows WHERE batch_id = $1 AND NOT skip AND occurred_on <= $2",
+        )
+        .bind(batch)
+        .bind(day)
+    };
+    let later = known(conn, account).await?.filter(|(day, _)| *day > on);
+    let opening = match later {
+        None => opening,
+        Some((day, held)) => {
+            held - sum_to(conn, account, day).await? - adding(day).fetch_one(&mut *conn).await?
+        }
+    };
+    let holds =
+        opening + sum_to(conn, account, on).await? + adding(on).fetch_one(&mut *conn).await?;
+    Ok(Some(BillCheck {
+        due_minor: -closing,
+        on,
+        checked: before.is_some(),
+        latest: later.is_none(),
+        owed_otherwise_minor: -holds,
+    }))
+}
+
+/// Works a card's opening balance out again from its last bill, so that what it owes follows from the bill and not from
+/// the order in which things were imported, undone or imported again.
+pub async fn settle(conn: &mut PgConnection, account: Uuid) -> AppResult<()> {
+    let card: Option<String> =
+        sqlx::query_scalar("SELECT type FROM accounts WHERE id = $1 FOR UPDATE")
+            .bind(account)
+            .fetch_optional(&mut *conn)
+            .await?;
+    if card.as_deref() != Some("credit_card") {
+        return Ok(());
+    }
+    let Some((day, held)) = known(conn, account).await? else {
+        return Ok(());
+    };
+    let opening = held - sum_to(conn, account, day).await?;
+    crate::accounts::check_opening(Some(opening))?;
+    sqlx::query("UPDATE accounts SET opening_balance_minor = $2 WHERE id = $1")
+        .bind(account)
+        .bind(opening)
+        .execute(&mut *conn)
+        .await?;
+    Ok(())
+}
+
+/// After a bill is undone: the last one left settles what is owed, or the opening balance from before the first bill
+/// comes back.
+pub async fn unsettle(conn: &mut PgConnection, account: Uuid) -> AppResult<()> {
+    if known(conn, account).await?.is_some() {
+        return settle(conn, account).await;
+    }
+    sqlx::query(
+        "UPDATE accounts a SET opening_balance_minor = b.opening_before_minor
+         FROM (SELECT opening_before_minor FROM import_batches
+               WHERE account_id = $1 AND statement_on IS NOT NULL AND opening_choice = 'statement' AND opening_before_minor IS NOT NULL
+               ORDER BY committed_at LIMIT 1) b
+         WHERE a.id = $1",
+    )
+    .bind(account)
+    .execute(conn)
+    .await?;
+    Ok(())
 }
 
 /// From a running balance: (amount, balance after it) for each row, oldest or newest first. None unless every row
@@ -666,5 +1023,41 @@ mod tests {
         // Still said that the two disagree, but no longer asked.
         assert_eq!(decide(&again(true, 0)).unwrap().kind, "differs");
         assert_eq!(decide(&again(false, 0)).unwrap().kind, "ask");
+    }
+
+    #[test]
+    fn card_bills_say_what_is_due_and_when() {
+        let rest = "Minimum Amount Due 100.00\nCredit Limit 50,000";
+        // (text, sum of its rows): owed 1,000.00 before, paid it, spent 250.50.
+        let total = 100_000 - 25_050;
+        for t in [
+            "Statement Date |  | 13 Dec, 2026 | \nTotal Amount Due |  | 250.50 |  | Past Dues (If any)\nOpening Bal | - | Payment / Credit | + | Purchases / Debits | = | Total Dues\n1,000.00 | | 1,000.00 | | 250.50 | | 250.50",
+            "TOTAL AMOUNT DUE\nC250.50\nPREVIOUS STATEMENT DUES PAYMENTS\nC1,000.00 C1,000.00\nStatement Date\n13 Dec, 2026",
+            "Total Dues: Rs. 250.50 Prev 1,000.00\nBill Date: 13/12/2026",
+            "Previous Due - Payments + Purchases = Total Amount Due\n1,000.00 1,000.00 250.50 250.50\n14 Nov 2026 - 13 Dec 2026",
+            // The figures ended up away from their labels.
+            "*Total Amount Due\nPrevious Balance\nfor Statement Period: 14 Nov 26 to 13 Dec 26\n77.00 1,000.00250.50",
+        ] {
+            let b = bill(format!("{t}\n{rest}").lines(), 2);
+            assert!(b.is_bill);
+            assert_eq!(
+                b.owed(total, day("2026-12-10")),
+                Some((25_050, Some(100_000), day("2026-12-13"))),
+                "{t}"
+            );
+        }
+        // Rounded to a whole rupee.
+        let b = bill("Total Amount Due 251.00\nPrevious 1,000.00".lines(), 2);
+        let at = day("2026-12-10");
+        assert_eq!(b.owed(total, at), Some((25_100, Some(100_000), at)));
+        // Overpaid, and rows that don't lead to the due.
+        let b = bill("Total Amount Due 40.00 Cr".lines(), 2);
+        assert_eq!(
+            b.owed(5, day("2026-12-10")),
+            Some((-4_000, None, day("2026-12-10")))
+        );
+        let words = "The Total Amount Due on the statement dated 2 May is Rs 9,999.00";
+        assert_eq!(bill(words.lines(), 2).due, None);
+        assert!(!bill("Opening Balance 5.00\nClosing Balance 9.00".lines(), 2).is_bill);
     }
 }

@@ -1,5 +1,5 @@
 "use client";
-import type { BalanceCheck, OtherBalance } from "@/lib/api";
+import type { BalanceCheck, BillCheck, OtherBalance } from "@/lib/api";
 import { addDays, fmtDate } from "@/lib/format";
 import { Card, Money, cx } from "./ui";
 
@@ -123,4 +123,27 @@ export function OtherBalances({ others, currency, included, onChoose, missing }:
       </Card>
     );
   });
+}
+
+/** What a card bill does to the amount owed. */
+export function BillBalance({ bill: b, account, currency, use, onUse }: { bill: BillCheck | null; account: string; currency: string; use: boolean; onUse: (use: boolean) => void }) {
+  const owed = (minor: number) => <><Money minor={Math.abs(minor)} currency={currency} className="font-semibold text-fg" />{minor < 0 && " in credit"}</>;
+  if (!b) {
+    return <p className="mb-3 rounded-xl bg-surface-2 px-3 py-2 text-sm text-muted">We couldn’t find the amount due in this file, so what {account} owes follows from the transactions alone. To set it, open Accounts after the import and match the card to its statement.</p>;
+  }
+  const same = b.due_minor === b.owed_otherwise_minor;
+  if (!b.latest) {
+    return same ? null : (
+      <p className="mb-3 rounded-xl bg-surface-2 px-3 py-2 text-sm text-muted">
+        This bill says {owed(b.due_minor)} was due on {day(b.on)}, but {account} will show {owed(b.owed_otherwise_minor)} for that day. A transaction between this bill and your latest one may be missing or added twice. What you owe now follows your latest bill.
+      </p>
+    );
+  }
+  return (
+    <div className="mb-3 rounded-xl bg-surface-2 px-3 py-2 text-sm text-muted">
+      <p>{use || same ? <>{account} will owe {owed(b.due_minor)} on {day(b.on)}, as this bill says. Anything after that day comes on top.</> : <>{account} will show {owed(b.owed_otherwise_minor)} on {day(b.on)}, but this bill says {owed(b.due_minor)}.</>}</p>
+      {!b.checked && <p className="mt-2 text-warn">The transactions we read don’t lead from the previous amount due to this one, so one may be missing or misread. Check them below.</p>}
+      {!same && <label className="mt-1 inline-flex min-h-11 items-center gap-2 text-fg sm:min-h-8"><input type="checkbox" className="size-5" checked={use} onChange={(e) => onUse(e.target.checked)} /> Use the amount due from this bill</label>}
+    </div>
+  );
 }
