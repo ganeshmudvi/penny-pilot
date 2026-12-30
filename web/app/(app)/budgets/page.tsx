@@ -1,11 +1,12 @@
 "use client";
+import Link from "next/link";
 import { useState } from "react";
 import { api, errMsg, type Budget, type Category } from "@/lib/api";
 import { useApi } from "@/lib/hooks";
-import { fmtDate, minorToInput, parseAmount, todayStr } from "@/lib/format";
+import { fmtDate, minorToInput, parseAmount, todayStr, txnsHref } from "@/lib/format";
 import { checkForm } from "@/lib/validate";
 import { useSession } from "@/components/session";
-import { AmountInput, Button, Card, Empty, ErrorNote, Field, Input, Modal, Money, PageHeader, Progress, Select } from "@/components/ui";
+import { AmountInput, Button, Card, cardLinkCls, Empty, ErrorNote, Field, Input, Modal, Money, PageHeader, Progress, Select } from "@/components/ui";
 import { CardGridSkeleton } from "@/components/skeletons";
 
 export default function BudgetsPage() {
@@ -100,6 +101,7 @@ export default function BudgetsPage() {
               <p className={`text-sm font-medium ${left < 0 ? "text-expense" : b.spent_minor / avail >= 0.8 ? "text-warn" : "text-muted"}`}>
                 {left < 0 ? <>Over budget by <Money minor={-left} /></> : <><Money minor={left} /> remaining</>}
               </p>
+              <Link href={txnsHref({ kind: "expense", category_id: b.category_id, from: b.period_start, to: b.period_end })} aria-label={`Transactions in ${name}`} className={`mt-1 ${cardLinkCls}`}>See transactions</Link>
             </Card>
           );
         })}

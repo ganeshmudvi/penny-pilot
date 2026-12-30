@@ -2140,6 +2140,7 @@ async fn commit(
         .await?;
     }
     let others = balances::others(&mut tx, id).await?;
+    crate::unconfirmed::confirm(&mut tx, id).await?;
     let mut added: i64 = sqlx::query_scalar(
         "WITH ins AS (
             INSERT INTO transactions (user_id, account_id, category_id, kind, amount_minor, currency, occurred_on, payee, note, import_batch_id, import_ref)
@@ -2280,6 +2281,7 @@ async fn undo(
             .await?;
         }
     }
+    crate::unconfirmed::unconfirm(&mut tx, id).await?;
     // Put the opening balance back. A shift past older rows is taken off again whatever happened since; one read from
     // this statement only if it is still in place, because a later change was made knowing better.
     sqlx::query(

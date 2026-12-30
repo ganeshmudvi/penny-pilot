@@ -22,9 +22,10 @@ pub const ACCOUNT_TYPES: &[&str] = &[
     "investment",
 ];
 
-/// SQL expression for the signed effect of a transaction row `t` on its account balance.
-pub const SIGNED_AMOUNT: &str = "CASE t.kind WHEN 'income' THEN t.amount_minor WHEN 'expense' THEN -t.amount_minor \
-     WHEN 'transfer' THEN CASE t.transfer_dir WHEN 'in' THEN t.amount_minor ELSE -t.amount_minor END END";
+/// SQL expression for the signed effect of a transaction row `t` on its account balance. A payment that nothing confirms has
+/// none (see `unconfirmed`).
+pub const SIGNED_AMOUNT: &str = "CASE WHEN t.uncounted THEN 0 ELSE CASE t.kind WHEN 'income' THEN t.amount_minor WHEN 'expense' THEN -t.amount_minor \
+     WHEN 'transfer' THEN CASE t.transfer_dir WHEN 'in' THEN t.amount_minor ELSE -t.amount_minor END END END";
 
 #[derive(Serialize, FromRow)]
 pub struct Account {

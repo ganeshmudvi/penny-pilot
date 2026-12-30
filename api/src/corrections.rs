@@ -630,8 +630,8 @@ async fn correct(
         }
     }
 
-    // Free the keys first: a payment may take a date another one had.
-    sqlx::query("UPDATE transactions SET idempotency_key = NULL WHERE recurring_rule_id = $1")
+    // Free the keys first: a payment may take a date another one had. They still show who made the entry.
+    sqlx::query("UPDATE transactions SET idempotency_key = 'rec:moving:' || id WHERE recurring_rule_id = $1 AND idempotency_key LIKE 'rec:%'")
         .bind(old.id)
         .execute(&mut *conn)
         .await?;
@@ -727,6 +727,10 @@ async fn correct(
             .execute(&mut *conn)
             .await?;
     }
+    sqlx::query("UPDATE transactions SET idempotency_key = NULL WHERE recurring_rule_id = $1 AND idempotency_key LIKE 'rec:moving:%'")
+        .bind(old.id)
+        .execute(&mut *conn)
+        .await?;
     if relayout {
         let have: BTreeSet<NaiveDate> = keep.iter().map(|k| k.1).collect();
         for d in wanted.iter().filter(|d| quiet(**d) && !have.contains(d)) {
@@ -828,6 +832,11 @@ async fn rewrite(
     if same {
         return Ok(());
     }
+    let (was_on, was_at): (NaiveDate, Uuid) =
+        sqlx::query_as("SELECT occurred_on, account_id FROM transactions WHERE id = $1")
+            .bind(txn)
+            .fetch_one(&mut *conn)
+            .await?;
     let ids: Vec<Uuid> = sqlx::query_scalar(
         "UPDATE transactions t SET occurred_on = $2, amount_minor = $3, currency = $4, updated_at = now(),
             kind = CASE WHEN t.kind = 'transfer' THEN t.kind ELSE $5 END,
@@ -848,6 +857,9 @@ async fn rewrite(
     .await?;
     for id in ids {
         record_history(conn, id, "rule_edit").await?;
+    }
+    if (was_on, was_at) != (on, r.account_id) {
+        crate::unconfirmed::judge(conn, txn).await?;
     }
     Ok(())
 }

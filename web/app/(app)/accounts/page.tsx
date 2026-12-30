@@ -1,12 +1,14 @@
 "use client";
+import Link from "next/link";
 import { useRef, useState } from "react";
 import { api, errMsg, type Account, type CurrenciesResp } from "@/lib/api";
 import { useApi } from "@/lib/hooks";
-import { formatMoney, minorDigits, minorToInput, parseAmount, todayStr } from "@/lib/format";
+import { formatMoney, minorDigits, minorToInput, parseAmount, todayStr, txnsHref } from "@/lib/format";
 import { DateField } from "@/components/date-field";
 import { checkForm } from "@/lib/validate";
 import { useSession } from "@/components/session";
-import { AmountInput, Button, Card, Empty, ErrorNote, Field, Input, Modal, Money, PageHeader, Progress, Select } from "@/components/ui";
+import { AmountInput, Button, Card, cardLinkCls, Empty, ErrorNote, Field, Input, Modal, Money, PageHeader, Progress, rowLinkCls, Select } from "@/components/ui";
+import { BalanceNotice } from "@/components/balance-notice";
 import { CardGridSkeleton } from "@/components/skeletons";
 
 const TYPES = [
@@ -190,6 +192,7 @@ export default function AccountsPage() {
     <>
       <PageHeader title="Accounts" action={<Button onClick={openNew}>+ Account</Button>} />
       <ErrorNote message={error} />
+      <BalanceNotice />
       {loading && !data && <CardGridSkeleton />}
       {data && active.length === 0 && <Card><Empty title="Add your first account" hint="A bank account, credit card, or cash wallet. Balances come from your transactions." action={<Button variant="soft" onClick={openNew}>Add an account</Button>} /></Card>}
       <div className="grid grid-cols-1 gap-4 sm:grid-cols-2">
@@ -205,6 +208,7 @@ export default function AccountsPage() {
             {a.type === "credit_card" ? <CardUsage a={a} /> : (
               <p className={`mt-3 text-2xl font-semibold ${a.balance_minor < 0 ? "text-expense" : ""}`}><Money minor={a.balance_minor} currency={a.currency} /></p>
             )}
+            <Link href={txnsHref({ account_id: a.id })} aria-label={`Transactions of ${a.name}`} className={`mt-1 ${cardLinkCls}`}>See transactions</Link>
           </Card>
         ))}
       </div>
@@ -215,7 +219,7 @@ export default function AccountsPage() {
             {archived.map((a) => (
               <li key={a.id} className="flex items-center justify-between py-2 text-sm">
                 <span className="text-muted">{a.name}</span>
-                <Button variant="ghost" onClick={() => setArchived(a, false)}>Restore</Button>
+                <span className="flex"><Link href={txnsHref({ account_id: a.id })} aria-label={`Transactions of ${a.name}`} className={rowLinkCls}>Transactions</Link><Button variant="ghost" onClick={() => setArchived(a, false)}>Restore</Button></span>
               </li>
             ))}
           </ul>

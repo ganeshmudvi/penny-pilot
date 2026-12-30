@@ -1,6 +1,6 @@
 use axum::{
     extract::{Path, Query, State},
-    routing::{get, post, put},
+    routing::{get, post},
     Json, Router,
 };
 use chrono::NaiveDate;
@@ -540,6 +540,8 @@ pub struct TxnRow {
     /// spending before). Turning the transfer back into one returns to these.
     pub own_account_id: Option<Uuid>,
     pub own_category_id: Option<Uuid>,
+    /// Added for a past date, with nothing to confirm it, so the account's balance leaves it out.
+    pub uncounted: bool,
 }
 
 pub static TXN_SELECT: std::sync::LazyLock<String> = std::sync::LazyLock::new(|| {
@@ -560,7 +562,8 @@ pub static TXN_SELECT: std::sync::LazyLock<String> = std::sync::LazyLock::new(||
         COALESCE((SELECT array_agg(s.amount_minor ORDER BY s.amount_minor DESC, s.id) FROM transaction_splits s WHERE s.transaction_id = t.id), '{{}}') AS split_amounts,
         (SELECT f.card_credit FROM txn_flow f WHERE f.id = t.id) AS card_credit,
         CASE WHEN t.kind <> 'transfer' THEN NULL WHEN {mine} THEN t.account_id WHEN {theirs} THEN cp.account_id END AS own_account_id,
-        CASE WHEN t.kind <> 'transfer' THEN NULL WHEN {mine} THEN {my_cat} WHEN {theirs} THEN {their_cat} END AS own_category_id
+        CASE WHEN t.kind <> 'transfer' THEN NULL WHEN {mine} THEN {my_cat} WHEN {theirs} THEN {their_cat} END AS own_category_id,
+        COALESCE(t.uncounted, FALSE) AS uncounted
      FROM transactions t
      JOIN accounts a ON a.id = t.account_id
      LEFT JOIN categories c ON c.id = t.category_id
@@ -573,12 +576,23 @@ pub struct ListQuery {
     from: Option<NaiveDate>,
     to: Option<NaiveDate>,
     account_id: Option<Uuid>,
-    category_id: Option<Uuid>,
+    /// Category ids with commas between them. "none" stands for income and spending without one.
+    category_id: Option<String>,
     kind: Option<String>,
     tag: Option<String>,
+    /// The payments of one repeating item.
+    rule_id: Option<Uuid>,
+    /// Only entries the balance leaves out, or only those it includes.
+    uncounted: Option<bool>,
     min_amount: Option<i64>,
     max_amount: Option<i64>,
+    /// The same limits as people write them ("649.50"): in the account's currency when one is chosen, otherwise by what
+    /// each entry is worth in the base currency.
+    amount_from: Option<String>,
+    amount_to: Option<String>,
     q: Option<String>,
+    /// `newest` (default), `oldest`, `largest` or `smallest`.
+    sort: Option<String>,
     limit: Option<i64>,
     cursor: Option<String>,
 }
@@ -589,19 +603,83 @@ struct ListResp {
     next_cursor: Option<String>,
 }
 
-async fn list(
+/// Income and spending without a category, as reports count it: transfers and card bill payments need none, and a split
+/// has one for each part.
+const NO_CATEGORY: &str =
+    "SELECT f.id FROM txn_cat f WHERE f.kind IN ('income','expense') AND f.category_id IS NULL AND f.deleted_at IS NULL";
+
+async fn uncategorized(
     State(state): State<AppState>,
     user: AuthUser,
-    Query(q): Query<ListQuery>,
-) -> AppResult<Json<ListResp>> {
-    let limit = q.limit.unwrap_or(50).clamp(1, 200);
-    let mut qb: QueryBuilder<Postgres> = QueryBuilder::new(TXN_SELECT.as_str());
+) -> AppResult<Json<serde_json::Value>> {
+    let count: i64 = sqlx::query_scalar(&format!(
+        "SELECT count(*) FROM transactions t WHERE t.user_id = $1 AND t.id IN ({NO_CATEGORY} AND f.user_id = $1)"
+    ))
+    .bind(user.id)
+    .fetch_one(&state.db)
+    .await?;
+    Ok(Json(serde_json::json!({ "count": count })))
+}
+
+/// The categories a list is limited to: their ids, and whether entries without one are among them.
+fn wanted_categories(q: &ListQuery) -> AppResult<Option<(Vec<Uuid>, bool)>> {
+    let Some(text) = q.category_id.as_deref().filter(|s| !s.is_empty()) else {
+        return Ok(None);
+    };
+    let (mut ids, mut none) = (Vec::new(), false);
+    for part in text.split(',') {
+        if part == "none" {
+            none = true;
+        } else {
+            ids.push(
+                part.parse()
+                    .map_err(|_| AppError::BadRequest("that category isn't valid".into()))?,
+            );
+        }
+    }
+    Ok(Some((ids, none)))
+}
+
+/// Limits `f` (a row of txn_cat, so each part of a split counts by itself) to those categories and their sub-categories.
+fn push_categories(qb: &mut QueryBuilder<'_, Postgres>, (ids, none): &(Vec<Uuid>, bool)) {
+    qb.push("(f.category_id = ANY(")
+        .push_bind(ids.clone())
+        .push(") OR f.category_id IN (SELECT id FROM categories WHERE parent_id = ANY(")
+        .push_bind(ids.clone())
+        .push("))");
+    if *none {
+        qb.push(" OR (f.category_id IS NULL AND f.kind IN ('income','expense'))");
+    }
+    qb.push(")");
+}
+
+/// An amount as people write it, checked so the database can read it.
+fn plain_amount(s: &str) -> AppResult<String> {
+    let s = s.trim();
+    let digits = s.chars().filter(char::is_ascii_digit).count();
+    let dots = s.chars().filter(|c| *c == '.').count();
+    if digits == 0 || digits > 18 || dots > 1 || digits + dots != s.chars().count() {
+        return Err(AppError::BadRequest(
+            "amounts to filter by must be plain numbers, for example 649.50".into(),
+        ));
+    }
+    Ok(s.to_string())
+}
+
+/// The WHERE clause for everything `q` asks for, over `transactions t`. The list, its totals and its export share it, so
+/// they always describe the same entries. `each_half` keeps both sides of a transfer when no account is chosen.
+pub(crate) fn push_filter(
+    qb: &mut QueryBuilder<'_, Postgres>,
+    user_id: Uuid,
+    q: &ListQuery,
+    each_half: bool,
+) -> AppResult<()> {
     qb.push(" WHERE t.user_id = ")
-        .push_bind(user.id)
+        .push_bind(user_id)
         .push(" AND t.deleted_at IS NULL");
     if let Some(a) = q.account_id {
         qb.push(" AND t.account_id = ").push_bind(a);
-    } else {
+    } else if !each_half {
         // Without an account filter show each transfer once (the outgoing leg).
         qb.push(" AND (t.transfer_dir IS NULL OR t.transfer_dir = 'out')");
     }
@@ -611,21 +689,19 @@ async fn list(
     if let Some(d) = q.to {
         qb.push(" AND t.occurred_on <= ").push_bind(d);
     }
-    if let Some(c) = q.category_id {
-        qb.push(" AND (t.category_id = ").push_bind(c);
-        qb.push(" OR t.category_id IN (SELECT id FROM categories WHERE parent_id = ")
-            .push_bind(c)
-            .push(")");
-        qb.push(" OR EXISTS (SELECT 1 FROM transaction_splits sp WHERE sp.transaction_id = t.id AND (sp.category_id = ")
-            .push_bind(c);
-        qb.push(" OR sp.category_id IN (SELECT id FROM categories WHERE parent_id = ")
-            .push_bind(c)
-            .push("))))");
+    if let Some(c) = wanted_categories(q)? {
+        qb.push(
+            " AND t.id IN (SELECT f.id FROM txn_cat f WHERE f.deleted_at IS NULL AND f.user_id = ",
+        )
+        .push_bind(user_id)
+        .push(" AND ");
+        push_categories(qb, &c);
+        qb.push(")");
     }
     if let Some(k) = &q.kind {
         // The kind as reports count it, so a total and the list behind it agree: refunds on a card are part of spending.
         qb.push(" AND t.id IN (SELECT f.id FROM txn_flow f WHERE f.user_id = ")
-            .push_bind(user.id)
+            .push_bind(user_id)
             .push(" AND f.kind = ")
             .push_bind(k.clone())
             .push(")");
@@ -637,11 +713,32 @@ async fn list(
         .push_bind(tag.trim().trim_start_matches('#').to_lowercase())
         .push(")");
     }
+    if let Some(r) = q.rule_id {
+        qb.push(" AND t.recurring_rule_id = ").push_bind(r);
+    }
+    if let Some(u) = q.uncounted {
+        qb.push(" AND COALESCE(t.uncounted, FALSE) = ").push_bind(u);
+    }
     if let Some(m) = q.min_amount {
         qb.push(" AND t.amount_minor >= ").push_bind(m);
     }
     if let Some(m) = q.max_amount {
         qb.push(" AND t.amount_minor <= ").push_bind(m);
+    }
+    for (limit, op) in [(&q.amount_from, ">="), (&q.amount_to, "<=")] {
+        if let Some(v) = limit.as_deref().filter(|s| !s.is_empty()) {
+            let (worth, currency) = if q.account_id.is_some() {
+                ("t.amount_minor", "t.currency")
+            } else {
+                (
+                    "convert_minor(t.amount_minor, t.currency, (SELECT base_currency FROM users WHERE id = t.user_id))",
+                    "(SELECT base_currency FROM users WHERE id = t.user_id)",
+                )
+            };
+            qb.push(format!(" AND {worth} {op} "))
+                .push_bind(plain_amount(v)?)
+                .push(format!("::numeric * power(10::numeric, (SELECT cu.minor_digits::numeric FROM currencies cu WHERE cu.code = {currency}))"));
+        }
     }
     if let Some(text) = q.q.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
         let escaped = text
@@ -655,28 +752,88 @@ async fn list(
             .push_bind(pat)
             .push(")");
     }
-    if let Some(cur) = &q.cursor {
-        let (d, id) = cur
-            .split_once('|')
-            .ok_or_else(|| AppError::BadRequest("bad cursor".into()))?;
-        let d: NaiveDate = d
-            .parse()
-            .map_err(|_| AppError::BadRequest("bad cursor".into()))?;
-        let id: Uuid = id
-            .parse()
-            .map_err(|_| AppError::BadRequest("bad cursor".into()))?;
-        qb.push(" AND (t.occurred_on, t.id) < (")
-            .push_bind(d)
-            .push(", ")
-            .push_bind(id)
-            .push(")");
+    Ok(())
+}
+
+async fn base_currency(state: &AppState, user_id: Uuid) -> AppResult<String> {
+    Ok(
+        sqlx::query_scalar("SELECT base_currency FROM users WHERE id = $1")
+            .bind(user_id)
+            .fetch_one(&state.db)
+            .await?,
+    )
+}
+
+async fn list(
+    State(state): State<AppState>,
+    user: AuthUser,
+    Query(q): Query<ListQuery>,
+) -> AppResult<Json<ListResp>> {
+    let limit = q.limit.unwrap_or(50).clamp(1, 200);
+    let (by_amount, up) = match q.sort.as_deref().unwrap_or("newest") {
+        "newest" => (false, false),
+        "oldest" => (false, true),
+        "largest" => (true, false),
+        "smallest" => (true, true),
+        _ => {
+            return Err(AppError::BadRequest(
+                "sort must be newest, oldest, largest or smallest".into(),
+            ))
+        }
+    };
+    let mut qb: QueryBuilder<Postgres> = QueryBuilder::new(TXN_SELECT.as_str());
+    push_filter(&mut qb, user.id, &q, false)?;
+    let bad = || AppError::BadRequest("bad cursor".into());
+    let (cmp, dir) = if up { (">", "ASC") } else { ("<", "DESC") };
+    if by_amount {
+        // Amounts in several currencies are compared by what they are worth. The cursor is the last entry's id.
+        let base = base_currency(&state, user.id).await?;
+        let worth = |qb: &mut QueryBuilder<Postgres>, t: &str| {
+            qb.push(format!(
+                "COALESCE(convert_minor({t}.amount_minor, {t}.currency, "
+            ))
+            .push_bind(base.clone())
+            .push("), 0)");
+        };
+        if let Some(cur) = &q.cursor {
+            let id: Uuid = cur.parse().map_err(|_| bad())?;
+            qb.push(" AND (");
+            worth(&mut qb, "t");
+            qb.push(format!(", t.id) {cmp} (SELECT "));
+            worth(&mut qb, "x");
+            qb.push(", x.id FROM transactions x WHERE x.id = ")
+                .push_bind(id)
+                .push(" AND x.user_id = ")
+                .push_bind(user.id)
+                .push(")");
+        }
+        qb.push(" ORDER BY ");
+        worth(&mut qb, "t");
+        qb.push(format!(" {dir}, t.id {dir} LIMIT "));
+    } else {
+        if let Some(cur) = &q.cursor {
+            let (d, id) = cur.split_once('|').ok_or_else(bad)?;
+            let d: NaiveDate = d.parse().map_err(|_| bad())?;
+            let id: Uuid = id.parse().map_err(|_| bad())?;
+            qb.push(format!(" AND (t.occurred_on, t.id) {cmp} ("))
+                .push_bind(d)
+                .push(", ")
+                .push_bind(id)
+                .push(")");
+        }
+        qb.push(format!(" ORDER BY t.occurred_on {dir}, t.id {dir} LIMIT "));
     }
-    qb.push(" ORDER BY t.occurred_on DESC, t.id DESC LIMIT ")
-        .push_bind(limit + 1);
+    qb.push_bind(limit + 1);
     let mut rows: Vec<TxnRow> = qb.build_query_as().fetch_all(&state.db).await?;
     let next_cursor = if rows.len() as i64 > limit {
         rows.truncate(limit as usize);
-        rows.last().map(|r| format!("{}|{}", r.occurred_on, r.id))
+        rows.last().map(|r| {
+            if by_amount {
+                r.id.to_string()
+            } else {
+                format!("{}|{}", r.occurred_on, r.id)
+            }
+        })
     } else {
         None
     };
@@ -684,6 +841,65 @@ async fn list(
         items: rows,
         next_cursor,
     }))
+}
+
+#[derive(Serialize, FromRow)]
+struct Totals {
+    count: i64,
+    /// The currency of the account or repeating item the list is about, otherwise the base currency, as in reports.
+    currency: String,
+    income_minor: i64,
+    /// Refunds on cards are taken off, as in every report.
+    expense_minor: i64,
+    moved_in_minor: i64,
+    moved_out_minor: i64,
+    /// Entries left out of the sums because no exchange rate is stored for their currency.
+    unconverted: i64,
+}
+
+/// What the whole filtered list adds up to, not only the rows loaded so far. With a category filter, only the parts of a
+/// split that belong to it count, so the sum is the one the report showed.
+async fn totals(
+    State(state): State<AppState>,
+    user: AuthUser,
+    Query(q): Query<ListQuery>,
+) -> AppResult<Json<Totals>> {
+    let base = base_currency(&state, user.id).await?;
+    let mut qb: QueryBuilder<Postgres> = QueryBuilder::new(
+        "WITH x AS (SELECT t.id, f.kind, f.amount_minor, f.currency, COALESCE(t.transfer_dir, 'in') AS dir
+         FROM transactions t JOIN txn_cat f ON f.id = t.id",
+    );
+    push_filter(&mut qb, user.id, &q, false)?;
+    if let Some(c) = wanted_categories(&q)? {
+        qb.push(" AND ");
+        push_categories(&mut qb, &c);
+    }
+    let one = q.account_id.is_some() || q.rule_id.is_some();
+    qb.push("), c AS (SELECT CASE WHEN count(DISTINCT currency) = 1 AND ")
+        .push_bind(one)
+        .push(" THEN min(currency) ELSE ")
+        .push_bind(base)
+        .push(
+            " END AS cur FROM x),
+         y AS (SELECT x.*, convert_minor(x.amount_minor, x.currency, c.cur) AS worth FROM x, c)
+         SELECT count(DISTINCT id) AS count, (SELECT cur FROM c) AS currency,
+            COALESCE(sum(worth) FILTER (WHERE kind = 'income'), 0)::bigint AS income_minor,
+            COALESCE(sum(worth) FILTER (WHERE kind = 'expense'), 0)::bigint AS expense_minor,
+            COALESCE(sum(worth) FILTER (WHERE kind = 'transfer' AND dir = 'in'), 0)::bigint AS moved_in_minor,
+            COALESCE(sum(worth) FILTER (WHERE kind = 'transfer' AND dir = 'out'), 0)::bigint AS moved_out_minor,
+            count(DISTINCT id) FILTER (WHERE worth IS NULL) AS unconverted
+         FROM y",
+        );
+    Ok(Json(qb.build_query_as().fetch_one(&state.db).await?))
+}
+
+async fn get_one(
+    State(state): State<AppState>,
+    user: AuthUser,
+    Path(id): Path<Uuid>,
+) -> AppResult<Json<TxnRow>> {
+    let mut conn = state.db.acquire().await?;
+    Ok(Json(fetch_one(&mut conn, user.id, id).await?))
 }
 
 async fn fetch_one(conn: &mut PgConnection, user_id: Uuid, id: Uuid) -> AppResult<TxnRow> {
@@ -959,18 +1175,14 @@ async fn update(
     Ok(Json(row))
 }
 
-async fn delete(
-    State(state): State<AppState>,
-    user: AuthUser,
-    Path(id): Path<Uuid>,
-) -> AppResult<Json<serde_json::Value>> {
-    let mut tx = state.db.begin().await?;
+/// Deletes one entry. Returns the account whose own statement keeps the other half of the transfer, if one does.
+async fn delete_one(conn: &mut PgConnection, user_id: Uuid, id: Uuid) -> AppResult<Option<String>> {
     let pair: Option<Uuid> = sqlx::query_scalar(
         "SELECT transfer_pair_id FROM transactions WHERE id = $1 AND user_id = $2 AND deleted_at IS NULL FOR UPDATE",
     )
     .bind(id)
-    .bind(user.id)
-    .fetch_one(&mut *tx)
+    .bind(user_id)
+    .fetch_one(&mut *conn)
     .await?;
     // The other half of a transfer goes too, unless it is an entry of its own: money that is on another account's
     // statement is still there when this entry goes.
@@ -981,42 +1193,45 @@ async fn delete(
     ))
     .bind(pair)
     .bind(id)
-    .fetch_optional(&mut *tx)
+    .fetch_optional(&mut *conn)
     .await?;
     if let Some((k, _)) = &kept {
-        restore_half(&mut tx, *k).await?;
+        restore_half(conn, *k).await?;
     }
     let ids: Vec<Uuid> = sqlx::query_scalar(
         "UPDATE transactions SET deleted_at = now(), updated_at = now()
          WHERE user_id = $1 AND deleted_at IS NULL AND (id = $2 OR ($3::uuid IS NOT NULL AND transfer_pair_id = $3))
          RETURNING id",
     )
-    .bind(user.id)
+    .bind(user_id)
     .bind(id)
     .bind(pair)
-    .fetch_all(&mut *tx)
+    .fetch_all(&mut *conn)
     .await?;
     for tid in &ids {
-        record_history(&mut tx, *tid, "delete").await?;
+        record_history(conn, *tid, "delete").await?;
     }
     // Keep the recurring occurrence consistent if this was posted by a rule.
     sqlx::query("UPDATE recurring_occurrences SET status = 'skipped', transaction_id = NULL WHERE transaction_id = ANY($1)")
         .bind(&ids)
-        .execute(&mut *tx)
+        .execute(&mut *conn)
         .await?;
-    tx.commit().await?;
-    Ok(Json(
-        serde_json::json!({ "ok": true, "kept_on": kept.map(|k| k.1) }),
-    ))
+    Ok(kept.map(|k| k.1))
 }
 
-/// Takes back a deletion: the entry returns as it was, with the other half of its transfer if that went with it.
-async fn restore(
+async fn delete(
     State(state): State<AppState>,
     user: AuthUser,
     Path(id): Path<Uuid>,
-) -> AppResult<Json<TxnRow>> {
+) -> AppResult<Json<serde_json::Value>> {
     let mut tx = state.db.begin().await?;
+    let kept = delete_one(&mut tx, user.id, id).await?;
+    tx.commit().await?;
+    Ok(Json(serde_json::json!({ "ok": true, "kept_on": kept })))
+}
+
+/// Takes back a deletion: the entry returns as it was, with the other half of its transfer if that went with it.
+async fn restore_one(conn: &mut PgConnection, user_id: Uuid, id: Uuid) -> AppResult<()> {
     let gone: Option<(Option<Uuid>, chrono::DateTime<chrono::Utc>)> = sqlx::query_as(
         "SELECT t.transfer_pair_id, t.deleted_at FROM transactions t
          WHERE t.id = $1 AND t.user_id = $2 AND t.deleted_at IS NOT NULL
@@ -1024,8 +1239,8 @@ async fn restore(
          FOR UPDATE",
     )
     .bind(id)
-    .bind(user.id)
-    .fetch_optional(&mut *tx)
+    .bind(user_id)
+    .fetch_optional(&mut *conn)
     .await?;
     let (pair, when) = gone.ok_or(AppError::NotFound)?;
     let ids: Vec<Uuid> = sqlx::query_scalar(
@@ -1033,11 +1248,11 @@ async fn restore(
          WHERE user_id = $1 AND (id = $2 OR ($3::uuid IS NOT NULL AND transfer_pair_id = $3 AND deleted_at = $4))
          RETURNING id",
     )
-    .bind(user.id)
+    .bind(user_id)
     .bind(id)
     .bind(pair)
     .bind(when)
-    .fetch_all(&mut *tx)
+    .fetch_all(&mut *conn)
     .await?;
     if pair.is_some() && ids.len() != 2 {
         // Its other half stayed as an entry of its own, so there is no transfer to go back to.
@@ -1046,7 +1261,7 @@ async fn restore(
         ));
     }
     for tid in &ids {
-        record_history(&mut tx, *tid, "update").await?;
+        record_history(conn, *tid, "update").await?;
     }
     // The payment it was for counts as made again. Its key names the due date; a changed date is matched to the nearest.
     sqlx::query(
@@ -1057,12 +1272,256 @@ async fn restore(
             ORDER BY t.idempotency_key = 'rec:' || x.rule_id || ':' || x.due_on DESC NULLS LAST, abs(x.due_on - t.occurred_on) LIMIT 1)",
     )
     .bind(id)
-    .execute(&mut *tx)
+    .execute(&mut *conn)
     .await?;
+    Ok(())
+}
+
+async fn restore(
+    State(state): State<AppState>,
+    user: AuthUser,
+    Path(id): Path<Uuid>,
+) -> AppResult<Json<TxnRow>> {
+    let mut tx = state.db.begin().await?;
+    restore_one(&mut tx, user.id, id).await?;
     let row = fetch_one(&mut tx, user.id, id).await?;
     tx.commit().await?;
     crate::alerts::budget_alerts(&state, user.id).await;
     Ok(Json(row))
+}
+
+/// The most entries that can be deleted, tagged or moved in one request.
+const MANY: usize = 1000;
+
+/// The chosen ids, each once and in order, so two requests never wait for each other's rows.
+pub(crate) fn chosen(mut ids: Vec<Uuid>) -> AppResult<Vec<Uuid>> {
+    ids.sort_unstable();
+    ids.dedup();
+    if ids.is_empty() || ids.len() > MANY {
+        return Err(AppError::BadRequest(format!(
+            "choose between 1 and {MANY} transactions"
+        )));
+    }
+    Ok(ids)
+}
+
+fn out_of_date() -> AppError {
+    AppError::BadRequest(
+        "some of these were changed or deleted since. Refresh the list and try again".into(),
+    )
+}
+
+/// Locks the chosen entries, or refuses if any of them isn't there.
+pub(crate) async fn lock_all(
+    conn: &mut PgConnection,
+    user_id: Uuid,
+    ids: &[Uuid],
+) -> AppResult<()> {
+    let found: Vec<Uuid> = sqlx::query_scalar(
+        "SELECT id FROM transactions WHERE user_id = $1 AND id = ANY($2) AND deleted_at IS NULL ORDER BY id FOR UPDATE",
+    )
+    .bind(user_id)
+    .bind(ids)
+    .fetch_all(&mut *conn)
+    .await?;
+    if found.len() == ids.len() {
+        Ok(())
+    } else {
+        Err(out_of_date())
+    }
+}
+
+#[derive(Deserialize)]
+struct Many {
+    ids: Vec<Uuid>,
+}
+
+/// Deletes the chosen entries, all of them or none. `undo` lists the ones that can be brought back together.
+async fn delete_many(
+    State(state): State<AppState>,
+    user: AuthUser,
+    Json(req): Json<Many>,
+) -> AppResult<Json<serde_json::Value>> {
+    let ids = chosen(req.ids)?;
+    let mut tx = state.db.begin().await?;
+    lock_all(&mut tx, user.id, &ids).await?;
+    let (mut undo, mut kept) = (Vec::new(), 0);
+    for id in &ids {
+        // Both halves of a transfer were chosen, and the first took this one with it.
+        let gone: bool =
+            sqlx::query_scalar("SELECT deleted_at IS NOT NULL FROM transactions WHERE id = $1")
+                .bind(id)
+                .fetch_one(&mut *tx)
+                .await?;
+        if gone {
+            continue;
+        }
+        match delete_one(&mut tx, user.id, *id).await? {
+            Some(_) => kept += 1,
+            None => undo.push(*id),
+        }
+    }
+    tx.commit().await?;
+    Ok(Json(
+        serde_json::json!({ "deleted": ids.len(), "kept": kept, "undo": undo }),
+    ))
+}
+
+async fn restore_many(
+    State(state): State<AppState>,
+    user: AuthUser,
+    Json(req): Json<Many>,
+) -> AppResult<Json<serde_json::Value>> {
+    let ids = chosen(req.ids)?;
+    let mut tx = state.db.begin().await?;
+    for id in &ids {
+        restore_one(&mut tx, user.id, *id).await?;
+    }
+    tx.commit().await?;
+    crate::alerts::budget_alerts(&state, user.id).await;
+    Ok(Json(serde_json::json!({ "restored": ids.len() })))
+}
+
+#[derive(Deserialize)]
+struct TagMany {
+    ids: Vec<Uuid>,
+    tag: String,
+    /// Take the tag off instead of putting it on.
+    #[serde(default)]
+    remove: bool,
+}
+
+/// Puts one tag on the chosen entries or takes it off. `changed` lists those it made a difference to, for undoing it.
+async fn tag_many(
+    State(state): State<AppState>,
+    user: AuthUser,
+    Json(req): Json<TagMany>,
+) -> AppResult<Json<serde_json::Value>> {
+    let ids = chosen(req.ids)?;
+    let tag = normalize_tags(std::slice::from_ref(&req.tag))?
+        .pop()
+        .ok_or_else(|| AppError::BadRequest("type a tag first".into()))?;
+    let mut tx = state.db.begin().await?;
+    lock_all(&mut tx, user.id, &ids).await?;
+    let changed: Vec<Uuid> = if req.remove {
+        sqlx::query_scalar(
+            "DELETE FROM transaction_tags tt USING tags g
+             WHERE g.id = tt.tag_id AND g.user_id = $1 AND g.name = $2 AND tt.transaction_id = ANY($3) RETURNING tt.transaction_id",
+        )
+        .bind(user.id)
+        .bind(&tag)
+        .bind(&ids)
+        .fetch_all(&mut *tx)
+        .await?
+    } else {
+        let changed: Vec<Uuid> = sqlx::query_scalar(
+            "WITH g AS (INSERT INTO tags (user_id, name) VALUES ($1,$2)
+                        ON CONFLICT (user_id, name) DO UPDATE SET name = EXCLUDED.name RETURNING id)
+             INSERT INTO transaction_tags (transaction_id, tag_id) SELECT t, g.id FROM unnest($3::uuid[]) t, g
+             ON CONFLICT DO NOTHING RETURNING transaction_id",
+        )
+        .bind(user.id)
+        .bind(&tag)
+        .bind(&ids)
+        .fetch_all(&mut *tx)
+        .await?;
+        let full: i64 = sqlx::query_scalar(
+            "SELECT count(*) FROM (SELECT 1 FROM transaction_tags WHERE transaction_id = ANY($1)
+                GROUP BY transaction_id HAVING count(*) > 10) x",
+        )
+        .bind(&changed)
+        .fetch_one(&mut *tx)
+        .await?;
+        if full > 0 {
+            return Err(AppError::BadRequest(format!(
+                "{full} of these already have 10 tags, which is the most. Remove a tag from them first"
+            )));
+        }
+        changed
+    };
+    tx.commit().await?;
+    Ok(Json(serde_json::json!({ "tag": tag, "changed": changed })))
+}
+
+#[derive(Deserialize)]
+struct MoveMany {
+    ids: Vec<Uuid>,
+    account_id: Uuid,
+}
+
+/// Moves income and spending to another account, all of it or none. `from` says where each entry was, for undoing it.
+async fn move_many(
+    State(state): State<AppState>,
+    user: AuthUser,
+    Json(req): Json<MoveMany>,
+) -> AppResult<Json<serde_json::Value>> {
+    #[derive(FromRow)]
+    struct Row {
+        id: Uuid,
+        account_id: Uuid,
+        kind: String,
+        currency: String,
+        on_card: bool,
+        filed: bool,
+    }
+    let ids = chosen(req.ids)?;
+    let mut tx = state.db.begin().await?;
+    lock_all(&mut tx, user.id, &ids).await?;
+    let currency = account_currency(&mut tx, user.id, req.account_id, false).await?;
+    let to_card: bool =
+        sqlx::query_scalar("SELECT type = 'credit_card' FROM accounts WHERE id = $1")
+            .bind(req.account_id)
+            .fetch_one(&mut *tx)
+            .await?;
+    let rows: Vec<Row> = sqlx::query_as(
+        "SELECT t.id, t.account_id, t.kind, t.currency, a.type = 'credit_card' AS on_card, t.category_id IS NOT NULL AS filed
+         FROM transactions t JOIN accounts a ON a.id = t.account_id WHERE t.id = ANY($1) ORDER BY t.id",
+    )
+    .bind(&ids)
+    .fetch_all(&mut *tx)
+    .await?;
+    if rows.iter().any(|r| r.kind == "transfer") {
+        return Err(AppError::BadRequest(
+            "transfers already name two accounts. Leave them out, and open each one to change its accounts".into(),
+        ));
+    }
+    if let Some(r) = rows.iter().find(|r| r.currency != currency) {
+        return Err(AppError::BadRequest(format!(
+            "some of these are in {} and that account is in {currency}. Choose an account in the same currency",
+            r.currency
+        )));
+    }
+    // Money in is income on one side and a refund on the other, and they use different categories.
+    if rows
+        .iter()
+        .any(|r| r.kind == "income" && r.filed && r.on_card != to_card)
+    {
+        return Err(AppError::BadRequest(
+            "money in uses different categories on a credit card. Leave those entries out, and open each one to move it".into(),
+        ));
+    }
+    let mut from: std::collections::BTreeMap<Uuid, Vec<Uuid>> = Default::default();
+    for r in rows.iter().filter(|r| r.account_id != req.account_id) {
+        from.entry(r.account_id).or_default().push(r.id);
+    }
+    let moved: Vec<Uuid> = from.values().flatten().copied().collect();
+    sqlx::query("UPDATE transactions SET account_id = $2, updated_at = now() WHERE id = ANY($1)")
+        .bind(&moved)
+        .bind(req.account_id)
+        .execute(&mut *tx)
+        .await?;
+    for id in &moved {
+        record_history(&mut tx, *id, "update").await?;
+    }
+    tx.commit().await?;
+    crate::alerts::budget_alerts(&state, user.id).await;
+    let from: Vec<_> = from
+        .into_iter()
+        .map(|(account_id, ids)| serde_json::json!({ "account_id": account_id, "ids": ids }))
+        .collect();
+    Ok(Json(
+        serde_json::json!({ "updated": moved.len(), "from": from }),
+    ))
 }
 
 #[derive(Serialize, FromRow)]
@@ -1168,10 +1627,88 @@ async fn apply_category(
     Ok(Json(serde_json::json!({ "updated": ids.len() })))
 }
 
+#[derive(Deserialize)]
+struct Categorize {
+    ids: Vec<Uuid>,
+    /// Null takes the category away again.
+    category_id: Option<Uuid>,
+}
+
+/// Gives the chosen entries one category, all of them or none.
+async fn categorize(
+    State(state): State<AppState>,
+    user: AuthUser,
+    Json(mut req): Json<Categorize>,
+) -> AppResult<Json<serde_json::Value>> {
+    req.ids.sort_unstable();
+    req.ids.dedup();
+    if req.ids.is_empty() || req.ids.len() > 5000 {
+        return Err(AppError::BadRequest(
+            "choose between 1 and 5000 transactions".into(),
+        ));
+    }
+    let mut tx = state.db.begin().await?;
+    // Whether each takes an income category. A refund on a card goes under the spending it undoes.
+    let found: Vec<(Uuid, bool)> = sqlx::query_as(
+        "SELECT t.id, t.kind = 'income' AND a.type <> 'credit_card' FROM transactions t JOIN accounts a ON a.id = t.account_id
+         WHERE t.user_id = $1 AND t.id = ANY($2) AND t.deleted_at IS NULL AND t.kind <> 'transfer'
+           AND NOT EXISTS (SELECT 1 FROM transaction_splits s WHERE s.transaction_id = t.id)
+         ORDER BY t.id FOR UPDATE OF t",
+    )
+    .bind(user.id)
+    .bind(&req.ids)
+    .fetch_all(&mut *tx)
+    .await?;
+    if found.len() != req.ids.len() {
+        return Err(AppError::BadRequest(
+            "some of these were changed or deleted, or are transfers or splits. Refresh the list and try again".into(),
+        ));
+    }
+    if let Some(c) = req.category_id {
+        let kind: String =
+            sqlx::query_scalar("SELECT kind FROM categories WHERE id = $1 AND user_id = $2")
+                .bind(c)
+                .bind(user.id)
+                .fetch_optional(&mut *tx)
+                .await?
+                .ok_or_else(|| AppError::BadRequest("that category isn't there any more".into()))?;
+        if found
+            .iter()
+            .any(|(_, income)| *income != (kind == "income"))
+        {
+            return Err(AppError::BadRequest(
+                "income and expenses use different categories. Choose only one type at a time"
+                    .into(),
+            ));
+        }
+    }
+    sqlx::query("UPDATE transactions SET category_id = $2, updated_at = now() WHERE id = ANY($1)")
+        .bind(&req.ids)
+        .bind(req.category_id)
+        .execute(&mut *tx)
+        .await?;
+    for id in &req.ids {
+        record_history(&mut tx, *id, "update").await?;
+    }
+    tx.commit().await?;
+    crate::alerts::budget_alerts(&state, user.id).await;
+    Ok(Json(serde_json::json!({ "updated": req.ids.len() })))
+}
+
 pub fn routes() -> Router<AppState> {
     Router::new()
+        .route("/transactions/uncategorized", get(uncategorized))
+        .route("/transactions/categorize", post(categorize))
+        .route("/transactions/totals", get(totals))
+        .route("/transactions/delete", post(delete_many))
+        .route("/transactions/restore", post(restore_many))
+        .route("/transactions/tag", post(tag_many))
+        .route("/transactions/move", post(move_many))
         .route("/transactions", get(list).post(create))
-        .route("/transactions/{id}", put(update).delete(delete))
+        .route(
+            "/transactions/{id}",
+            get(get_one).put(update).delete(delete),
+        )
         .route("/transactions/{id}/restore", post(restore))
         .route("/transactions/{id}/history", get(history))
         .route("/transactions/{id}/similar", get(similar))

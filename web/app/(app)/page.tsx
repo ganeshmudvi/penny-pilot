@@ -7,8 +7,9 @@ import { Bar, BarChart, CartesianGrid, Cell, Legend, Pie, PieChart, ResponsiveCo
 import type { Dashboard, Txn } from "@/lib/api";
 import { useApi } from "@/lib/hooks";
 import { compactNumber, PALETTE } from "@/lib/chart";
-import { addDays, fmtDate, formatMoney, minorDigits, monthEnd, monthStart, todayStr } from "@/lib/format";
+import { addDays, fmtDate, formatMoney, minorDigits, monthEnd, monthStart, todayStr, txnsHref } from "@/lib/format";
 import { useSession } from "@/components/session";
+import { BalanceNotice } from "@/components/balance-notice";
 import { Button, Card, CardTitle, cardLinkCls, Empty, ErrorNote, Money, PageHeader, Progress, Select, Figure } from "@/components/ui";
 import { TxnRow } from "@/components/txn-row";
 import { TxnEditModal } from "@/components/txn-edit-modal";
@@ -31,6 +32,9 @@ function rangeFor(p: Period, custom: { from: string; to: string }) {
     default: return custom;
   }
 }
+
+/** How the transactions filter asks for entries without a category. */
+const NO_CATEGORY = "none";
 
 export default function DashboardPage() {
   const { profile, openAdd } = useSession();
@@ -57,10 +61,10 @@ export default function DashboardPage() {
   );
   // Categories where refunds outweigh spending can't be a slice; they are listed below the others.
   const givenBack = (data?.by_category ?? []).filter((c) => c.total_minor < 0);
-  const pie = (data?.by_category ?? []).filter((c) => c.total_minor > 0).map((c) => ({ id: c.category_id, name: c.name, value: c.total_minor / 10 ** digits }));
+  const pie = (data?.by_category ?? []).filter((c) => c.total_minor > 0).map((c) => ({ id: c.category_id ?? NO_CATEGORY, name: c.name, value: c.total_minor / 10 ** digits }));
   const topPie =
     pie.length > 8
-      ? [...pie.slice(0, 8), { id: null, name: "Other", value: pie.slice(8).reduce((a, b) => a + b.value, 0) }]
+      ? [...pie.slice(0, 8), { id: pie.slice(8).map((p) => p.id).join(","), name: "Other", value: pie.slice(8).reduce((a, b) => a + b.value, 0) }]
       : pie;
   const pieTotal = topPie.reduce((a, b) => a + b.value, 0);
   // Drill down: open the transactions behind a slice, for the selected period.
@@ -70,8 +74,7 @@ export default function DashboardPage() {
   };
   const drill = (i: number) => {
     const slice = topPie[i];
-    if (!slice?.id) return; // "Uncategorized" and "Other" have no single category to filter by
-    router.push(`/transactions?category_id=${slice.id}&kind=expense&from=${range.from}&to=${range.to}`);
+    if (slice) router.push(txnsHref({ category_id: slice.id, kind: "expense", from: range.from, to: range.to }));
   };
   const tooltipProps = {
     contentStyle: {
@@ -119,6 +122,7 @@ export default function DashboardPage() {
         </p>
       )}
       <ErrorNote message={error} />
+      <BalanceNotice />
       {valid && loading && !data && <DashboardSkeleton />}
       {valid && data && (
         <div className="grid grid-cols-1 gap-4 lg:grid-cols-6">
@@ -171,7 +175,7 @@ export default function DashboardPage() {
                             key={i}
                             fill={PALETTE[i % PALETTE.length]}
                             fillOpacity={hover === null || hover === i ? 1 : 0.35}
-                            style={{ cursor: p.id ? "pointer" : "default", transition: "fill-opacity 120ms" }}
+                            style={{ cursor: "pointer", transition: "fill-opacity 120ms" }}
                           />
                         ))}
                       </Pie>
@@ -190,17 +194,16 @@ export default function DashboardPage() {
                 </div>
                 <ul className="space-y-0.5 text-sm" aria-label="Spending by category">
                   {topPie.map((p, i) => (
-                    <li key={p.id ?? `n:${p.name}`}>
+                    <li key={p.id}>
                       <button
                         type="button"
-                        disabled={!p.id}
                         onClick={() => drill(i)}
                         onMouseEnter={() => setHover(i)}
                         onMouseLeave={() => setHover(null)}
                         onFocus={() => setHover(i)}
                         onBlur={() => setHover(null)}
-                        title={p.id ? `View ${p.name} transactions` : undefined}
-                        className={`flex min-h-11 w-full items-center gap-2 rounded-lg px-2 sm:min-h-9 text-left ${p.id ? "hover:bg-surface-2" : "cursor-default"} ${hover === i ? "bg-surface-2" : ""}`}
+                        title={`View ${p.name} transactions`}
+                        className={`flex min-h-11 w-full items-center gap-2 rounded-lg px-2 sm:min-h-9 text-left hover:bg-surface-2 ${hover === i ? "bg-surface-2" : ""}`}
                       >
                         <span aria-hidden className="size-3 shrink-0 rounded-sm" style={{ background: PALETTE[i % PALETTE.length] }} />
                         <span className="min-w-0 flex-1 truncate">{p.name}</span>
@@ -255,6 +258,7 @@ export default function DashboardPage() {
                   const left = avail - b.spent_minor;
                   return (
                     <li key={b.id}>
+                      <Link href={txnsHref({ kind: "expense", category_id: b.category_id, from: b.period_start, to: b.period_end })} className="-mx-2 -my-1 block rounded-lg px-2 py-1 hover:bg-surface-2">
                       <div className="mb-1 flex justify-between text-sm">
                         <span className="font-medium">{name}</span>
                         <span className="tabular text-muted">
@@ -265,6 +269,7 @@ export default function DashboardPage() {
                       <p className={`mt-1 text-xs ${left < 0 ? "text-expense" : "text-muted"}`}>
                         {left < 0 ? <>Over by <Money minor={-left} /></> : <><Money minor={left} /> left</>}
                       </p>
+                      </Link>
                     </li>
                   );
                 })}

@@ -40,6 +40,7 @@ mod summary;
 mod tokens;
 mod twofa;
 mod txns;
+mod unconfirmed;
 
 use std::{
     sync::{
@@ -313,6 +314,7 @@ fn router(state: AppState, role: Role) -> Router {
         .merge(auth::routes())
         .merge(accounts::routes())
         .merge(txns::routes())
+        .merge(unconfirmed::routes())
         .merge(reports::routes())
         .merge(recurring::routes())
         .merge(series::routes())
@@ -525,6 +527,7 @@ mod tests {
         let spec = include_str!("../openapi.yaml");
         let sources = [
             include_str!("accounts.rs"),
+            include_str!("unconfirmed.rs"),
             include_str!("auth.rs"),
             include_str!("fx.rs"),
             include_str!("main.rs"),

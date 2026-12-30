@@ -32,6 +32,9 @@ export function Figure({ size = "lg", className, children }: { size?: "lg" | "md
 /** Small text link that sits in a card header or empty state: padded out to a comfortable tap target. */
 export const cardLinkCls = "-mx-2 inline-flex min-h-11 items-center rounded-lg px-2 text-sm text-brand hover:bg-surface-2 sm:min-h-8";
 
+/** A text link sized like the small buttons beside it. */
+export const rowLinkCls = "inline-flex min-h-11 items-center justify-center rounded-xl px-4 text-sm font-medium text-brand hover:bg-surface-2 sm:min-h-10";
+
 type BtnProps = React.ButtonHTMLAttributes<HTMLButtonElement> & { variant?: "primary" | "ghost" | "danger" | "soft" };
 export function Button({ variant = "primary", className, ...p }: BtnProps) {
   const styles = {

@@ -1,4 +1,5 @@
 "use client";
+import Link from "next/link";
 import { useRef, useState } from "react";
 import { api, errMsg, type Account, type Category, type ImportBatch, type ImportDetail, type ImportRow, type ImportMapping, type ImportPreview } from "@/lib/api";
 import { useApi, useMore } from "@/lib/hooks";
@@ -459,8 +460,9 @@ export default function ImportPage() {
       {step === "done" && result && (
         <Card>
           <h2 className="text-lg font-semibold">Done. {result.added} transaction{result.added === 1 ? "" : "s"} added.</h2>
-          <p className="mt-1 text-sm text-muted">{result.skipped > 0 && `${result.skipped} skipped. `}{result.uncategorized > 0 ? `${result.uncategorized} still need a category. Open them from Transactions to tidy up.` : "Everything is categorized."} Budgets and dashboards already reflect them.</p>
-          <div className="mt-4 flex gap-2"><Button onClick={reset}>Import another</Button>{detail && <Button variant="ghost" onClick={() => setUndoing({ id: detail.batch.id, name: detail.batch.filename })}>Undo this import</Button>}</div>
+          <p className="mt-1 text-sm text-muted">{result.skipped > 0 && `${result.skipped} skipped. `}{result.uncategorized > 0 ? `${result.uncategorized} still ${result.uncategorized === 1 ? "needs" : "need"} a category.` : "Everything is categorized."} Budgets and dashboards already reflect them.</p>
+          {result.uncategorized > 0 && <Link href="/transactions?category_id=none" className="mt-3 inline-flex min-h-11 items-center rounded-xl bg-brand px-4 text-sm font-medium text-brand-fg hover:opacity-90">Choose categories</Link>}
+          <div className="mt-4 flex gap-2"><Button variant={result.uncategorized > 0 ? "soft" : "primary"} onClick={reset}>Import another</Button>{detail && <Button variant="ghost" onClick={() => setUndoing({ id: detail.batch.id, name: detail.batch.filename })}>Undo this import</Button>}</div>
         </Card>
       )}
       {step === "done" && result && <div className="mt-4"><LoadedSubscriptionSuggestions /></div>}

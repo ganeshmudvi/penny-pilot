@@ -2,10 +2,12 @@
 import Link from "next/link";
 import { useSearchParams } from "next/navigation";
 import { Suspense, useState } from "react";
+import { api, errMsg, type Txn } from "@/lib/api";
 import { useApi } from "@/lib/hooks";
 import { fmtDate, monthEnd, todayStr } from "@/lib/format";
 import { Card, CardTitle, ErrorNote, Field, Input, Money, PageHeader, Figure, Button, Empty } from "@/components/ui";
 import { useSession } from "@/components/session";
+import { TxnEditModal } from "@/components/txn-edit-modal";
 import { StatsSkeleton } from "@/components/skeletons";
 
 interface Summary {
@@ -34,7 +36,11 @@ function Delta({ now, before, goodWhenDown }: { now: number; before: number; goo
 
 function SummaryView() {
   const params = useSearchParams();
-  const { openAdd } = useSession();
+  const { openAdd, notify } = useSession();
+  const [editing, setEditing] = useState<Txn | null>(null);
+  async function open(id: string) {
+    try { setEditing(await api<Txn>(`/transactions/${id}`)); } catch (e) { notify(errMsg(e, "Couldn’t open that transaction. Try again.")); }
+  }
   const [month, setMonth] = useState(params.get("month") ?? todayStr().slice(0, 7));
   const { data, error, loading } = useApi<Summary>(`/reports/monthly-summary?month=${month}`);
   return (
@@ -69,7 +75,7 @@ function SummaryView() {
                     return (
                       <li key={c.name}>
                         <div className="mb-1 flex justify-between text-sm">
-                          <Link href={`/transactions?kind=expense&from=${data.month}-01&to=${monthEnd(`${data.month}-01`)}${c.category_id ? `&category_id=${c.category_id}` : ""}`} className="-my-3 inline-block py-3 font-medium hover:underline">{c.name}</Link>
+                          <Link href={`/transactions?kind=expense&from=${data.month}-01&to=${monthEnd(`${data.month}-01`)}&category_id=${c.category_id ?? "none"}`} className="-my-3 inline-block py-3 font-medium hover:underline">{c.name}</Link>
                           <span className="tabular text-muted"><Money minor={c.total_minor} /> · {share}%</span>
                         </div>
                         <div className="h-2 overflow-hidden rounded-full bg-surface-2"><div className="h-full rounded-full bg-brand" style={{ width: `${share}%` }} /></div>
@@ -84,9 +90,11 @@ function SummaryView() {
                   <CardTitle>Biggest expenses</CardTitle>
                   <ul className="divide-y divide-border text-sm">
                     {data.largest_expenses.map((t) => (
-                      <li key={t.id} className="flex items-center justify-between gap-3 py-2.5">
+                      <li key={t.id}>
+                        <button type="button" onClick={() => open(t.id)} className="-mx-2 flex min-h-11 w-[calc(100%+1rem)] items-center justify-between gap-3 rounded-lg px-2 py-2.5 text-left hover:bg-surface-2">
                         <span className="min-w-0"><span className="block truncate font-medium">{t.payee ?? t.category_name ?? "Expense"}</span><span className="text-xs text-muted">{fmtDate(t.occurred_on)}{t.category_name && t.payee ? ` · ${t.category_name}` : ""}</span></span>
                         <Money minor={t.amount_minor} sign="expense" className="font-semibold" />
+                        </button>
                       </li>
                     ))}
                   </ul>
@@ -104,6 +112,7 @@ function SummaryView() {
           )}
         </div>
       )}
+      <TxnEditModal txn={editing} onClose={() => setEditing(null)} />
     </>
   );
 }

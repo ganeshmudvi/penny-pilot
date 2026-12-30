@@ -80,6 +80,7 @@ You can run more than one copy of `web` and `api`. Do not keep state in the memo
 | Investments | `investments.rs` |
 | Statement import | `imports.rs`, `pdfstmt.rs`, `sheets.rs` |
 | Statement balances and card bills | `balances.rs` |
+| Old payments that no transaction confirms | `unconfirmed.rs` |
 | Budgets, envelopes, goals, net worth | `budgets.rs`, `envelopes.rs`, `planning.rs` |
 | Forecast and safe-to-spend | `insights.rs` |
 | Reports and AI summaries | `analytics.rs`, `summary.rs` |
@@ -114,6 +115,7 @@ The database changes are in `api/migrations`.
 6. A payment to a credit card is a transfer. It is not an expense.
 7. A bill sets what a card owes on the date of that bill. The import sequence of the bills has no effect.
 8. When a user changes a transaction and then changes it back, all balances must go back to the initial values.
+9. A payment that the application added for a past date, and that nothing confirms, does not change the balance. See section 7.6.
 
 ### 6.1 Home screen balance
 
@@ -186,6 +188,28 @@ A change has a scope:
 The API can move or remove a payment that the application added.
 It must not move or remove a payment that the user or a statement added.
 
+### 7.6 Old payments that nothing confirms
+
+Example: a user has the bank transactions of the last six months. The user adds an SIP that started last year.
+The opening balance is the money in the bank before the first transaction. Thus the instalments of last year are not in it.
+The API must not subtract them again.
+
+For each past date of a rule, the API does these steps:
+
+1. It looks for a transaction with the same amount, a maximum of three days from the date. If there is one, the API connects it to the rule.
+2. If there is none, the API adds the payment. The payment counts as invested or spent.
+3. The payment does not change the balance (`uncounted`) when one of these conditions is true:
+   - The date is before the history of the account. The history starts on the date of the first transaction, or on the day that the user added the account, if that is earlier.
+   - A statement of the account includes the date, but does not show the payment.
+4. Other payments change the balance.
+
+The rest of the rules:
+
+- When the user imports a statement that shows the payment, the payment changes the balance. If the user undoes the import, it stops.
+- The user can include a payment or leave it out: one payment in its dialog, or many with "Balance" on the Transactions screen.
+- Each investment plan shows the number of its instalments without a transaction.
+- Older versions subtracted these payments. The home and Accounts screens show the affected accounts, and the user can correct the balance. The application does not correct it without a question, because the user possibly changed the opening balance to repair it.
+
 ## 8. Statement import
 
 1. The user selects an account and a file (CSV, Excel, text or PDF).
@@ -209,6 +233,35 @@ To add a category, do these steps:
 3. If banks use a clear word for it, add the word to `KEYWORDS` in `imports.rs`.
 
 The migration must not bring back a main category that the user deleted.
+
+### 9.1 Transactions without a category
+
+Income and expenses can be without a category. Transfers, card bill payments and split transactions do not need one.
+The rule is in `NO_CATEGORY` (`txns.rs`). It uses the same view as the home chart, so the numbers agree.
+
+The user can find these transactions in these places:
+
+- The "No category" filter on the Transactions screen, and the message with their number.
+- The "Uncategorized" part of the home chart and of the month in review.
+- The "Choose categories" button after an import.
+
+In this list, the user can select many transactions and give them one category.
+Income and expenses use different categories, so the user must do them separately.
+
+### 9.2 The Transactions screen
+
+`push_filter` (`txns.rs`) makes the filter for the list, the totals and the CSV export. Thus the three always show the same transactions.
+If you add a filter, add it there.
+
+- **Totals.** The totals include all transactions that match, not only the transactions on the screen. If the user selects an account, they are in the currency of that account. If not, they are in the base currency, as in the reports. The amount filter uses the same rule.
+- **Split transactions.** With a category filter, only the parts in that category are in the total.
+- **Sort.** By date or by amount. For amounts in different currencies, the application compares their value in the base currency.
+- **Export.** The Export button writes the transactions that match the filter, with one row for each transfer. The export in Settings has two rows for each transfer, one for each account.
+- **Group changes.** The user can select many transactions, then change the category, add or remove a tag, move them to a different account, or delete them. Each change applies to all of them or to none. The user can undo it.
+
+A number on a different screen must open the transactions that make that number. Use `txnsHref` (`format.ts`) for the link.
+These screens have such links: home, month in review, insights, accounts, budgets, envelopes, upcoming, subscriptions and investments.
+Reports add the subcategories to the main category. The category filter does the same.
 
 ## 10. How to change the application safely
 

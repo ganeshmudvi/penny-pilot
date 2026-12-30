@@ -84,8 +84,9 @@ make() {
   read -r -t 60 snapshot <&"$out"
   pg_dump -Fc --no-owner --no-privileges --snapshot="$snapshot" -f "$file"
   { echo "$COUNTS;"; echo '\echo done'; } >&"$in"
-  local line; : >"$WORK/before"
-  while read -r -t 600 line <&"$out" && [[ $line != done ]]; do echo "$line" >>"$WORK/before"; done
+  # Written in one go: a folder shared from a Mac can lose a line when each is added by itself.
+  local line
+  while read -r -t 600 line <&"$out" && [[ $line != done ]]; do echo "$line"; done >"$WORK/before"
   echo '\q' >&"$in"; wait "$pid"
   [[ -s $WORK/before ]] || { echo "the database has no tables, or stopped answering" >&2; return 1; }
 

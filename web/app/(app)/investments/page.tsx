@@ -1,14 +1,27 @@
 "use client";
+import Link from "next/link";
 import { useState } from "react";
 import { api, errMsg, type Account, type InvestmentPlan, type InvestmentsResp } from "@/lib/api";
 import { useApi } from "@/lib/hooks";
-import { fmtDate } from "@/lib/format";
+import { fmtDate, txnsHref } from "@/lib/format";
 import { useSession } from "@/components/session";
-import { Button, Card, ConfirmModal, Empty, ErrorNote, Modal, Money, PageHeader, Figure } from "@/components/ui";
+import { Button, Card, ConfirmModal, Empty, ErrorNote, Modal, Money, PageHeader, rowLinkCls, Figure } from "@/components/ui";
 import { EditPlanForm, KIND_LABEL, NewPlanForm } from "@/components/investment-forms";
 import { StatsSkeleton } from "@/components/skeletons";
 
 const EVERY: Record<string, string> = { monthly: "every month", weekly: "every week", yearly: "every year" };
+
+/** The instalments without a transaction, and what that means for the bank. */
+function NotFound({ p }: { p: InvestmentPlan }) {
+  if (p.not_found_count === 0 || !p.rule_id) return null;
+  const one = p.not_found_count === 1;
+  return (
+    <Link href={txnsHref({ rule_id: p.rule_id, uncounted: "true" })} className="flex min-h-11 basis-full items-center justify-between gap-3 rounded-xl border border-border px-3 py-2 text-xs text-muted hover:bg-surface-2">
+      <span className="min-w-0">{one ? (p.kind === "fd" ? "The deposit is" : "1 instalment is") : `${p.not_found_count} instalments are`} not in your transactions (<Money minor={p.not_found_minor} currency={p.currency} />). {one ? "It counts" : "They count"} as put in, but {one ? "doesn’t" : "don’t"} change the balance of {p.from_account_name ?? "the bank"}.</span>
+      <span className="shrink-0 font-medium text-brand">Show</span>
+    </Link>
+  );
+}
 
 export default function InvestmentsPage() {
   const { bump, notify, profile } = useSession();
@@ -57,16 +70,18 @@ export default function InvestmentsPage() {
                         {p.instalment_minor != null && p.status === "active" && p.kind !== "fd" && <><Money minor={p.instalment_minor} currency={p.currency} /> {p.frequency ? ((p.interval_n ?? 1) > 1 ? `every ${p.interval_n} ${p.frequency.replace("ly", "s")}` : EVERY[p.frequency]) : ""}{p.from_account_name ? ` from ${p.from_account_name}` : ""}</>}
                         {p.next_instalment_on && <> · next {fmtDate(p.next_instalment_on, { month: "short", day: "numeric", year: "numeric" })}</>}
                         {p.maturity_on && <>{p.status === "active" || p.next_instalment_on ? " · " : ""}matures {fmtDate(p.maturity_on, { month: "short", day: "numeric", year: "numeric" })}</>}
-                        {p.kind === "fd" && p.status === "ended" && p.from_account_name && <>from {p.from_account_name}</>}
+                        {p.kind === "fd" && p.status === "ended" && p.from_account_name && <>{p.maturity_on ? " · " : ""}from {p.from_account_name}</>}
                       </p>
                     </div>
                     <div className="text-right">
                       <Money minor={p.invested_minor} currency={p.currency} className="font-semibold" />
                       <p className="text-xs text-muted">put in</p>
                     </div>
+                    <Link href={txnsHref({ account_id: p.account_id })} aria-label={`Payments into ${p.name}`} className={rowLinkCls}>Payments</Link>
                     <Button variant="soft" onClick={() => setEditing(p)}>Edit</Button>
                     {p.status === "active" && <Button variant="ghost" onClick={() => setStopping(p)}>Stop</Button>}
                     {p.status === "ended" && p.kind !== "fd" && p.rule_id && <Button variant="ghost" onClick={() => resume(p)}>Start again</Button>}
+                    <NotFound p={p} />
                   </li>
                 ))}
               </ul>
@@ -80,9 +95,11 @@ export default function InvestmentsPage() {
                   <li key={p.id} className="flex flex-wrap items-center gap-x-3 gap-y-1 py-2 text-muted">
                     <div className="flex min-w-0 grow basis-full justify-between gap-3 sm:basis-0"><span className="truncate">{p.name}</span><span className="shrink-0"><Money minor={p.invested_minor} currency={p.currency} /> put in</span></div>
                     <div className="-ml-4 flex gap-1 sm:ml-0">
+                      <Link href={txnsHref({ account_id: p.account_id })} aria-label={`Payments into ${p.name}`} className={rowLinkCls}>Payments</Link>
                       <Button variant="ghost" onClick={() => setEditing(p)} aria-label={`Edit ${p.name}`}>Edit</Button>
                       <Button variant="ghost" onClick={() => resume(p)} aria-label={`Start ${p.name} again`}>Start again</Button>
                     </div>
+                    <NotFound p={p} />
                   </li>
                 ))}
               </ul>

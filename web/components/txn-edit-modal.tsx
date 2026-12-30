@@ -35,6 +35,32 @@ function Belongs({ txn, onMake, onLeave }: { txn: Txn; onMake: () => void; onLea
   );
 }
 
+/** Why the balance leaves this one out, and the way to include it. */
+function LeftOut({ txn, onCounted }: { txn: Txn; onCounted: () => void }) {
+  const { bump, notify } = useSession();
+  const [busy, setBusy] = useState(false);
+  const count = (on: boolean) => api("/transactions/count", { method: "POST", body: { ids: [txn.id], count: on } });
+  async function include() {
+    setBusy(true);
+    try {
+      await count(true);
+      onCounted();
+      bump();
+      notify(`The balance of ${txn.account_name} now includes it.`, { label: "Undo", run: () => { count(false).then(bump).catch((e) => notify(errMsg(e, "That couldn’t be undone. Try again."))); } });
+    } catch (e) {
+      notify(errMsg(e, "The balance wasn’t changed. Try again."));
+      setBusy(false);
+    }
+  }
+  return (
+    <div className="mb-4 rounded-xl border border-warn/40 px-3 py-3 text-sm">
+      <p className="font-medium">Not in the balance of {txn.account_name}</p>
+      <p className="mt-1 text-muted">The app added this payment for a past date and found no transaction for it. When you import the statement that shows it, the app includes it. If it changed the balance you see here, include it now.</p>
+      <Button variant="soft" className="mt-2" disabled={busy} onClick={include}>{busy ? "Saving…" : "Include it in the balance"}</Button>
+    </div>
+  );
+}
+
 /**
  * The dialog for changing or deleting a transaction, wherever it was opened from. `onGone` is called with true as soon as
  * it is deleted, and with false if it comes back (the server refused, or the user undid it).
@@ -82,6 +108,7 @@ export function TxnEditModal({ txn, onClose, onGone }: { txn: Txn | null; onClos
           {/* Kept while the other form is open, so nothing typed here is lost. */}
           <div hidden={repeating}>
           {!offering && <Belongs txn={txn} onMake={() => setRepeating(true)} onLeave={close} />}
+          {!offering && txn.uncounted && <LeftOut txn={txn} onCounted={close} />}
           <TxnForm initial={txn} onSaved={() => { close(); bump(); }} onOffer={setOffering} />
           {!offering && <div className="mt-3 border-t border-border pt-3">
             {confirming ? (

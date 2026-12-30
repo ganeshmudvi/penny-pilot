@@ -209,6 +209,7 @@ pub(crate) async fn post_occurrence(
     .bind(txn_id)
     .execute(&mut *conn)
     .await?;
+    crate::unconfirmed::judge(conn, txn_id).await?;
     Ok(txn_id)
 }
 

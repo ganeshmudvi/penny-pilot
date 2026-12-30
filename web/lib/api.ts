@@ -187,7 +187,13 @@ export interface Txn {
   card_credit: "refund" | "payment" | null;
   /** For a transfer: the account and category of the half that is an entry of its own, which it goes back to. */
   own_account_id: string | null; own_category_id: string | null;
+  /** The app added it for a past date and nothing confirms it, so the account’s balance leaves it out. */
+  uncounted: boolean;
 }
+/** An account whose balance includes old payments that nothing confirms. */
+export interface UnconfirmedPayments { account_id: string; name: string; currency: string; count: number; effect_minor: number; balance_minor: number; balance_without_minor: number }
+/** What a filtered list adds up to, in the currency of the account it is limited to, otherwise the base currency. Card refunds are taken off spending. */
+export interface TxnTotals { count: number; currency: string; income_minor: number; expense_minor: number; moved_in_minor: number; moved_out_minor: number; unconverted: number }
 export interface TxnList { items: Txn[]; next_cursor: string | null }
 export interface Budget {
   id: string; category_id: string | null; category_name: string | null; amount_minor: number; spent_minor: number;
@@ -246,6 +252,8 @@ export interface InvestmentPlan {
   currency: string; invested_minor: number; already_invested_minor: number; instalment_minor: number | null; frequency: string | null; interval_n: number | null;
   next_instalment_on: string | null; from_account_name: string | null; maturity_on: string | null;
   status: "active" | "ended" | "closed"; monthly_equivalent_minor: number;
+  /** Instalments that nothing confirms: put in, but not taken off the paying account’s balance. */
+  not_found_count: number; not_found_minor: number;
 }
 export interface InvestmentsResp { items: InvestmentPlan[]; invested_total_minor: number; monthly_total_minor: number }
 export interface Suggestion {
@@ -363,6 +371,8 @@ export interface Tracking {
 }
 export interface Envelope {
   id: string; name: string; category_id: string | null; category_name: string | null; archived: boolean;
+  /** Spending counts from this day on. */
+  since: string;
   allocated_minor: number; spent_minor: number; remaining_minor: number;
 }
 export interface EnvelopeOverview {

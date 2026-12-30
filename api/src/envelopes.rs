@@ -26,6 +26,8 @@ struct Envelope {
     category_id: Option<Uuid>,
     category_name: Option<String>,
     archived: bool,
+    /// Spending counts from this day on.
+    since: chrono::NaiveDate,
     /// Net money moved in (base currency).
     allocated_minor: i64,
     /// Spending in the linked category since the envelope was created (base currency).
@@ -46,7 +48,7 @@ struct Overview {
 async fn fetch(s: &AppState, uid: Uuid, id: Option<Uuid>) -> AppResult<Vec<Envelope>> {
     Ok(sqlx::query_as(
         "SELECT * FROM (
-           SELECT e.id, e.name, e.category_id, c.name AS category_name, e.archived,
+           SELECT e.id, e.name, e.category_id, c.name AS category_name, e.archived, e.created_at::date AS since,
              COALESCE((SELECT SUM(m.amount_minor) FROM envelope_moves m WHERE m.envelope_id = e.id), 0)::bigint AS allocated_minor,
              COALESCE((SELECT SUM(convert_minor(t.amount_minor, t.currency, u.base_currency)) FROM txn_cat t
                 WHERE e.category_id IS NOT NULL AND t.user_id = e.user_id AND t.kind = 'expense' AND t.deleted_at IS NULL

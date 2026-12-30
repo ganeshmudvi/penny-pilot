@@ -76,7 +76,7 @@ export function NewPlanForm({ accounts, onSaved }: { accounts: Account[]; onSave
       {!fd && (
         <RepeatFields frequency={frequency} interval={interval} onChange={(p) => { if (p.frequency) setFrequency(p.frequency); if (p.interval !== undefined) setIntervalN(p.interval); }} />
       )}
-      <Field label={fd ? "Deposit date" : "First instalment"} hint={fd ? undefined : "A date in the past is fine. Instalments already due are added now, and ones you imported from a statement are matched, not doubled."}>
+      <Field label={fd ? "Deposit date" : "First instalment"} hint={fd ? "A date in the past is fine. If the deposit is not in your transactions, it does not change your bank balance." : "A date in the past is fine. Instalments in your transactions are matched. Older ones count as put in, but do not change your bank balance."}>
         <DateField value={startOn} onChange={setStartOn} />
       </Field>
       {!fd && <Field label="Last instalment (optional)" hint="For an RD with a fixed term. Leave empty for a SIP that keeps going."><DateField value={endOn} onChange={setEndOn} /></Field>}

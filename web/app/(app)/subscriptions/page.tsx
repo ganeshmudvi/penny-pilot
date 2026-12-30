@@ -1,10 +1,11 @@
 "use client";
+import Link from "next/link";
 import { useState } from "react";
 import { api, errMsg, type Subscription, type SubsResp } from "@/lib/api";
 import { useAllLoaded, useApi } from "@/lib/hooks";
-import { fmtDate, httpUrl, todayStr } from "@/lib/format";
+import { fmtDate, httpUrl, todayStr, txnsHref } from "@/lib/format";
 import { useSession } from "@/components/session";
-import { Button, Card, ConfirmModal, Empty, ErrorNote, Modal, Money, PageHeader, Select, Figure } from "@/components/ui";
+import { Button, Card, ConfirmModal, Empty, ErrorNote, Modal, Money, PageHeader, rowLinkCls, Select, Figure } from "@/components/ui";
 import { RuleForm } from "@/components/rule-form";
 import { SubscriptionEditForm } from "@/components/subscription-edit-form";
 import { FindSubscriptions, SubscriptionSuggestions, useSuggestions } from "@/components/subscription-suggestions";
@@ -94,6 +95,7 @@ export default function SubscriptionsPage() {
                         <Money minor={s.amount_minor} currency={s.currency} className="font-semibold" />
                         {s.billing_cycle !== "monthly" && <p className="text-xs text-muted"><Money minor={s.monthly_equivalent_minor} currency={s.currency} />/mo</p>}
                       </div>
+                      {s.payments > 0 && <Link href={txnsHref({ rule_id: s.rule_id })} aria-label={`Payments of ${s.service_name}`} className={rowLinkCls}>Payments</Link>}
                       <Button variant="soft" onClick={() => setEditing(s)}>Edit</Button>
                       <Button variant="ghost" onClick={() => setCancelling({ id: s.id, name: s.service_name })}>Cancel</Button>
                     </li>
@@ -122,6 +124,7 @@ export default function SubscriptionsPage() {
                       </div>
                     </div>
                     <div className="-ml-4 flex gap-1 sm:ml-0">
+                      {s.payments > 0 && <Link href={txnsHref({ rule_id: s.rule_id })} aria-label={`Payments of ${s.service_name}`} className={rowLinkCls}>Payments</Link>}
                       <Button variant="ghost" onClick={() => setEditing(s)} aria-label={`Edit ${s.service_name}`}>Edit</Button>
                       <Button variant="ghost" onClick={() => resume(s)} aria-label={`Start ${s.service_name} again`}>Start again</Button>
                       <Button variant="ghost" onClick={() => setRemoving(s)} aria-label={`Remove ${s.service_name}`}>Remove</Button>

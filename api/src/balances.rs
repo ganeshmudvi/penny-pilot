@@ -8,7 +8,7 @@ use serde::Serialize;
 use sqlx::PgConnection;
 use uuid::Uuid;
 
-use crate::{accounts::SIGNED_AMOUNT, error::AppResult};
+use crate::{accounts::SIGNED_AMOUNT, error::AppResult, unconfirmed::ROW_ADDS};
 
 /// Balances as plain decimals ("231552.78", "-40.00").
 #[derive(Default, Clone, Debug, PartialEq)]
@@ -485,12 +485,11 @@ pub async fn bill_check(conn: &mut PgConnection, batch: Uuid) -> AppResult<Optio
     let Some((account, opening, closing, before, on)) = row else {
         return Ok(None);
     };
+    let adding_sql: &str = &format!("SELECT COALESCE(sum(r.amount_minor), 0)::bigint FROM import_rows r WHERE r.batch_id = $1 AND {ROW_ADDS} AND r.occurred_on <= $2");
     let adding = |day: NaiveDate| {
-        sqlx::query_scalar::<_, i64>(
-            "SELECT COALESCE(sum(amount_minor), 0)::bigint FROM import_rows WHERE batch_id = $1 AND NOT skip AND occurred_on <= $2",
-        )
-        .bind(batch)
-        .bind(day)
+        sqlx::query_scalar::<_, i64>(adding_sql)
+            .bind(batch)
+            .bind(day)
     };
     let later = known(conn, account).await?.filter(|(day, _)| *day > on);
     let opening = match later {
@@ -611,14 +610,14 @@ pub async fn check(conn: &mut PgConnection, batch: Uuid) -> AppResult<Option<Che
         i64,
         i64,
     );
-    let row: Option<(Uuid, Row)> = sqlx::query_as::<_, (Uuid, i64, Option<i64>, Option<i64>, Option<NaiveDate>, Option<NaiveDate>, i64, i64)>(
+    let row: Option<(Uuid, Row)> = sqlx::query_as::<_, (Uuid, i64, Option<i64>, Option<i64>, Option<NaiveDate>, Option<NaiveDate>, i64, i64)>(&format!(
         "SELECT a.id, a.opening_balance_minor, b.statement_opening_minor, b.statement_closing_minor,
                 min(r.occurred_on), max(r.occurred_on), COALESCE(sum(r.amount_minor), 0)::bigint,
-                COALESCE(sum(r.amount_minor) FILTER (WHERE NOT r.skip), 0)::bigint
+                COALESCE(sum(r.amount_minor) FILTER (WHERE {ROW_ADDS}), 0)::bigint
          FROM import_batches b JOIN accounts a ON a.id = b.account_id JOIN import_rows r ON r.batch_id = b.id
          WHERE b.id = $1 AND b.status = 'staged' AND a.type NOT IN ('credit_card', 'investment')
          GROUP BY a.id, b.id",
-    )
+    ))
     .bind(batch)
     .fetch_optional(&mut *conn)
     .await?
@@ -628,7 +627,7 @@ pub async fn check(conn: &mut PgConnection, batch: Uuid) -> AppResult<Option<Che
         return Ok(None);
     };
     let (first, sum_all, sum_to_end): (Option<NaiveDate>, i64, i64) = sqlx::query_as(&format!(
-        "SELECT min(t.occurred_on), COALESCE(sum({SIGNED_AMOUNT}), 0)::bigint,
+        "SELECT min(t.occurred_on) FILTER (WHERE t.uncounted IS NOT TRUE), COALESCE(sum({SIGNED_AMOUNT}), 0)::bigint,
                 COALESCE(sum({SIGNED_AMOUNT}) FILTER (WHERE t.occurred_on <= $2), 0)::bigint
          FROM transactions t WHERE t.account_id = $1 AND t.deleted_at IS NULL",
     ))
@@ -636,9 +635,9 @@ pub async fn check(conn: &mut PgConnection, batch: Uuid) -> AppResult<Option<Che
     .bind(to)
     .fetch_one(&mut *conn)
     .await?;
-    let kept_before: i64 = sqlx::query_scalar(
-        "SELECT COALESCE(sum(amount_minor), 0)::bigint FROM import_rows WHERE batch_id = $1 AND NOT skip AND occurred_on < $2",
-    )
+    let kept_before: i64 = sqlx::query_scalar(&format!(
+        "SELECT COALESCE(sum(r.amount_minor), 0)::bigint FROM import_rows r WHERE r.batch_id = $1 AND {ROW_ADDS} AND r.occurred_on < $2",
+    ))
     .bind(batch)
     .bind(first)
     .fetch_one(&mut *conn)
@@ -705,7 +704,7 @@ pub async fn others(conn: &mut PgConnection, batch: Uuid) -> AppResult<Vec<Other
                 (a.opening_balance_minor + h.total + sum(m.delta))::bigint AS balance_with_minor
          FROM moved m JOIN accounts a ON a.id = m.account_id
          CROSS JOIN LATERAL (
-            SELECT min(t.occurred_on) AS first_on, COALESCE(sum({SIGNED_AMOUNT}), 0)::bigint AS total
+            SELECT min(t.occurred_on) FILTER (WHERE t.uncounted IS NOT TRUE) AS first_on, COALESCE(sum({SIGNED_AMOUNT}), 0)::bigint AS total
             FROM transactions t WHERE t.account_id = a.id AND t.deleted_at IS NULL) h
          WHERE a.opening_balance_minor <> 0 AND (h.first_on IS NULL OR m.occurred_on < h.first_on)
          GROUP BY a.id, h.first_on, h.total HAVING sum(m.delta) <> 0

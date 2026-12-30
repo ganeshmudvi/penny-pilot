@@ -602,13 +602,13 @@ async fn compare(
     let (pf, pt) = month_range(prev_first);
 
     let rows = sqlx::query_as::<_, CompareRow>(
-        "SELECT t.category_id, COALESCE(c.name, 'Uncategorized') AS category,
+        "SELECT COALESCE(p.id, c.id) AS category_id, COALESCE(p.name, c.name, 'Uncategorized') AS category,
                 COALESCE(SUM(convert_minor(t.amount_minor, t.currency, $2)) FILTER (WHERE t.occurred_on BETWEEN $3 AND $4), 0)::bigint AS current_minor,
                 COALESCE(SUM(convert_minor(t.amount_minor, t.currency, $2)) FILTER (WHERE t.occurred_on BETWEEN $5 AND $6), 0)::bigint AS previous_minor
-         FROM txn_cat t LEFT JOIN categories c ON c.id = t.category_id
+         FROM txn_cat t LEFT JOIN categories c ON c.id = t.category_id LEFT JOIN categories p ON p.id = c.parent_id
          WHERE t.user_id = $1 AND t.deleted_at IS NULL AND t.kind = 'expense'
            AND ((t.occurred_on BETWEEN $3 AND $4) OR (t.occurred_on BETWEEN $5 AND $6))
-         GROUP BY t.category_id, c.name
+         GROUP BY 1, 2
          ORDER BY 3 DESC",
     )
     .bind(user.id)

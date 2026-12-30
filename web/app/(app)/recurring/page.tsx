@@ -1,11 +1,12 @@
 "use client";
+import Link from "next/link";
 import { useState } from "react";
 import { api, errMsg, type Pending, type Rule, type UpcomingItem } from "@/lib/api";
 import { useAllLoaded, useApi } from "@/lib/hooks";
-import { fmtDate, minorToInput, parseAmount } from "@/lib/format";
+import { fmtDate, minorToInput, parseAmount, txnsHref } from "@/lib/format";
 import { checkForm } from "@/lib/validate";
 import { useSession } from "@/components/session";
-import { AmountInput, Button, Card, CardTitle, ConfirmModal, Empty, ErrorNote, Modal, Money, PageHeader, Segmented, cx } from "@/components/ui";
+import { AmountInput, Button, Card, CardTitle, ConfirmModal, Empty, ErrorNote, Modal, Money, PageHeader, rowLinkCls, Segmented, cx } from "@/components/ui";
 import { SubscriptionSuggestions, useSuggestions } from "@/components/subscription-suggestions";
 import { RuleForm } from "@/components/rule-form";
 import { RuleEditForm } from "@/components/rule-edit-form";
@@ -143,6 +144,7 @@ export default function RecurringPage() {
                 </div>
                 <Money minor={r.amount_minor} currency={r.currency} sign={r.kind} className="font-semibold" />
                 <div className="flex flex-wrap gap-1">
+                  {r.last_paid_on && <Link href={txnsHref({ rule_id: r.id })} aria-label={`Payments of ${r.service_name ?? r.payee ?? r.category_name ?? "this item"}`} className={rowLinkCls}>Payments</Link>}
                   <Button variant="ghost" onClick={() => setEditingRule(r)}>Edit</Button>
                   {r.status === "active" && <Button variant="ghost" onClick={() => setStatus(r, "paused")}>Pause</Button>}
                   {r.status === "paused" && <Button variant="soft" onClick={() => setStatus(r, "active")}>Resume</Button>}

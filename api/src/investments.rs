@@ -46,6 +46,9 @@ struct PlanOut {
     /// active | ended (no more instalments are due) | closed (stopped by the user)
     status: String,
     monthly_equivalent_minor: i64,
+    /// Instalments that nothing confirms, and what they add up to: put in, but not taken off the paying account's balance.
+    not_found_count: i64,
+    not_found_minor: i64,
 }
 
 #[derive(Serialize)]
@@ -68,11 +71,14 @@ fn select() -> String {
         CASE WHEN p.closed_at IS NOT NULL OR r.id IS NULL OR r.status <> 'active' OR p.kind = 'fd' THEN 0
              ELSE ROUND(r.amount_minor::float8 * CASE r.frequency
                 WHEN 'daily' THEN 30.4375 / r.interval_n WHEN 'weekly' THEN 4.348125 / r.interval_n
-                WHEN 'monthly' THEN 1.0 / r.interval_n ELSE 1.0 / (12.0 * r.interval_n) END)::bigint END AS monthly_equivalent_minor
+                WHEN 'monthly' THEN 1.0 / r.interval_n ELSE 1.0 / (12.0 * r.interval_n) END)::bigint END AS monthly_equivalent_minor,
+        nf.n AS not_found_count, nf.total AS not_found_minor
      FROM investment_plans p
      JOIN accounts a ON a.id = p.account_id
      LEFT JOIN recurring_rules r ON r.id = p.rule_id
-     LEFT JOIN accounts fa ON fa.id = r.account_id")
+     LEFT JOIN accounts fa ON fa.id = r.account_id
+     CROSS JOIN LATERAL (SELECT count(*) AS n, COALESCE(sum(u.amount_minor), 0)::bigint AS total FROM transactions u
+         WHERE u.recurring_rule_id = r.id AND u.uncounted AND u.deleted_at IS NULL AND u.transfer_dir = 'out') nf")
 }
 
 async fn list(State(state): State<AppState>, user: AuthUser) -> AppResult<Json<PlansResp>> {

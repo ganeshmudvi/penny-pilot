@@ -135,7 +135,7 @@ export function RuleForm({ subscription, onSaved }: { subscription?: boolean; on
         <Field label="Every" hint={`${frequency === "daily" ? "days" : frequency === "weekly" ? "weeks" : frequency === "monthly" ? "months (3 = quarterly)" : "years"}`}>
           <Input type="number" min={1} max={365} data-range="Repeat every 1 to 365 units. For example, every 2 weeks or every 3 months." data-mismatch="Enter a whole number for how often this repeats." value={interval} onChange={(e) => setIntervalN(e.target.value)} />
         </Field>
-        <Field label="First date"><DateField required data-missing="Choose when the first payment is due." value={startOn} onChange={setStartOn} /></Field>
+        <Field label="First date" hint={startOn && startOn < todayStr() ? "Payments older than the first transaction of the account do not change its balance." : undefined}><DateField required data-missing="Choose when the first payment is due." value={startOn} onChange={setStartOn} /></Field>
       </div>
       {frequency === "monthly" && (
         <label className="flex items-center gap-2 text-sm">

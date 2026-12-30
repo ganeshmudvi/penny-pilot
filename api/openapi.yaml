@@ -245,13 +245,18 @@ paths:
       parameters:
         - { name: q, in: query, schema: { type: string } }
         - { name: account_id, in: query, schema: { type: string, format: uuid } }
-        - { name: category_id, in: query, schema: { type: string, format: uuid } }
+        - { name: category_id, in: query, schema: { type: string }, description: 'Category ids with commas between them, each with its sub-categories. none stands for income and expenses without a category' }
         - { name: kind, in: query, schema: { type: string, enum: [income, expense, transfer] } }
         - { name: from, in: query, schema: { type: string, format: date } }
         - { name: to, in: query, schema: { type: string, format: date } }
         - { name: tag, in: query, schema: { type: string }, description: Only transactions carrying this tag }
+        - { name: rule_id, in: query, schema: { type: string, format: uuid }, description: Only payments of this repeating item }
+        - { name: uncounted, in: query, schema: { type: boolean }, description: 'true for only the entries that their account balance leaves out, false for only the ones it includes' }
         - { name: min_amount, in: query, schema: { type: integer, format: int64 }, description: Smallest amount, in minor units }
         - { name: max_amount, in: query, schema: { type: integer, format: int64 }, description: Largest amount, in minor units }
+        - { name: amount_from, in: query, schema: { type: string, example: '649.50' }, description: 'Smallest amount as people write it: in the currency of account_id when given, otherwise by worth in the base currency' }
+        - { name: amount_to, in: query, schema: { type: string, example: '1000' }, description: Largest amount as people write it }
+        - { name: sort, in: query, schema: { type: string, enum: [newest, oldest, largest, smallest], default: newest }, description: Amounts in several currencies are compared by their worth in the base currency }
         - { name: limit, in: query, schema: { type: integer } }
         - { name: cursor, in: query, schema: { type: string } }
       responses:
@@ -266,6 +271,13 @@ paths:
         '200': { description: Created }
         '400': { $ref: '#/components/responses/Error' }
   /transactions/{id}:
+    get:
+      tags: [Transactions]
+      summary: One transaction
+      parameters: [{ $ref: '#/components/parameters/Id' }]
+      responses:
+        '200': { description: The transaction }
+        '404': { $ref: '#/components/responses/Error' }
     put:
       tags: [Transactions]
       summary: Replace a transaction (previous version is kept in its history). A transfer turned into income or spending keeps the half that is an entry of its own (own_account_id); the other half goes, or stays as a separate entry if it is on its own account's statement
@@ -303,6 +315,95 @@ paths:
       requestBody: { required: true, content: { application/json: { schema: { type: object, required: [balance_minor], properties: { balance_minor: { type: integer, format: int64 }, as_of: { type: string, format: date, description: 'Defaults to today' } } } } } }
       responses:
         '200': { description: The updated account }
+  /accounts/unconfirmed:
+    get:
+      tags: [Accounts]
+      summary: Accounts whose balance includes payments the app added for past dates that nothing confirms (from before the first transaction, or missing from a statement that covers the day)
+      responses:
+        '200': { description: 'Per account: account_id, name, currency, count, effect_minor (what they do to the balance), balance_minor and balance_without_minor' }
+  /accounts/{id}/unconfirmed:
+    post:
+      tags: [Accounts]
+      summary: 'Answer for all of those payments on one account: count=false leaves them out of the balance, count=true keeps them in it and stops listing them'
+      parameters: [{ $ref: '#/components/parameters/Id' }]
+      requestBody: { required: true, content: { application/json: { schema: { type: object, required: [count], properties: { count: { type: boolean } } } } } }
+      responses:
+        '200': { description: 'changed (the ids now left out). Send them to /transactions/count with count=true to undo' }
+        '404': { $ref: '#/components/responses/Error' }
+  /transactions/count:
+    post:
+      tags: [Transactions]
+      summary: 'Include entries in their account balance (count=true) or leave them out. Entries on an imported statement or in an investment account always count'
+      requestBody: { required: true, content: { application/json: { schema: { type: object, required: [ids, count], properties: { ids: { type: array, items: { type: string, format: uuid }, minItems: 1, maxItems: 1000 }, count: { type: boolean } } } } } }
+      responses:
+        '200': { description: 'changed (the ids it made a difference to)' }
+        '400': { $ref: '#/components/responses/Error' }
+  /transactions/totals:
+    get:
+      tags: [Transactions]
+      summary: How many entries match the filters of the list, and what they add up to. In the currency of the account or repeating item the filter names, otherwise in the base currency. Card refunds are taken off expense_minor, and a category filter counts only its own parts of a split
+      parameters:
+        - { name: q, in: query, schema: { type: string } }
+        - { name: account_id, in: query, schema: { type: string, format: uuid } }
+        - { name: category_id, in: query, schema: { type: string }, description: 'Category ids with commas between them, each with its sub-categories. none stands for income and expenses without a category' }
+        - { name: kind, in: query, schema: { type: string, enum: [income, expense, transfer] } }
+        - { name: from, in: query, schema: { type: string, format: date } }
+        - { name: to, in: query, schema: { type: string, format: date } }
+        - { name: tag, in: query, schema: { type: string }, description: Only transactions carrying this tag }
+        - { name: rule_id, in: query, schema: { type: string, format: uuid }, description: Only payments of this repeating item }
+        - { name: uncounted, in: query, schema: { type: boolean }, description: 'true for only the entries that their account balance leaves out, false for only the ones it includes' }
+        - { name: min_amount, in: query, schema: { type: integer, format: int64 }, description: Smallest amount, in minor units }
+        - { name: max_amount, in: query, schema: { type: integer, format: int64 }, description: Largest amount, in minor units }
+        - { name: amount_from, in: query, schema: { type: string, example: '649.50' }, description: 'Smallest amount as people write it: in the currency of account_id when given, otherwise by worth in the base currency' }
+        - { name: amount_to, in: query, schema: { type: string, example: '1000' }, description: Largest amount as people write it }
+      responses:
+        '200': { description: 'count, currency, income_minor, expense_minor, moved_in_minor, moved_out_minor, and unconverted (left out, as no exchange rate is stored)' }
+  /transactions/delete:
+    post:
+      tags: [Transactions]
+      summary: 'Delete several entries, all of them or none'
+      requestBody: { required: true, content: { application/json: { schema: { type: object, required: [ids], properties: { ids: { type: array, items: { type: string, format: uuid }, minItems: 1, maxItems: 1000 } } } } } }
+      responses:
+        '200': { description: 'deleted, kept (transfers whose other half stays on its own statement), and undo (the ids to send to restore)' }
+        '400': { $ref: '#/components/responses/Error' }
+  /transactions/restore:
+    post:
+      tags: [Transactions]
+      summary: 'Take back the deletion of several entries, all of them or none'
+      requestBody: { required: true, content: { application/json: { schema: { type: object, required: [ids], properties: { ids: { type: array, items: { type: string, format: uuid }, minItems: 1, maxItems: 1000 } } } } } }
+      responses:
+        '200': { description: 'How many were restored' }
+        '400': { $ref: '#/components/responses/Error' }
+  /transactions/tag:
+    post:
+      tags: [Transactions]
+      summary: 'Put one tag on several entries, or take it off with remove=true'
+      requestBody: { required: true, content: { application/json: { schema: { type: object, required: [ids, tag], properties: { ids: { type: array, items: { type: string, format: uuid }, minItems: 1, maxItems: 1000 }, tag: { type: string, maxLength: 40 }, remove: { type: boolean, default: false } } } } } }
+      responses:
+        '200': { description: 'The tag as stored, and changed (the ids it made a difference to)' }
+        '400': { $ref: '#/components/responses/Error' }
+  /transactions/move:
+    post:
+      tags: [Transactions]
+      summary: 'Move income and expenses to another account in the same currency, all of them or none. Transfers are refused, and so is categorized income moved onto or off a credit card'
+      requestBody: { required: true, content: { application/json: { schema: { type: object, required: [ids, account_id], properties: { ids: { type: array, items: { type: string, format: uuid }, minItems: 1, maxItems: 1000 }, account_id: { type: string, format: uuid } } } } } }
+      responses:
+        '200': { description: 'updated, and from (the account each entry was on)' }
+        '400': { $ref: '#/components/responses/Error' }
+  /transactions/uncategorized:
+    get:
+      tags: [Transactions]
+      summary: How many income and expense entries have no category (transfers, card bill payments and splits are not counted)
+      responses:
+        '200': { description: The count }
+  /transactions/categorize:
+    post:
+      tags: [Transactions]
+      summary: Give one category to several entries, all of them or none. They must all take the same kind of category; transfers and splits are refused
+      requestBody: { required: true, content: { application/json: { schema: { type: object, required: [ids], properties: { ids: { type: array, items: { type: string, format: uuid }, minItems: 1, maxItems: 5000 }, category_id: { type: string, format: uuid, nullable: true, description: Null removes the category } } } } } }
+      responses:
+        '200': { description: How many entries were updated }
+        '400': { $ref: '#/components/responses/Error' }
   /transactions/{id}/similar:
     get:
       tags: [Transactions]
@@ -1185,10 +1286,22 @@ paths:
   /transactions/export.csv:
     get:
       tags: [Transactions]
-      summary: All transactions as CSV (signed amounts, formulas neutralised), optionally limited by from/to
+      summary: Transactions as CSV (signed amounts, formulas neutralised). Takes the filters of the list
       parameters:
+        - { name: as_listed, in: query, schema: { type: boolean, default: false }, description: 'One row for each transfer, as in the list. Otherwise a transfer has a row for each of its accounts' }
+        - { name: q, in: query, schema: { type: string } }
+        - { name: account_id, in: query, schema: { type: string, format: uuid } }
+        - { name: category_id, in: query, schema: { type: string }, description: 'Category ids with commas between them, each with its sub-categories. none stands for income and expenses without a category' }
+        - { name: kind, in: query, schema: { type: string, enum: [income, expense, transfer] } }
         - { name: from, in: query, schema: { type: string, format: date } }
         - { name: to, in: query, schema: { type: string, format: date } }
+        - { name: tag, in: query, schema: { type: string }, description: Only transactions carrying this tag }
+        - { name: rule_id, in: query, schema: { type: string, format: uuid }, description: Only payments of this repeating item }
+        - { name: uncounted, in: query, schema: { type: boolean }, description: 'true for only the entries that their account balance leaves out, false for only the ones it includes' }
+        - { name: min_amount, in: query, schema: { type: integer, format: int64 }, description: Smallest amount, in minor units }
+        - { name: max_amount, in: query, schema: { type: integer, format: int64 }, description: Largest amount, in minor units }
+        - { name: amount_from, in: query, schema: { type: string, example: '649.50' }, description: 'Smallest amount as people write it: in the currency of account_id when given, otherwise by worth in the base currency' }
+        - { name: amount_to, in: query, schema: { type: string, example: '1000' }, description: Largest amount as people write it }
       responses:
         '200': { description: CSV attachment }
 components:
