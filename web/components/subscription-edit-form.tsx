@@ -5,7 +5,7 @@ import { useApi, useFresh } from "@/lib/hooks";
 import { checkForm } from "@/lib/validate";
 import { DateField } from "./date-field";
 import { FormSkeleton } from "./skeletons";
-import { ScheduleFields, ScopeNote, scheduleBody, useSchedule, type Scope } from "./schedule-fields";
+import { LifeFields, ScheduleFields, ScopeNote, scheduleBody, useSchedule, type Scope } from "./schedule-fields";
 import { Button, ErrorNote, Field, Input, Segmented } from "./ui";
 
 /** Edits a subscription: its own details, and the price, account and dates of the recurring item behind it. */
@@ -30,6 +30,7 @@ function Loaded({ sub, rule, accounts, categories, onSaved }: { sub: Subscriptio
   const [notes, setNotes] = useState(sub.notes ?? "");
   const [error, setError] = useState<string | null>(null);
   const [busy, setBusy] = useState(false);
+  const running = s.v.life === "running";
   const currency = accounts.find((a) => a.id === s.v.accountId)?.currency ?? rule.currency;
 
   async function submit(e: React.FormEvent) {
@@ -57,14 +58,19 @@ function Loaded({ sub, rule, accounts, categories, onSaved }: { sub: Subscriptio
   return (
     <form onSubmit={submit} noValidate className="grid grid-cols-1 gap-4">
       <Field label="Service"><Input required data-missing="Which service is this? Add a name such as Netflix or iCloud." maxLength={120} value={name} onChange={(e) => setName(e.target.value)} /></Field>
-      <Segmented label="What to change" value={scope} onChange={setScope} options={[{ value: "future", label: "From now on" }, { value: "all", label: "Everything" }]} />
-      <ScopeNote scope={scope} />
+      <LifeFields s={s} question="Do you still pay for it?" />
+      {running && rule.status !== "ended" && (
+        <>
+          <Segmented label="What to change" value={scope} onChange={setScope} options={[{ value: "future", label: "From now on" }, { value: "all", label: "Everything" }]} />
+          <ScopeNote scope={scope} />
+        </>
+      )}
       <ScheduleFields rule={rule} s={s} scope={scope} accounts={accounts} categories={categories} currency={currency} words={{ amount: "Price per payment", next: "Next renewal" }} />
-      <Field group label="When it comes due"><Segmented label="When due" value={mode} onChange={setMode} options={[{ value: "confirm", label: "Ask me first" }, { value: "auto_post", label: "Post automatically" }]} /></Field>
+      {running && <><Field group label="When it comes due"><Segmented label="When due" value={mode} onChange={setMode} options={[{ value: "confirm", label: "Ask me first" }, { value: "auto_post", label: "Post automatically" }]} /></Field>
       <div className="grid grid-cols-1 gap-4 sm:grid-cols-2">
         <Field label="Free trial ends (optional)"><DateField value={trialEnds} onChange={setTrialEnds} /></Field>
         <Field label="Remind me (days before)"><Input type="number" min={0} max={60} data-range="Reminders can go out 0 to 60 days ahead. Use 0 for the day itself." value={remind} onChange={(e) => setRemind(e.target.value)} /></Field>
-      </div>
+      </div></>}
       <Field label="Cancellation link (optional)"><Input type="url" data-mismatch="That doesn’t look like a web address. Paste the full link, starting with https://." value={cancelUrl} onChange={(e) => setCancelUrl(e.target.value)} placeholder="https://" /></Field>
       <Field label="Notes (optional)"><Input maxLength={2000} value={notes} onChange={(e) => setNotes(e.target.value)} /></Field>
       <ErrorNote message={error} />

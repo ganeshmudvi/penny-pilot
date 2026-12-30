@@ -1,0 +1,13 @@
+---
+description: Where to find information about Penny Pilot, and the rules for work
+alwaysApply: true
+---
+
+# Penny Pilot: instructions for Cursor
+
+Obey the instructions in `AGENTS.md` in the root folder:
+
+@AGENTS.md
+
+Before you change behavior, read `docs/app-guide.md`.
+Use ASD-STE100 Simplified Technical English in documents and in messages to the user.

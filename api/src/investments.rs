@@ -138,6 +138,11 @@ struct NewPlan {
     /// With `from_past_payments`: it has stopped, so keep what was put in and schedule nothing.
     #[serde(default)]
     ended: bool,
+    /// With `from_past_payments`: the payment it was made from. Only the ones on its rhythm move, instead of every one of
+    /// this amount.
+    from_transaction: Option<Uuid>,
+    /// With `ended`: the day of the last payment. Later ones stay ordinary spending.
+    ended_on: Option<NaiveDate>,
 }
 
 fn clean_name(s: &str) -> AppResult<String> {
@@ -251,6 +256,8 @@ async fn create(
         mode: Some("auto_post".into()),
         variable: None,
         subscription: None,
+        from_transaction: None,
+        ended_on: None,
     };
     let rule_id = match insert_rule(&state, user.id, rule).await {
         Ok(id) => id,
@@ -303,12 +310,32 @@ async fn move_past(
     account_id: Uuid,
 ) -> AppResult<()> {
     let mut tx = state.db.begin().await?;
+    let only = match req.from_transaction {
+        Some(seed) => Some(
+            crate::series::members(
+                &mut tx,
+                uid,
+                seed,
+                req.frequency.as_deref().unwrap_or("monthly"),
+                req.interval_n.unwrap_or(1),
+            )
+            .await?,
+        ),
+        None => None,
+    };
+    let before = req
+        .ended_on
+        .filter(|_| req.ended)
+        .map_or(req.start_on, |e| {
+            req.start_on.min(e + chrono::Duration::days(1))
+        });
     let moved = adopt_past_transfers(
         &mut tx,
         (uid, rule_id, account_id),
         req.from_account_id,
         req.amount_minor,
-        req.start_on,
+        before,
+        only.as_deref(),
     )
     .await?;
     if moved == 0 {
@@ -361,6 +388,9 @@ struct RuleFields {
     next_run_on: Option<NaiveDate>,
     #[serde(default, deserialize_with = "double_opt")]
     end_on: Option<Option<NaiveDate>>,
+    /// See the fields of the same name on a recurring rule.
+    status: Option<String>,
+    closed_on: Option<NaiveDate>,
 }
 
 /// Changes anything about a plan, running or not.
@@ -430,6 +460,8 @@ async fn update(
             start_on: f.start_on,
             next_run_on: f.next_run_on,
             end_on: f.end_on,
+            status: f.status,
+            closed_on: f.closed_on,
             ..Default::default()
         };
         // An FD is one deposit and the others repeat, so going from one to the other was a mistake at the start.

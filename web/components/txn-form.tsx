@@ -7,6 +7,7 @@ import { useApi } from "@/lib/hooks";
 import { currencySymbol, formatMoney, minorDigits, minorToInput, parseAmount, todayStr } from "@/lib/format";
 import { checkForm } from "@/lib/validate";
 import { uuid } from "@/lib/id";
+import { RepeatForm } from "./repeat-form";
 import { useSession } from "./session";
 import { DateField } from "./date-field";
 import { AmountField, AmountRefused, Button, ErrorNote, Field, Input, Segmented, Select } from "./ui";
@@ -110,6 +111,9 @@ function Inner({ accounts, categories, initial, onSaved, onOffer }: { accounts: 
   const [receiptWarn, setReceiptWarn] = useState<string | null>(null);
   // Other uncategorized entries to the same payee: offered the same category right after saving.
   const [offer, setOffer] = useState<{ id: string; payee: string; count: number; categoryId: string } | null>(null);
+  // A new entry that repeats: once saved, it is made into a subscription or other item here.
+  const [repeats, setRepeats] = useState(false);
+  const [made, setMade] = useState<string | null>(null);
   const idemKey = useRef(uuid());
 
   const catKind = catKindFor(kind, account);
@@ -207,10 +211,10 @@ function Inner({ accounts, categories, initial, onSaved, onOffer }: { accounts: 
       let savedId = initial?.id;
       if (editing) await api(`/transactions/${initial!.id}`, { method: "PUT", body });
       else {
-        const made = await api<{ id?: string } | null>("/transactions", { method: "POST", body, headers: { "Idempotency-Key": idemKey.current } });
-        savedId = made?.id;
-        if (made?.id && files.length) {
-          try { for (const f of files) await uploadReceipt(made.id, f); }
+        const sent = await api<{ id?: string } | null>("/transactions", { method: "POST", body, headers: { "Idempotency-Key": idemKey.current } });
+        savedId = sent?.id;
+        if (sent?.id && files.length) {
+          try { for (const f of files) await uploadReceipt(sent.id, f); }
           catch (e) {
             localStorage.setItem(LS_ACCOUNT, accountId);
             setReceiptWarn(`The transaction was saved, but a receipt didn’t upload: ${e instanceof Error ? e.message : "unknown error"}. Open the transaction to add it again.`);
@@ -222,6 +226,11 @@ function Inner({ accounts, categories, initial, onSaved, onOffer }: { accounts: 
       localStorage.setItem(LS_ACCOUNT, accountId);
       if (categoryId && !parts) {
         localStorage.setItem(LS_RECENT, JSON.stringify([categoryId, ...recentIds().filter((i) => i !== categoryId)].slice(0, 8)));
+      }
+      if (!editing && savedId && repeats && kind !== "transfer" && !refund) {
+        bump();
+        setMade(savedId);
+        return;
       }
       if (savedId && categoryId && !parts && kind !== "transfer" && payee.trim()) {
         // The offer is a nicety: if looking it up fails, the transaction is saved all the same.
@@ -240,6 +249,16 @@ function Inner({ accounts, categories, initial, onSaved, onOffer }: { accounts: 
     } finally {
       setBusy(false);
     }
+  }
+
+  if (made) {
+    return (
+      <div className="space-y-4">
+        <p className="text-sm">The transaction is saved. Now say how it repeats.</p>
+        <RepeatForm txnId={made} onDone={onSaved} />
+        <Button variant="ghost" className="w-full" onClick={onSaved}>Not now</Button>
+      </div>
+    );
   }
 
   if (offer) {
@@ -416,6 +435,9 @@ function Inner({ accounts, categories, initial, onSaved, onOffer }: { accounts: 
       <Field label="Tags" hint="Separate with commas">
         <Input value={tags} onChange={(e) => setTags(e.target.value)} placeholder="holiday, work" />
       </Field>
+      {!editing && kind !== "transfer" && !refund && (
+        <label className="flex min-h-11 items-start gap-3 text-sm"><input type="checkbox" className="mt-0.5 size-5" checked={repeats} onChange={(e) => setRepeats(e.target.checked)} /><span>This repeats<span className="block text-xs text-muted">{kind === "income" ? "Such as a salary or rent you receive. You choose the details next." : "A subscription, bill, EMI or SIP. You choose the details next."}</span></span></label>
+      )}
       {kind !== "transfer" && <ReceiptsField txnId={initial?.id} pending={files} setPending={setFiles} />}
       <ErrorNote message={error} />
       <Button type="submit" disabled={busy} className="w-full">

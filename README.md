@@ -15,7 +15,7 @@ Rust (Axum + SQLx) API · PostgreSQL · Next.js PWA · RustFS (S3-compatible) fo
 **Planning**
 - Budgets by week, month, quarter or year, with optional rollover and alerts at 80% and 100%
 - Envelope budgeting, savings goals and sinking funds
-- Recurring income, bills and subscriptions that post themselves or ask first, with price-change tracking and trial reminders
+- Recurring income, bills and subscriptions that post themselves or ask first, with price-change tracking and trial reminders. Make one from any transaction, or let the app look through all of them for ones you don't track yet
 - Cash-flow forecast with low-balance warnings, a safe-to-spend figure, and what-if scenarios
 
 **Insights**
@@ -96,7 +96,8 @@ cd web && npm run lint && npx tsc --noEmit && npm run build
 |------|----------|
 | `api/` | Rust API, SQL migrations (`api/migrations`), OpenAPI description (`api/openapi.yaml`) |
 | `web/` | Next.js PWA |
-| `docs/` | Setup guides (sign-in providers) |
+| `docs/` | [Application guide](docs/app-guide.md) (how it works and where the code is) and sign-in provider setup |
+| `AGENTS.md` | Rules for coding agents; `CLAUDE.md` and `.cursor/rules` point to it |
 | `docker-compose.yml` | The full stack |
 | `haproxy.cfg` | The load balancer's settings |
 | `ops/` | Backups, deploys, the stack test and the monitoring dashboard |

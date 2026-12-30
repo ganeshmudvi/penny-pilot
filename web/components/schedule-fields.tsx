@@ -1,7 +1,7 @@
 "use client";
 import { useState } from "react";
 import { type Account, type Category, type Kind, type Rule } from "@/lib/api";
-import { minorDigits, minorToInput, parseAmount } from "@/lib/format";
+import { minorDigits, minorToInput, parseAmount, todayStr } from "@/lib/format";
 import { categoryOptions } from "./txn-form";
 import { DateField } from "./date-field";
 import { AmountInput, Field, Input, Segmented, Select } from "./ui";
@@ -9,8 +9,26 @@ import { AmountInput, Field, Input, Segmented, Select } from "./ui";
 /** Whether a change is for the payments still to come, or corrects all of them from the first one. */
 export type Scope = "future" | "all";
 
+/** The first date on its rhythm that hasn’t passed. */
+function nextFrom(rule: Rule): string {
+  const today = todayStr();
+  const [y, m, d] = rule.next_run_on.split("-").map(Number);
+  let at = rule.next_run_on;
+  for (let i = 1; at < today && i < 20000; i++) {
+    const n = i * rule.interval_n;
+    const months = rule.frequency === "monthly" ? n : rule.frequency === "yearly" ? 12 * n : 0;
+    const days = rule.frequency === "weekly" ? 7 * n : rule.frequency === "daily" ? n : 0;
+    const last = new Date(Date.UTC(y, m + months, 0)).getUTCDate();
+    at = new Date(Date.UTC(y, m - 1 + months, (rule.last_day_of_month && months ? last : Math.min(d, months ? last : d)) + days)).toISOString().slice(0, 10);
+  }
+  return at;
+}
+
 export function useSchedule(rule: Rule) {
+  const ended = rule.status === "ended";
   const [v, setV] = useState({
+    life: (ended ? "ended" : "running") as "running" | "ended",
+    lastPaid: (ended ? rule.end_on : null) ?? rule.last_paid_on ?? "",
     kind: rule.kind as Kind,
     amount: minorToInput(rule.amount_minor, rule.currency),
     accountId: rule.account_id,
@@ -20,9 +38,10 @@ export function useSchedule(rule: Rule) {
     interval: String(rule.interval_n),
     lastDay: rule.last_day_of_month,
     first: rule.first_on,
-    next: rule.next_run_on,
-    endMode: (rule.max_occurrences ? "count" : rule.end_on ? "date" : "never") as "never" | "date" | "count",
-    endOn: rule.end_on ?? "",
+    next: ended ? nextFrom(rule) : rule.next_run_on,
+    // An end that has passed doesn’t carry over to one that is started again.
+    endMode: (ended ? "never" : rule.max_occurrences ? "count" : rule.end_on ? "date" : "never") as "never" | "date" | "count",
+    endOn: ended ? "" : rule.end_on ?? "",
     count: String(rule.max_occurrences ?? 12),
   });
   return { v, set: (p: Partial<typeof v>) => setV((old) => ({ ...old, ...p })) };
@@ -35,8 +54,16 @@ export function scheduleBody(rule: Rule, { v }: Schedule, scope: Scope, currency
   if (minor === null) return { problem: "That doesn’t look like a number. Use digits and one decimal point, for example 649.00." };
   if (minor <= 0) return { problem: "A payment of zero won’t ever move a balance. Enter the amount you actually pay." };
   if (v.kind === "transfer" && (!v.toAccountId || v.toAccountId === v.accountId)) return { problem: "A transfer needs two different accounts. Pick where the money goes." };
+  const ended = rule.status === "ended";
+  const closing = !once && v.life === "ended";
+  const reopening = !once && ended && !closing;
+  if (closing && v.lastPaid > todayStr()) return { problem: "The last payment can’t be in the future. Pick the day it was last paid, or keep it running and set when it ends." };
+  if (closing && !v.lastPaid && !ended) return { problem: "Choose the day of the last payment." };
+  if (reopening && v.next < todayStr()) return { problem: "The next payment can’t be in the past. Pick today or later." };
+  if (closing) scope = "all";
+  if (reopening) scope = "future";
   const from = scope === "all" ? v.first : v.next;
-  if (!once && v.endMode === "date" && v.endOn && v.endOn < from) return { problem: "The end date is before the payment it should follow. Pick a later end date, or choose “Never”." };
+  if (!once && !closing && v.endMode === "date" && v.endOn && v.endOn < from) return { problem: "The end date is before the payment it should follow. Pick a later end date, or choose “Never”." };
   const body: Record<string, unknown> = { scope };
   const put = (key: string, now: unknown, was: unknown) => { if (now !== was) body[key] = now; };
   put("kind", v.kind, rule.kind);
@@ -44,12 +71,17 @@ export function scheduleBody(rule: Rule, { v }: Schedule, scope: Scope, currency
   put("account_id", v.accountId, rule.account_id);
   if (v.kind === "transfer") put("to_account_id", v.toAccountId, rule.to_account_id);
   else put("category_id", v.categoryId || null, rule.category_id);
-  if (scope === "all") put("start_on", v.first, rule.first_on);
-  else if (rule.status !== "ended") put("next_run_on", v.next, rule.next_run_on);
+  if (closing) {
+    if (v.lastPaid && !(ended && v.lastPaid === rule.end_on)) body.closed_on = v.lastPaid;
+  } else if (reopening) Object.assign(body, { status: "active", next_run_on: v.next, end_on: null, max_occurrences: null });
+  else if (scope === "all") put("start_on", v.first, rule.first_on);
+  else if (!ended) put("next_run_on", v.next, rule.next_run_on);
   if (!once) {
     put("frequency", v.frequency, rule.frequency);
     put("interval_n", Number(v.interval) || 1, rule.interval_n);
     put("last_day_of_month", v.frequency === "monthly" && v.lastDay, rule.last_day_of_month);
+  }
+  if (!once && !closing) {
     put("end_on", v.endMode === "date" ? v.endOn || null : null, rule.end_on);
     put("max_occurrences", v.endMode === "count" ? Number(v.count) || 1 : null, rule.max_occurrences);
   }
@@ -62,6 +94,23 @@ const SCOPE_HELP: Record<Scope, string> = {
 };
 export function ScopeNote({ scope }: { scope: Scope }) {
   return <p className="text-xs text-muted">{SCOPE_HELP[scope]}</p>;
+}
+
+/** Whether it still runs or has ended, and on which day it was last paid. */
+export function LifeFields({ s, question }: { s: Schedule; question: string }) {
+  const { v, set } = s;
+  return (
+    <>
+      <Field group label={question}>
+        <Segmented label={question} value={v.life} onChange={(life) => set({ life })} options={[{ value: "running", label: "Yes, still running" }, { value: "ended", label: "No, it ended" }]} />
+      </Field>
+      {v.life === "ended" && (
+        <Field label="Last payment on" hint="Nothing is scheduled after this day. Payments the app added after it are removed. Ones from your statements stay as ordinary transactions.">
+          <DateField data-missing="Choose the day of the last payment." value={v.lastPaid} onChange={(lastPaid) => set({ lastPaid })} />
+        </Field>
+      )}
+    </>
+  );
 }
 
 /** How often it repeats. */
@@ -94,6 +143,8 @@ export function ScheduleFields({ rule, s, scope, accounts, categories, currency,
   words?: { amount?: string; first?: string; next?: string };
 }) {
   const { v, set } = s;
+  const over = !once && v.life === "ended";
+  const reopening = !once && rule.status === "ended" && !over;
   const usable = accounts.filter((a) => !a.archived || a.id === rule.account_id || a.id === rule.to_account_id);
   // Bills aren't paid out of an investment, though money can be moved to and from one.
   const sources = usable.filter((a) => a.type !== "investment" || a.id === rule.account_id || (v.kind === "transfer" && !plan));
@@ -141,15 +192,15 @@ export function ScheduleFields({ rule, s, scope, accounts, categories, currency,
         </Field>
       )}
       {!once && <RepeatFields daily={!plan} frequency={v.frequency} interval={v.interval} onChange={set} />}
-      {scope === "all" ? (
+      {over ? null : scope === "all" && !reopening ? (
         <Field label={words?.first ?? "First payment"}><DateField required data-missing="Choose the date of the first one." value={v.first} onChange={(first) => set({ first })} /></Field>
-      ) : rule.status !== "ended" && (
-        <Field label={words?.next ?? "Next payment"} hint="To correct earlier dates, choose “Everything” above."><DateField required data-missing="Choose the date of the next one." value={v.next} onChange={(next) => set({ next })} /></Field>
+      ) : (
+        <Field label={words?.next ?? "Next payment"} hint={reopening ? undefined : "To correct earlier dates, choose “Everything” above."}><DateField required data-missing="Choose the date of the next one." value={v.next} onChange={(next) => set({ next })} /></Field>
       )}
       {!once && v.frequency === "monthly" && (
         <label className="flex min-h-11 items-center gap-3 text-sm"><input type="checkbox" className="size-5" checked={v.lastDay} onChange={(e) => set({ lastDay: e.target.checked })} />Always the last day of the month</label>
       )}
-      {!once && (
+      {!once && !over && (
         <Field label="Ends">
           <Select value={v.endMode} onChange={(e) => set({ endMode: e.target.value as typeof v.endMode })}>
             <option value="never">Never</option>
@@ -158,8 +209,8 @@ export function ScheduleFields({ rule, s, scope, accounts, categories, currency,
           </Select>
         </Field>
       )}
-      {!once && v.endMode === "date" && <Field label="Last date"><DateField required data-missing="Choose the last date, or switch the end option to “Never”." value={v.endOn} onChange={(endOn) => set({ endOn })} /></Field>}
-      {!once && v.endMode === "count" && <Field label="Times in all" hint={`${rule.occurrences_generated} so far.`}><Input type="number" inputMode="numeric" required min={1} data-missing="Enter how many times it happens." data-range="Enter at least 1, or switch the end option to “Never”." value={v.count} onChange={(e) => set({ count: e.target.value })} /></Field>}
+      {!once && !over && v.endMode === "date" && <Field label="Last date"><DateField required data-missing="Choose the last date, or switch the end option to “Never”." value={v.endOn} onChange={(endOn) => set({ endOn })} /></Field>}
+      {!once && !over && v.endMode === "count" && <Field label="Times in all" hint={`${rule.occurrences_generated} so far.`}><Input type="number" inputMode="numeric" required min={1} data-missing="Enter how many times it happens." data-range="Enter at least 1, or switch the end option to “Never”." value={v.count} onChange={(e) => set({ count: e.target.value })} /></Field>}
     </>
   );
 }

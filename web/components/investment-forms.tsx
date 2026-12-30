@@ -6,7 +6,7 @@ import { minorDigits, minorToInput, parseAmount, todayStr } from "@/lib/format";
 import { checkForm } from "@/lib/validate";
 import { DateField } from "./date-field";
 import { FormSkeleton } from "./skeletons";
-import { RepeatFields, ScheduleFields, ScopeNote, scheduleBody, useSchedule, type Scope } from "./schedule-fields";
+import { LifeFields, RepeatFields, ScheduleFields, ScopeNote, scheduleBody, useSchedule, type Scope } from "./schedule-fields";
 import { AmountInput, Button, ErrorNote, Field, Input, Segmented, Select } from "./ui";
 
 export const KIND_LABEL: Record<string, string> = { sip: "SIP", rd: "RD", fd: "FD", other: "Other" };
@@ -119,7 +119,10 @@ function EditRepeating({ rule, ...p }: EditProps & { rule: Rule }) {
             <>
               {fixed
                 ? <p className="text-xs text-muted">{once && p.plan.kind !== "fd" ? "As an FD this is one deposit. Instalments the app added after the first are removed, and ones from your statements go back to ordinary spending." : "Changes here correct the plan from its first day. Payments from your statements are never moved or deleted."}</p>
-                : <><Segmented label="What to change" value={scope} onChange={setScope} options={[{ value: "future", label: "From now on" }, { value: "all", label: "Everything" }]} /><ScopeNote scope={scope} /></>}
+                : <>
+                  <LifeFields s={s} question="Are you still paying into it?" />
+                  {s.v.life === "running" && rule.status !== "ended" && <><Segmented label="What to change" value={scope} onChange={setScope} options={[{ value: "future", label: "From now on" }, { value: "all", label: "Everything" }]} /><ScopeNote scope={scope} /></>}
+                </>}
               <ScheduleFields plan once={once} rule={rule} s={s} scope={use} accounts={p.accounts} currency={p.plan.currency}
                 words={{ amount: once ? "Amount deposited" : "Amount each time", first: once ? "Deposit date" : "First instalment", next: "Next instalment" }} />
             </>

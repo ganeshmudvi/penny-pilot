@@ -108,7 +108,7 @@ async fn anomalies(State(s): State<AppState>, user: AuthUser) -> AppResult<Json<
     }
 
     // Repeats like a subscription but isn't tracked as one.
-    let sugg = crate::recurring::suggestions(&s, user.id, false).await?;
+    let sugg = crate::series::suggestions(&s, user.id, false).await?;
     for v in sugg.into_iter().filter(|s| !s.lapsed).take(5) {
         let v = serde_json::to_value(v).unwrap_or_default();
         out.push(Anomaly {

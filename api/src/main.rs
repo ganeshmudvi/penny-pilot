@@ -33,6 +33,7 @@ mod receipts;
 mod recurring;
 mod reports;
 mod reset;
+mod series;
 mod sheets;
 mod storage;
 mod summary;
@@ -314,6 +315,7 @@ fn router(state: AppState, role: Role) -> Router {
         .merge(txns::routes())
         .merge(reports::routes())
         .merge(recurring::routes())
+        .merge(series::routes())
         .merge(investments::routes())
         .merge(fx::routes())
         .merge(oauth::routes())

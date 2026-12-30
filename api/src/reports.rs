@@ -242,7 +242,12 @@ struct SeriesPoint {
 
 #[derive(Serialize)]
 struct Dashboard {
+    /// Everything owned less everything owed, investments included. For a history of it, see net worth.
     net_balance_minor: i64,
+    /// Money that can be used today: bank, savings, cash and wallet accounts.
+    available_minor: i64,
+    /// Owed on credit cards.
+    card_debt_minor: i64,
     income_minor: i64,
     /// Spending after refunds on credit cards.
     expense_minor: i64,
@@ -272,15 +277,23 @@ async fn dashboard(
         .fetch_one(&state.db)
         .await?;
     // Each account's balance is converted into the base currency at the latest stored rate.
-    let mut net_balance_minor: i64 = 0;
+    let (mut net_balance_minor, mut available_minor, mut card_debt_minor) = (0i64, 0i64, 0i64);
     let mut unconverted_count: i64 = 0;
-    let balances = accounts
-        .iter()
-        .filter(|a| !a.archived)
-        .map(|a| (a.balance_minor, a.currency.clone()));
-    for converted in crate::fx::convert_all(&state.db, &base, balances).await? {
+    let open: Vec<_> = accounts.iter().filter(|a| !a.archived).collect();
+    let balances = open.iter().map(|a| (a.balance_minor, a.currency.clone()));
+    let converted = crate::fx::convert_all(&state.db, &base, balances).await?;
+    for (a, converted) in open.iter().zip(converted) {
         match converted {
-            Some(c) => net_balance_minor += c,
+            Some(c) => {
+                net_balance_minor += c;
+                match a.kind.as_str() {
+                    t if crate::insights::SPENDABLE.contains(&format!("'{t}'")) => {
+                        available_minor += c
+                    }
+                    "credit_card" => card_debt_minor += (-c).max(0),
+                    _ => {}
+                }
+            }
             None => unconverted_count += 1,
         }
     }
@@ -369,6 +382,8 @@ async fn dashboard(
 
     Ok(Json(Dashboard {
         net_balance_minor,
+        available_minor,
+        card_debt_minor,
         income_minor,
         expense_minor,
         refunds_minor,

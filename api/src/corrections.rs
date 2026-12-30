@@ -18,6 +18,7 @@ use crate::{
         adopt_existing, billing_cycle, catch_up, double_opt, first_run_on, match_window,
         post_occurrence, Rule, RULE_SELECT,
     },
+    series,
     txns::{create_txn, own_life, record_history, restore_half, NewTxn},
 };
 
@@ -28,6 +29,8 @@ pub(crate) struct RuleChange {
     /// "future" (default): the payments still to come. "all": as if it had been entered this way from the start.
     pub scope: Option<String>,
     pub status: Option<String>,
+    /// It has ended, and this was the day of its last payment. Everything after that day is taken back.
+    pub closed_on: Option<NaiveDate>,
     pub mode: Option<String>,
     pub kind: Option<String>,
     pub amount_minor: Option<i64>,
@@ -199,12 +202,27 @@ pub(crate) async fn change_rule(
     ch: &RuleChange,
     today: NaiveDate,
 ) -> AppResult<()> {
-    let old = lock(conn, user_id, id).await?;
-    let all = match ch.scope.as_deref() {
-        None | Some("future") => false,
-        Some("all") => true,
-        _ => return bad("scope must be future or all"),
-    };
+    let mut old = lock(conn, user_id, id).await?;
+    if let Some(last) = ch.closed_on {
+        if last > today {
+            return bad("the last payment can't be in the future. Set an end date instead");
+        }
+        // One set up from its next payment on may have payments on record that it doesn't know of.
+        series::gather(conn, &old, last).await?;
+        old = lock(conn, user_id, id).await?;
+        if last < old.first_on && ch.start_on.is_none_or(|s| s > last) {
+            // None at all, so its life is as long as the user says.
+            old.start_on = last;
+            old.first_on = last;
+        }
+    }
+    let all = ch.closed_on.is_some()
+        || match ch.scope.as_deref() {
+            None | Some("future") => false,
+            Some("all") => true,
+            _ => return bad("scope must be future or all"),
+        };
+    let old = old;
     let mut new = old.clone();
     if let Some(k) = &ch.kind {
         new.kind = k.clone();
@@ -237,6 +255,9 @@ pub(crate) async fn change_rule(
     new.last_day_of_month = ch.last_day_of_month.unwrap_or(old.last_day_of_month);
     new.end_on = ch.end_on.unwrap_or(old.end_on);
     new.max_occurrences = ch.max_occurrences.unwrap_or(old.max_occurrences);
+    if ch.closed_on.is_some() {
+        (new.end_on, new.max_occurrences) = (ch.closed_on, None);
+    }
 
     let rhythm = new.frequency != old.frequency
         || new.interval_n != old.interval_n
@@ -284,6 +305,20 @@ pub(crate) async fn change_rule(
     if all {
         rewrite_labels(conn, user_id, &old, &new).await?;
         correct(conn, user_id, &old, &mut new, relayout, ran_out, today).await?;
+        if let Some(last) = ch.closed_on {
+            while new.next_run_on <= last {
+                new.next_run_on = new.next_after(new.next_run_on);
+            }
+            new.status = "ended".into();
+            save(conn, &new).await?;
+            sqlx::query(
+                "UPDATE subscriptions SET cancelled_at = $2::date::timestamptz WHERE rule_id = $1",
+            )
+            .bind(id)
+            .bind(last)
+            .execute(&mut *conn)
+            .await?;
+        }
     } else {
         if next.is_some() || rhythm {
             let from = next.unwrap_or(old.next_run_on);
@@ -307,9 +342,25 @@ pub(crate) async fn change_rule(
         }
         save(conn, &new).await?;
     }
+    if old.status == "ended" && new.status == "active" {
+        reopen(conn, id).await?;
+    }
     if let Some(s) = &ch.status {
         set_status(conn, id, s, today).await?;
     }
+    Ok(())
+}
+
+/// It runs again, so it is no longer cancelled or closed.
+async fn reopen(conn: &mut PgConnection, id: Uuid) -> AppResult<()> {
+    sqlx::query("UPDATE subscriptions SET cancelled_at = NULL WHERE rule_id = $1")
+        .bind(id)
+        .execute(&mut *conn)
+        .await?;
+    sqlx::query("UPDATE investment_plans SET closed_at = NULL WHERE rule_id = $1")
+        .bind(id)
+        .execute(&mut *conn)
+        .await?;
     Ok(())
 }
 
@@ -328,6 +379,8 @@ async fn set_status(
         (cur, new) if cur == new => return Ok(()),
         ("active", "paused") | (_, "ended") => {}
         (_, "active") => {
+            // Starting it again means its old end no longer holds.
+            r.end_on = r.end_on.filter(|e| *e >= today);
             let mut guard = 0;
             while r.next_run_on < today && guard < 20_000 {
                 r.next_run_on = r.next_after(r.next_run_on);
@@ -338,14 +391,7 @@ async fn set_status(
                     "it has already reached its end. Change when it ends, then start it again",
                 );
             }
-            sqlx::query("UPDATE subscriptions SET cancelled_at = NULL WHERE rule_id = $1")
-                .bind(id)
-                .execute(&mut *conn)
-                .await?;
-            sqlx::query("UPDATE investment_plans SET closed_at = NULL WHERE rule_id = $1")
-                .bind(id)
-                .execute(&mut *conn)
-                .await?;
+            reopen(conn, id).await?;
         }
         _ => return bad("invalid status change"),
     }
@@ -553,9 +599,18 @@ async fn correct(
     } else {
         let mut d: Vec<NaiveDate> = occs
             .iter()
+            // One due by the end but paid after it isn't part of it.
+            .filter(|o| !o.real() || new.end_on.is_none_or(|e| o.day() <= e))
             .map(|o| o.due_on)
             .filter(|d| new.end_on.is_none_or(|e| *d <= e))
             .collect();
+        // A payment that really happened counts by its own day, which can be a little before the day it was due.
+        d.extend(
+            occs.iter()
+                .filter(|o| o.real() && new.end_on.is_some_and(|e| o.due_on > e && o.day() <= e))
+                .map(|o| o.due_on),
+        );
+        d.sort_unstable();
         if let Some(m) = new.max_occurrences {
             d.truncate(m as usize);
         }
