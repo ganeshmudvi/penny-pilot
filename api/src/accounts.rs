@@ -10,6 +10,7 @@ use uuid::Uuid;
 use crate::{
     auth::AuthUser,
     error::{AppError, AppResult},
+    investments::CAME_BACK,
     AppState,
 };
 
@@ -22,9 +23,10 @@ pub const ACCOUNT_TYPES: &[&str] = &[
     "investment",
 ];
 
-/// SQL expression for the signed effect of a transaction row `t` on its account balance.
-pub const SIGNED_AMOUNT: &str = "CASE t.kind WHEN 'income' THEN t.amount_minor WHEN 'expense' THEN -t.amount_minor \
-     WHEN 'transfer' THEN CASE t.transfer_dir WHEN 'in' THEN t.amount_minor ELSE -t.amount_minor END END";
+/// SQL expression for the signed effect of a transaction row `t` on its account balance. A payment that nothing confirms has
+/// none (see `unconfirmed`).
+pub const SIGNED_AMOUNT: &str = "CASE WHEN t.uncounted THEN 0 ELSE CASE t.kind WHEN 'income' THEN t.amount_minor WHEN 'expense' THEN -t.amount_minor \
+     WHEN 'transfer' THEN CASE t.transfer_dir WHEN 'in' THEN t.amount_minor ELSE -t.amount_minor END END END";
 
 #[derive(Serialize, FromRow)]
 pub struct Account {
@@ -39,6 +41,14 @@ pub struct Account {
     pub archived: bool,
     /// Credit cards only: the card's limit. Available credit = limit + balance (balance is negative when owed).
     pub credit_limit_minor: Option<i64>,
+    /// Credit cards only: the day of the month a bill is due.
+    pub due_day: Option<i16>,
+    /// Tell the user when the balance is below this.
+    pub low_balance_minor: Option<i64>,
+    /// `loan` or `investment` when a loan or a plan owns it. Those are changed on their own screen.
+    pub belongs_to: Option<String>,
+    /// Its loan is paid off, or its plan is closed, and nothing is left in it. It is kept for its history only.
+    pub finished: bool,
 }
 
 pub async fn fetch_accounts(
@@ -47,7 +57,12 @@ pub async fn fetch_accounts(
     id: Option<Uuid>,
 ) -> AppResult<Vec<Account>> {
     let sql = format!(
-        "SELECT a.id, a.name, a.type, a.currency, a.opening_balance_minor, a.archived, a.credit_limit_minor,
+        "SELECT a.id, a.name, a.type, a.currency, a.opening_balance_minor, a.archived, a.credit_limit_minor, a.due_day, a.low_balance_minor,
+                CASE WHEN EXISTS (SELECT 1 FROM loans l WHERE l.account_id = a.id) THEN 'loan'
+                     WHEN EXISTS (SELECT 1 FROM investment_plans p WHERE p.account_id = a.id) THEN 'investment' END AS belongs_to,
+                (EXISTS (SELECT 1 FROM loans l WHERE l.account_id = a.id AND l.closed_at IS NOT NULL)
+                    OR EXISTS (SELECT 1 FROM investment_plans p WHERE p.account_id = a.id AND (p.closed_at IS NOT NULL OR ({CAME_BACK}))))
+                    AND a.opening_balance_minor + COALESCE(SUM({SIGNED_AMOUNT}), 0) = 0 AS finished,
                 a.opening_balance_minor + COALESCE(SUM({SIGNED_AMOUNT}), 0)::bigint AS balance_minor
          FROM accounts a
          LEFT JOIN transactions t ON t.account_id = a.id AND t.deleted_at IS NULL
@@ -76,6 +91,17 @@ struct NewAccount {
     currency: Option<String>,
     opening_balance_minor: Option<i64>,
     credit_limit_minor: Option<i64>,
+    due_day: Option<i16>,
+    low_balance_minor: Option<i64>,
+}
+
+fn check_due_day(day: Option<i16>) -> AppResult<()> {
+    if day.is_some_and(|d| !(1..=31).contains(&d)) {
+        return Err(AppError::BadRequest(
+            "the due day must be a day of the month, from 1 to 31".into(),
+        ));
+    }
+    Ok(())
 }
 
 const MAX_MINOR: i64 = 100_000_000_000_000;
@@ -109,6 +135,8 @@ async fn create_account(
     Json(req): Json<NewAccount>,
 ) -> AppResult<Json<Account>> {
     check_opening(req.opening_balance_minor)?;
+    check_opening(req.low_balance_minor)?;
+    check_due_day(req.due_day)?;
     let name = req.name.trim();
     if name.is_empty() || name.len() > 100 {
         return Err(AppError::BadRequest("name is required".into()));
@@ -140,7 +168,7 @@ async fn create_account(
         )));
     }
     let id: Uuid = sqlx::query_scalar(
-        "INSERT INTO accounts (user_id, name, type, currency, opening_balance_minor, credit_limit_minor) VALUES ($1,$2,$3,$4,$5,$6) RETURNING id",
+        "INSERT INTO accounts (user_id, name, type, currency, opening_balance_minor, credit_limit_minor, due_day, low_balance_minor) VALUES ($1,$2,$3,$4,$5,$6,$7,$8) RETURNING id",
     )
     .bind(user.id)
     .bind(name)
@@ -148,6 +176,8 @@ async fn create_account(
     .bind(currency)
     .bind(req.opening_balance_minor.unwrap_or(0))
     .bind(req.credit_limit_minor)
+    .bind(req.due_day)
+    .bind(req.low_balance_minor)
     .fetch_one(&state.db)
     .await?;
     let acc = fetch_accounts(&state, user.id, Some(id))
@@ -170,6 +200,11 @@ struct UpdateAccount {
     /// Fix a wrongly chosen currency. `currency_mode`: "relabel" (default) keeps the numbers, "convert" applies today's rate.
     currency: Option<String>,
     currency_mode: Option<String>,
+    /// Omit to keep, null to clear.
+    #[serde(default, deserialize_with = "crate::recurring::double_opt")]
+    due_day: Option<Option<i16>>,
+    #[serde(default, deserialize_with = "crate::recurring::double_opt")]
+    low_balance_minor: Option<Option<i64>>,
 }
 
 /// Goals carry their own currency. When a label is corrected without converting, they are corrected with it (all goals
@@ -332,8 +367,16 @@ async fn change_account_currency(
         relabel_goals(&mut tx, user_id, &from, &to, Some(id)).await?;
     }
     sqlx::query(&format!(
+        "UPDATE loans l SET borrowed_minor = {f}(l.borrowed_minor, a.currency, $2) FROM accounts a WHERE a.id = l.account_id AND a.id = $1"
+    ))
+    .bind(id)
+    .bind(&to)
+    .execute(&mut *tx)
+    .await?;
+    sqlx::query(&format!(
         "UPDATE accounts SET opening_balance_minor = {f}(opening_balance_minor, currency, $3),
-            credit_limit_minor = {f}(credit_limit_minor, currency, $3), currency = $3
+            credit_limit_minor = {f}(credit_limit_minor, currency, $3),
+            low_balance_minor = {f}(low_balance_minor, currency, $3), currency = $3
          WHERE id = $1 AND user_id = $2"
     ))
     .bind(id)
@@ -428,6 +471,11 @@ async fn change_type(
             "This account belongs to an investment plan, so its type can't change. Edit or delete the plan under Investments instead.".into(),
         ));
     }
+    if from == "loan" {
+        return Err(AppError::Conflict(
+            "This account belongs to a loan, so its type can't change. Edit or delete the loan under Loans instead.".into(),
+        ));
+    }
     if to == "credit_card" && limit.is_none() {
         return Err(AppError::BadRequest("enter the card's credit limit".into()));
     }
@@ -502,6 +550,8 @@ async fn update_account(
     Json(req): Json<UpdateAccount>,
 ) -> AppResult<Json<Account>> {
     check_opening(req.opening_balance_minor)?;
+    check_due_day(req.due_day.flatten())?;
+    check_opening(req.low_balance_minor.flatten())?;
     let kind: String =
         sqlx::query_scalar("SELECT type FROM accounts WHERE id = $1 AND user_id = $2")
             .bind(id)
@@ -524,7 +574,9 @@ async fn update_account(
             matched_on = CASE WHEN $4 <> opening_balance_minor THEN NULL ELSE matched_on END,
             opening_balance_minor = COALESCE($4, opening_balance_minor),
             archived = COALESCE($5, archived),
-            credit_limit_minor = COALESCE($6, credit_limit_minor)
+            credit_limit_minor = COALESCE($6, credit_limit_minor),
+            due_day = CASE WHEN $7 THEN $8 ELSE due_day END,
+            low_balance_minor = CASE WHEN $9 THEN $10 ELSE low_balance_minor END
          WHERE id = $1 AND user_id = $2",
     )
     .bind(id)
@@ -537,6 +589,10 @@ async fn update_account(
     .bind(req.opening_balance_minor)
     .bind(req.archived)
     .bind(req.credit_limit_minor)
+    .bind(req.due_day.is_some())
+    .bind(req.due_day.flatten())
+    .bind(req.low_balance_minor.is_some())
+    .bind(req.low_balance_minor.flatten())
     .execute(&mut *tx)
     .await?
     .rows_affected();
@@ -554,6 +610,67 @@ async fn update_account(
         .next()
         .ok_or(AppError::NotFound)?;
     Ok(Json(acc))
+}
+
+/// Removes an account that nothing uses. Entries that were deleted before go with it.
+pub(crate) async fn delete_empty(conn: &mut sqlx::PgConnection, id: Uuid) -> AppResult<()> {
+    let (entries, rules, imports): (i64, i64, i64) = sqlx::query_as(
+        "SELECT (SELECT count(*) FROM transactions WHERE account_id = $1 AND deleted_at IS NULL),
+                (SELECT count(*) FROM recurring_rules WHERE account_id = $1 OR to_account_id = $1),
+                (SELECT count(*) FROM import_batches WHERE account_id = $1 AND status = 'committed')",
+    )
+    .bind(id)
+    .fetch_one(&mut *conn)
+    .await?;
+    let uses = [
+        (entries, "transaction", "transactions"),
+        (rules, "repeating item", "repeating items"),
+        (imports, "imported statement", "imported statements"),
+    ];
+    let left: Vec<String> = uses
+        .iter()
+        .filter(|u| u.0 > 0)
+        .map(|(n, one, many)| format!("{n} {}", if *n == 1 { one } else { many }))
+        .collect();
+    if !left.is_empty() {
+        return Err(AppError::Conflict(format!(
+            "This account still has {}. Move or delete them first, or archive the account to keep its history.",
+            left.join(" and ")
+        )));
+    }
+    for q in [
+        "DELETE FROM import_batches WHERE account_id = $1",
+        "DELETE FROM transactions WHERE account_id = $1",
+        "DELETE FROM accounts WHERE id = $1",
+    ] {
+        sqlx::query(q).bind(id).execute(&mut *conn).await?;
+    }
+    Ok(())
+}
+
+/// Deletes an account that was a mistake.
+async fn delete_account(
+    State(state): State<AppState>,
+    user: AuthUser,
+    Path(id): Path<Uuid>,
+) -> AppResult<Json<serde_json::Value>> {
+    let mut tx = state.db.begin().await?;
+    let owner: Option<bool> = sqlx::query_scalar(
+        "SELECT EXISTS (SELECT 1 FROM loans WHERE account_id = a.id) OR EXISTS (SELECT 1 FROM investment_plans WHERE account_id = a.id)
+         FROM accounts a WHERE a.id = $1 AND a.user_id = $2 FOR UPDATE",
+    )
+    .bind(id)
+    .bind(user.id)
+    .fetch_optional(&mut *tx)
+    .await?;
+    if owner.ok_or(AppError::NotFound)? {
+        return Err(AppError::Conflict(
+            "This account belongs to a loan or an investment plan. Delete it on the Loans or Investments screen instead.".into(),
+        ));
+    }
+    delete_empty(&mut tx, id).await?;
+    tx.commit().await?;
+    Ok(Json(serde_json::json!({ "ok": true })))
 }
 
 // ---- Categories ----
@@ -793,7 +910,10 @@ async fn list_tags(State(state): State<AppState>, user: AuthUser) -> AppResult<J
 pub fn routes() -> Router<AppState> {
     Router::new()
         .route("/accounts", get(list_accounts).post(create_account))
-        .route("/accounts/{id}", patch(update_account))
+        .route(
+            "/accounts/{id}",
+            patch(update_account).delete(delete_account),
+        )
         .route("/accounts/{id}/reconcile", axum::routing::post(reconcile))
         .route("/categories", get(list_categories).post(create_category))
         .route(

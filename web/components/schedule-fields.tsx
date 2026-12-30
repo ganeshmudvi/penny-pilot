@@ -1,6 +1,6 @@
 "use client";
 import { useState } from "react";
-import { type Account, type Category, type Kind, type Rule } from "@/lib/api";
+import { inUse, type Account, type Category, type Kind, type Rule } from "@/lib/api";
 import { minorDigits, minorToInput, parseAmount, todayStr } from "@/lib/format";
 import { categoryOptions } from "./txn-form";
 import { DateField } from "./date-field";
@@ -113,6 +113,15 @@ export function LifeFields({ s, question }: { s: Schedule; question: string }) {
   );
 }
 
+/** How long before a bill is due the user is told. */
+export function RemindField({ value, onChange }: { value: string; onChange: (v: string) => void }) {
+  return (
+    <Field label="Remind me (days before)" hint="A message appears under the bell. Use 0 for no reminder.">
+      <Input type="number" inputMode="numeric" min={0} max={60} data-range="Enter 0 to 60 days." data-mismatch="Enter a whole number of days, from 0 to 60." value={value} onChange={(e) => onChange(e.target.value)} />
+    </Field>
+  );
+}
+
 /** How often it repeats. */
 export function RepeatFields({ frequency, interval, onChange, daily }: { frequency: string; interval: string; onChange: (p: { frequency?: string; interval?: string }) => void; daily?: boolean }) {
   const unit: Record<string, string> = { daily: "days", weekly: "weeks", monthly: "months (3 = quarterly)", yearly: "years" };
@@ -145,9 +154,9 @@ export function ScheduleFields({ rule, s, scope, accounts, categories, currency,
   const { v, set } = s;
   const over = !once && v.life === "ended";
   const reopening = !once && rule.status === "ended" && !over;
-  const usable = accounts.filter((a) => !a.archived || a.id === rule.account_id || a.id === rule.to_account_id);
+  const usable = accounts.filter((a) => inUse(a) || a.id === rule.account_id || a.id === rule.to_account_id);
   // Bills aren't paid out of an investment, though money can be moved to and from one.
-  const sources = usable.filter((a) => a.type !== "investment" || a.id === rule.account_id || (v.kind === "transfer" && !plan));
+  const sources = usable.filter((a) => (a.type !== "investment" && a.type !== "loan") || a.id === rule.account_id || (v.kind === "transfer" && !plan));
   const catKind = (accountId: string, kind: Kind) => (kind === "income" && accounts.find((a) => a.id === accountId)?.type !== "credit_card" ? "income" : "expense");
   const groups = categories && v.kind !== "transfer" ? categoryOptions(categories, catKind(v.accountId, v.kind)) : [];
   /** A category of the wrong sort can't be kept when the type or account changes. */

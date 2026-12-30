@@ -180,6 +180,14 @@ impl App {
         .is(200);
         p
     }
+
+    /// Makes every account look years old, so that payments of the last months fall within its history.
+    async fn age_accounts(&self) {
+        sqlx::query("UPDATE accounts SET created_at = now() - interval '5 years'")
+            .execute(&self.state.db)
+            .await
+            .unwrap();
+    }
 }
 
 /// Runs a test against an app of its own, and cleans up even when it fails.
@@ -614,6 +622,7 @@ fn recurring_entries_are_posted_by_the_background_worker() {
     with_app(|app| async move {
         let mut p = app.person().await;
         let bank = p.account("bank", 100_000).await;
+        app.age_accounts().await;
         let start = Utc::now().date_naive() - Days::new(15);
         let rule = json!({ "kind": "expense", "amount_minor": 1_000, "account_id": bank, "payee": "Newspaper",
                            "frequency": "weekly", "start_on": start, "mode": "auto_post", "max_occurrences": 3 });
@@ -1518,6 +1527,7 @@ fn a_plan_with_the_wrong_start_date_can_be_put_right() {
         for m in [1, 0] {
             p.entry(json!({ "kind": "expense", "amount_minor": 500_000, "account_id": bank, "occurred_on": months_back(7, m), "payee": "SIP" })).await;
         }
+        app.age_accounts().await;
         let honest = p.balance(&bank).await;
         // Entered as the 15th, from five months back: nothing matches, so every payment is made up.
         let plan = json!({ "kind": "sip", "name": "Fund", "from_account_id": bank, "amount_minor": 500_000, "start_on": months_back(15, 5) });
@@ -1570,6 +1580,7 @@ fn a_plan_can_change_from_now_on_stopped_and_started_again() {
             p.account("bank", 10_000_000).await,
             p.account("savings", 10_000_000).await,
         );
+        app.age_accounts().await;
         let plan = json!({ "kind": "rd", "name": "RD", "from_account_id": a, "amount_minor": 100_000, "start_on": months_back(5, 2) });
         let made = p.ask("POST", "/investments", plan).await.is(200);
         let path = format!("/investments/{}", made["id"].as_str().unwrap());
@@ -1705,6 +1716,7 @@ fn a_subscription_can_be_corrected_cancelled_and_brought_back() {
             p.account("bank", 1_000_000).await,
             p.account("wallet", 1_000_000).await,
         );
+        app.age_accounts().await;
         let sub = json!({ "kind": "expense", "amount_minor": 50_000, "account_id": bank, "frequency": "monthly", "start_on": months_back(3, 2),
             "mode": "auto_post", "subscription": { "service_name": "Films" } });
         let rule = p.ask("POST", "/subscriptions", sub).await.is(200);
@@ -1991,6 +2003,7 @@ fn a_deleted_entry_can_be_brought_back() {
             p.ask("POST", &back, json!({})).await.is(404);
         }
         // A payment of a recurring item counts as made again, and isn't added twice.
+        app.age_accounts().await;
         let start = Utc::now().date_naive() - Days::new(40);
         let rule = json!({ "kind": "expense", "amount_minor": 1_000, "account_id": bank, "payee": "Gym",
                            "frequency": "yearly", "start_on": start, "mode": "auto_post" });
@@ -2019,7 +2032,8 @@ fn a_transfer_whose_other_half_stayed_is_not_half_restored() {
         let bank = p.account("bank", 100_000).await;
         let cash = p.account("cash", 0).await;
         // Entered as income first, so it is an entry of its own.
-        p.entry(json!({ "kind": "income", "amount_minor": 7_000, "account_id": cash, "occurred_on": "2026-11-02" })).await;
+        let income = |n: i64| json!({ "kind": "income", "amount_minor": n, "account_id": cash, "occurred_on": "2026-11-02" });
+        let own = p.entry(income(7_000)).await;
         let moved = p.entry(json!({ "kind": "expense", "amount_minor": 7_000, "account_id": bank, "occurred_on": "2026-11-02" })).await;
         let joined = json!({ "kind": "transfer", "amount_minor": 7_000, "account_id": bank, "to_account_id": cash, "occurred_on": "2026-11-02" });
         p.ask("PUT", &format!("/transactions/{moved}"), joined)
@@ -2028,11 +2042,25 @@ fn a_transfer_whose_other_half_stayed_is_not_half_restored() {
         let path = format!("/transactions/{moved}");
         let gone = p.ask("DELETE", &path, Value::Null).await.is(200);
         assert!(gone["kept_on"].is_string());
+        // It is a different amount now, so nothing comes back.
+        let own = format!("/transactions/{own}");
+        p.ask("PUT", &own, income(8_000)).await.is(200);
         p.ask("POST", &format!("{path}/restore"), json!({}))
             .await
             .is(409);
-        assert_eq!(p.balance(&bank).await, 100_000);
-        assert_eq!(p.balance(&cash).await, 7_000);
+        assert_eq!(
+            (p.balance(&bank).await, p.balance(&cash).await),
+            (100_000, 8_000)
+        );
+        // The same money again: both halves are one transfer.
+        p.ask("PUT", &own, income(7_000)).await.is(200);
+        p.ask("POST", &format!("{path}/restore"), json!({}))
+            .await
+            .is(200);
+        assert_eq!(
+            (p.balance(&bank).await, p.balance(&cash).await),
+            (93_000, 7_000)
+        );
     });
 }
 
@@ -2717,5 +2745,1555 @@ fn an_item_that_is_already_there_is_ended_or_added_to_not_doubled() {
             (&json!("active"), &json!(3), &json!(next))
         );
         assert_eq!(p.balance(&card).await, -(3 * 49_900 + 3 * 64_900));
+    });
+}
+
+#[test]
+fn entries_without_a_category_can_be_found_and_filed_together() {
+    with_app(|app| async move {
+        let mut p = app.person().await;
+        let bank = p.account("bank", 1_000_000).await;
+        let card = p.account("credit_card", 0).await;
+        let shopping = p.category("Shopping").await;
+        let salary = p.category("Salary").await;
+        let day = months_back(5, 0);
+        let entry = |kind: &str, account: &str, payee: &str| json!({ "kind": kind, "amount_minor": 1_000, "account_id": account, "occurred_on": day, "payee": payee });
+        let a = p.entry(entry("expense", &bank, "Stall")).await;
+        let b = p.entry(entry("expense", &card, "Shop")).await;
+        let refund = p.entry(entry("income", &card, "Shop refund")).await;
+        let pay = p.entry(entry("income", &bank, "Acme")).await;
+        // None of these need one.
+        p.entry(entry("income", &card, "PAYMENT RECEIVED THANK YOU"))
+            .await;
+        let mut moved = entry("transfer", &bank, "Bill");
+        moved["to_account_id"] = json!(card);
+        p.entry(moved).await;
+        let mut filed = entry("expense", &bank, "Filed");
+        filed["category_id"] = json!(shopping);
+        p.entry(filed).await;
+        let mut split = entry("expense", &bank, "Split");
+        split["splits"] = json!([{ "category_id": shopping, "amount_minor": 400 }, { "category_id": p.category("Travel").await, "amount_minor": 600 }]);
+        let split = p.entry(split).await;
+
+        let found = |v: Value| {
+            let mut ids: Vec<String> = v["items"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .map(|t| t["id"].as_str().unwrap().into())
+                .collect();
+            ids.sort();
+            ids
+        };
+        let mut want = vec![a.clone(), b.clone(), refund.clone(), pay.clone()];
+        want.sort();
+        assert_eq!(found(p.get("/transactions?category_id=none").await), want);
+        assert_eq!(p.get("/transactions/uncategorized").await["count"], 4);
+        assert_eq!(
+            found(p.get("/transactions?category_id=none&kind=income").await),
+            std::slice::from_ref(&pay)
+        );
+        assert_eq!(
+            p.ask("GET", "/transactions?category_id=zzz", Value::Null)
+                .await
+                .status,
+            StatusCode::BAD_REQUEST
+        );
+
+        // All or nothing: not both sides at once, not a split, and not someone else's.
+        let path = "/transactions/categorize";
+        for (ids, category) in [
+            (vec![&a, &pay], &shopping),
+            (vec![&a, &split], &shopping),
+            (vec![&a], &salary),
+            (vec![], &shopping),
+        ] {
+            let r = p
+                .ask("POST", path, json!({ "ids": ids, "category_id": category }))
+                .await;
+            assert_eq!(r.status, StatusCode::BAD_REQUEST, "{}", r.body);
+        }
+        let mut other = app.person().await;
+        let theirs = other.category("Shopping").await;
+        assert_eq!(
+            other
+                .ask("POST", path, json!({ "ids": [a], "category_id": theirs }))
+                .await
+                .status,
+            StatusCode::BAD_REQUEST
+        );
+        assert_eq!(
+            p.ask("POST", path, json!({ "ids": [a], "category_id": theirs }))
+                .await
+                .status,
+            StatusCode::BAD_REQUEST
+        );
+        assert_eq!(p.get("/transactions/uncategorized").await["count"], 4);
+
+        let before = (p.balance(&bank).await, p.balance(&card).await);
+        let r = p
+            .ask(
+                "POST",
+                path,
+                json!({ "ids": [a, b, refund], "category_id": shopping }),
+            )
+            .await
+            .is(200);
+        assert_eq!(r["updated"], 3);
+        assert_eq!(
+            found(p.get("/transactions?category_id=none").await),
+            std::slice::from_ref(&pay)
+        );
+        // Undone.
+        p.ask(
+            "POST",
+            path,
+            json!({ "ids": [a, b, refund], "category_id": null }),
+        )
+        .await
+        .is(200);
+        assert_eq!(p.get("/transactions/uncategorized").await["count"], 4);
+        assert_eq!((p.balance(&bank).await, p.balance(&card).await), before);
+    });
+}
+
+#[test]
+fn a_filtered_list_its_totals_and_its_export_agree() {
+    with_app(|app| async move {
+        let mut p = app.person().await;
+        let bank = p.account("bank", 1_000_000).await;
+        let card = p.account("credit_card", 0).await;
+        let food = p.category("Food").await;
+        let groceries = p.category("Groceries").await;
+        let travel = p.category("Travel").await;
+        let day = |d: u32| months_back(d, 1).to_string();
+        let entry = |kind: &str,
+                     account: &str,
+                     minor: i64,
+                     on: String,
+                     category: Option<&String>| {
+            json!({ "kind": kind, "amount_minor": minor, "account_id": account, "occurred_on": on, "category_id": category, "payee": format!("P{minor}") })
+        };
+        p.entry(entry("expense", &bank, 5_000, day(1), Some(&food)))
+            .await;
+        p.entry(entry("expense", &card, 9_050, day(2), Some(&groceries)))
+            .await;
+        p.entry(entry("income", &card, 1_000, day(3), Some(&groceries)))
+            .await;
+        p.entry(entry("expense", &bank, 700, day(4), None)).await;
+        p.entry(entry("income", &bank, 90_000, day(5), None)).await;
+        let mut split = entry("expense", &bank, 3_000, day(6), None);
+        split["splits"] = json!([{ "category_id": groceries, "amount_minor": 1_000 }, { "category_id": travel, "amount_minor": 2_000 }]);
+        p.entry(split).await;
+        let mut moved = entry("transfer", &bank, 4_000, day(7), None);
+        moved["to_account_id"] = json!(card);
+        p.entry(moved).await;
+
+        // (filter, entries, income, spending net of refunds, moved in, moved out)
+        for (q, count, income, spent, inward, outward) in [
+            (String::new(), 7, 90_000, 16_750, 0, 4_000),
+            (format!("account_id={card}"), 3, 0, 8_050, 4_000, 0),
+            // Only the grocery part of the split.
+            (format!("category_id={food}"), 4, 0, 14_050, 0, 0),
+            (
+                format!("category_id={travel},none&kind=expense"),
+                2,
+                0,
+                2_700,
+                0,
+                0,
+            ),
+            (
+                "amount_from=30&amount_to=50.00".into(),
+                3,
+                0,
+                8_000,
+                0,
+                4_000,
+            ),
+            ("amount_from=90.5&amount_to=90.50".into(), 1, 0, 9_050, 0, 0),
+            ("q=nothing-like-it".into(), 0, 0, 0, 0, 0),
+        ] {
+            let t = p.get(&format!("/transactions/totals?{q}")).await;
+            assert_eq!(
+                [
+                    &t["count"],
+                    &t["income_minor"],
+                    &t["expense_minor"],
+                    &t["moved_in_minor"],
+                    &t["moved_out_minor"],
+                    &t["unconverted"]
+                ],
+                [
+                    &json!(count),
+                    &json!(income),
+                    &json!(spent),
+                    &json!(inward),
+                    &json!(outward),
+                    &json!(0)
+                ],
+                "{q}: {t}"
+            );
+            assert_eq!(
+                total(&p.get(&format!("/transactions?{q}")).await),
+                count,
+                "{q}"
+            );
+            let csv = p
+                .get(&format!("/transactions/export.csv?as_listed=true&{q}"))
+                .await;
+            assert_eq!(csv.as_str().unwrap().lines().count(), count + 1, "{q}");
+        }
+        // An account in another currency: its own money when it is chosen, and otherwise what reports show.
+        sqlx::query("INSERT INTO exchange_rates (quote, rate, as_of) SELECT c, r, current_date FROM (VALUES ('USD', 1.0), ('INR', 80.0)) v(c, r)
+             ON CONFLICT (quote) DO UPDATE SET rate = EXCLUDED.rate")
+            .execute(&app.state.db)
+            .await
+            .unwrap();
+        let abroad = p
+            .ask("POST", "/accounts", json!({ "name": "Abroad", "type": "bank", "currency": "USD", "opening_balance_minor": 0 }))
+            .await;
+        let abroad = abroad.body["id"].as_str().unwrap().to_string();
+        let far = p
+            .entry(entry("expense", &abroad, 1_000, day(8), Some(&travel)))
+            .await;
+        let t = p
+            .get(&format!("/transactions/totals?account_id={abroad}"))
+            .await;
+        assert_eq!(
+            (t["currency"].as_str(), t["expense_minor"].as_i64()),
+            (Some("USD"), Some(1_000))
+        );
+        let t = p
+            .get(&format!("/transactions/totals?category_id={travel}"))
+            .await;
+        assert_eq!(
+            (t["currency"].as_str(), t["expense_minor"].as_i64()),
+            (Some("INR"), Some(82_000))
+        );
+        assert_eq!(
+            total(&p.get("/transactions?amount_from=800&amount_to=800").await),
+            1
+        );
+        assert_eq!(
+            total(
+                &p.get(&format!(
+                    "/transactions?amount_from=10&amount_to=10&account_id={abroad}"
+                ))
+                .await
+            ),
+            1
+        );
+        p.ask("DELETE", &format!("/transactions/{far}"), Value::Null)
+            .await
+            .is(200);
+
+        // Everything, for a backup, has both sides of the transfer.
+        let all = p.get("/transactions/export.csv").await;
+        assert_eq!(all.as_str().unwrap().lines().count(), 9);
+
+        // The comparison counts sub-categories under their parent, as the list it opens does.
+        let month = &day(1)[..7];
+        let c = p.get(&format!("/insights/compare?month={month}")).await;
+        let row = c["categories"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|r| r["category_id"] == json!(food))
+            .unwrap()
+            .clone();
+        assert_eq!(row["current_minor"], 14_050);
+
+        // Every order, one entry at a time, gives each entry once.
+        for (sort, want) in [
+            (
+                "largest",
+                vec![90_000, 9_050, 5_000, 4_000, 3_000, 1_000, 700],
+            ),
+            (
+                "smallest",
+                vec![700, 1_000, 3_000, 4_000, 5_000, 9_050, 90_000],
+            ),
+            (
+                "oldest",
+                vec![5_000, 9_050, 1_000, 700, 90_000, 3_000, 4_000],
+            ),
+            (
+                "newest",
+                vec![4_000, 3_000, 90_000, 700, 1_000, 9_050, 5_000],
+            ),
+        ] {
+            let (mut got, mut cursor) = (vec![], String::new());
+            loop {
+                let page = p
+                    .get(&format!("/transactions?limit=1&sort={sort}{cursor}"))
+                    .await;
+                got.push(page["items"][0]["amount_minor"].as_i64().unwrap());
+                let Some(next) = page["next_cursor"].as_str() else {
+                    break;
+                };
+                cursor = format!("&cursor={}", next.replace('|', "%7C"));
+            }
+            assert_eq!(got, want, "{sort}");
+        }
+        for bad in [
+            "sort=best",
+            "amount_from=1e5",
+            "amount_to=-3",
+            "sort=largest&cursor=x",
+            "category_id=none,zzz",
+        ] {
+            let r = p
+                .ask("GET", &format!("/transactions?{bad}"), Value::Null)
+                .await;
+            assert_eq!(r.status, StatusCode::BAD_REQUEST, "{bad}");
+        }
+    });
+}
+
+#[test]
+fn a_repeating_items_payments_can_be_listed() {
+    with_app(|app| async move {
+        let mut p = app.person().await;
+        let bank = p.account("bank", 1_000_000).await;
+        let sub = json!({ "kind": "expense", "amount_minor": 50_000, "account_id": bank, "frequency": "monthly", "start_on": months_back(3, 2),
+            "mode": "auto_post", "subscription": { "service_name": "Films" } });
+        let rule = p.ask("POST", "/subscriptions", sub).await.is(200);
+        p.entry(json!({ "kind": "expense", "amount_minor": 50_000, "account_id": bank, "occurred_on": months_back(4, 1) })).await;
+        let q = format!("rule_id={}", rule["id"].as_str().unwrap());
+        let all = p.get("/subscriptions").await;
+        let paid = all["items"][0]["payments"].as_u64().unwrap() as usize;
+        assert!(paid >= 2);
+        assert_eq!(total(&p.get(&format!("/transactions?{q}")).await), paid);
+        assert_eq!(
+            p.get(&format!("/transactions/totals?{q}")).await["count"],
+            paid
+        );
+    });
+}
+
+#[test]
+fn many_entries_can_be_changed_together_and_put_back() {
+    with_app(|app| async move {
+        let mut p = app.person().await;
+        let bank = p.account("bank", 100_000).await;
+        let cash = p.account("cash", 50_000).await;
+        let card = p.account("credit_card", 0).await;
+        let day = months_back(5, 1);
+        let entry = |kind: &str, minor: i64| json!({ "kind": kind, "amount_minor": minor, "account_id": bank, "occurred_on": day, "payee": "Stall" });
+        let a = p.entry(entry("expense", 1_000)).await;
+        let b = p.entry(entry("expense", 2_000)).await;
+        let mut pay = entry("income", 500);
+        pay["category_id"] = json!(p.category("Salary").await);
+        let pay = p.entry(pay).await;
+        let mut moved = entry("transfer", 4_000);
+        moved["to_account_id"] = json!(cash);
+        let moved = p.entry(moved).await;
+        let start = (p.balance(&bank).await, p.balance(&cash).await);
+        assert_eq!(start, (93_500, 54_000));
+        assert_eq!(p.get(&format!("/transactions/{a}")).await["payee"], "Stall");
+
+        // Tags: undoing only touches the ones that changed.
+        let tag = "/transactions/tag";
+        p.ask("POST", tag, json!({ "ids": [a], "tag": "Trip" }))
+            .await
+            .is(200);
+        let r = p
+            .ask("POST", tag, json!({ "ids": [a, b, moved], "tag": "#trip" }))
+            .await
+            .is(200);
+        assert_eq!(r["tag"], "trip");
+        assert_eq!(r["changed"].as_array().unwrap().len(), 2);
+        assert_eq!(total(&p.get("/transactions?tag=trip").await), 3);
+        p.ask(
+            "POST",
+            tag,
+            json!({ "ids": r["changed"], "tag": "trip", "remove": true }),
+        )
+        .await
+        .is(200);
+        assert_eq!(total(&p.get("/transactions?tag=trip").await), 1);
+        for n in 0..9 {
+            p.ask("POST", tag, json!({ "ids": [a], "tag": format!("t{n}") }))
+                .await
+                .is(200);
+        }
+        p.ask("POST", tag, json!({ "ids": [a, b], "tag": "one more" }))
+            .await
+            .is(400);
+        assert_eq!(total(&p.get("/transactions?tag=one%20more").await), 0);
+        p.ask("POST", tag, json!({ "ids": [a], "tag": " # " }))
+            .await
+            .is(400);
+
+        // Moves: not a transfer, and not filed income onto a card.
+        let to = "/transactions/move";
+        p.ask("POST", to, json!({ "ids": [a, moved], "account_id": cash }))
+            .await
+            .is(400);
+        p.ask("POST", to, json!({ "ids": [a, pay], "account_id": card }))
+            .await
+            .is(400);
+        let r = p
+            .ask(
+                "POST",
+                to,
+                json!({ "ids": [a, b, pay], "account_id": cash }),
+            )
+            .await
+            .is(200);
+        assert_eq!(r["updated"], 3);
+        assert_eq!(
+            (p.balance(&bank).await, p.balance(&cash).await),
+            (96_000, 51_500)
+        );
+        for f in r["from"].as_array().unwrap() {
+            p.ask("POST", to, f.clone()).await.is(200);
+        }
+        assert_eq!((p.balance(&bank).await, p.balance(&cash).await), start);
+
+        // Deletes: both halves of one transfer count once, and all of it comes back.
+        let half =
+            p.get(&format!("/transactions?account_id={cash}")).await["items"][0]["id"].clone();
+        let r = p
+            .ask(
+                "POST",
+                "/transactions/delete",
+                json!({ "ids": [a, pay, moved, half] }),
+            )
+            .await
+            .is(200);
+        assert_eq!(
+            (r["kept"].as_i64(), r["undo"].as_array().unwrap().len()),
+            (Some(0), 3)
+        );
+        assert_eq!(
+            (p.balance(&bank).await, p.balance(&cash).await),
+            (98_000, 50_000)
+        );
+        p.ask("POST", "/transactions/delete", json!({ "ids": [a, b] }))
+            .await
+            .is(400);
+        assert_eq!(total(&p.get("/transactions").await), 1);
+        p.ask("POST", "/transactions/restore", json!({ "ids": r["undo"] }))
+            .await
+            .is(200);
+        assert_eq!((p.balance(&bank).await, p.balance(&cash).await), start);
+
+        // Someone else can do none of this.
+        let mut other = app.person().await;
+        let theirs = other.account("bank", 0).await;
+        for (path, body) in [
+            ("delete", json!({ "ids": [a] })),
+            ("tag", json!({ "ids": [a], "tag": "x" })),
+            ("move", json!({ "ids": [a], "account_id": theirs })),
+        ] {
+            other
+                .ask("POST", &format!("/transactions/{path}"), body)
+                .await
+                .is(400);
+        }
+        other
+            .ask("GET", &format!("/transactions/{a}"), Value::Null)
+            .await
+            .is(404);
+        p.ask("POST", to, json!({ "ids": [a], "account_id": theirs }))
+            .await
+            .is(400);
+        p.ask("POST", "/transactions/delete", json!({ "ids": [a] }))
+            .await
+            .is(200);
+        other
+            .ask("POST", "/transactions/restore", json!({ "ids": [a] }))
+            .await
+            .is(404);
+    });
+}
+
+/// Five months of statement for a bank that also pays a SIP of 5,000.00 on the 10th. The one of month 3 isn't on it.
+fn five_months(account: &str) -> Value {
+    let day = |d: u32, m: u32| months_back(d, m).format("%d/%m/%Y").to_string();
+    let mut rows = String::new();
+    for m in (1..=5).rev() {
+        rows += &format!("{},Shop,-100.00\n", day(3, m));
+        if m != 3 {
+            rows += &format!("{},FUND HOUSE,-5000.00\n", day(10, m));
+        }
+        rows += &format!("{},Pay,8000.00\n", day(25, m));
+    }
+    statement(account, &rows, "")
+}
+
+#[test]
+fn instalments_from_before_the_first_transaction_leave_the_bank_alone() {
+    with_app(|app| async move {
+        let mut p = app.person().await;
+        let bank = p.account("bank", 1_000_000).await;
+        let (import, _) = p.import(five_months(&bank)).await;
+        let honest = p.balance(&bank).await;
+        assert_eq!(honest, 1_000_000 + 5 * 790_000 - 4 * 500_000);
+
+        // A deposit and a SIP that began long before anything recorded here.
+        let fd = json!({ "kind": "fd", "name": "FD", "from_account_id": bank, "amount_minor": 50_000_000, "start_on": months_back(20, 14) });
+        let fd = p.ask("POST", "/investments", fd).await.is(200);
+        assert_eq!(fd["invested_minor"], 50_000_000);
+        assert_eq!(p.balance(&bank).await, honest);
+        let sip = json!({ "kind": "sip", "name": "Fund", "from_account_id": bank, "amount_minor": 500_000,
+            "start_on": months_back(10, 12), "end_on": months_back(10, 1) });
+        let sip = p.ask("POST", "/investments", sip).await.is(200);
+        // All twelve count as put in. Four are on the statement; the bank has seen nothing of the other eight.
+        assert_eq!(sip["invested_minor"], 12 * 500_000);
+        assert_eq!(p.balance(&bank).await, honest);
+        assert_eq!(
+            (&sip["not_found_count"], &sip["not_found_minor"]),
+            (&json!(8), &json!(8 * 500_000))
+        );
+        let rule = sip["rule_id"].as_str().unwrap().to_string();
+        let missing = format!("/transactions?rule_id={rule}&uncounted=true");
+        let list = p.get(&missing).await;
+        assert_eq!(list["items"].as_array().unwrap().len(), 8);
+        assert!(list["items"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .all(|t| t["uncounted"] == true));
+
+        // Moving its start and moving it back changes nothing for the bank.
+        let path = format!("/investments/{}", sip["id"].as_str().unwrap());
+        for start in [months_back(10, 15), months_back(10, 12)] {
+            p.ask(
+                "PATCH",
+                &path,
+                json!({ "name": "Fund", "scope": "all", "start_on": start }),
+            )
+            .await
+            .is(200);
+            assert_eq!(p.balance(&bank).await, honest);
+        }
+
+        // One did leave this account after all, so the user says so, and takes it back.
+        let one = p.get(&missing).await["items"][0]["id"].clone();
+        let count = |on: bool| json!({ "ids": [one], "count": on });
+        let r = p
+            .ask("POST", "/transactions/count", count(true))
+            .await
+            .is(200);
+        assert_eq!(r["changed"], json!([one]));
+        assert_eq!(p.balance(&bank).await, honest - 500_000);
+        p.ask("POST", "/transactions/count", count(false))
+            .await
+            .is(200);
+        assert_eq!(p.balance(&bank).await, honest);
+
+        // Undoing the statement and deleting the plans leave no trace either.
+        p.ask("DELETE", &path, json!({})).await.is(200);
+        assert_eq!(p.balance(&bank).await, honest);
+        p.ask(
+            "DELETE",
+            &format!("/investments/{}", fd["id"].as_str().unwrap()),
+            json!({}),
+        )
+        .await
+        .is(200);
+        assert_eq!(p.balance(&bank).await, honest);
+        p.undo(&import).await;
+        assert_eq!(p.balance(&bank).await, 1_000_000);
+    });
+}
+
+#[test]
+fn a_statement_that_arrives_later_confirms_the_instalments_on_it() {
+    with_app(|app| async move {
+        let mut p = app.person().await;
+        // The plan comes first this time: the balance typed in is today's, so nothing in the past changes it.
+        let bank = p.account("bank", 1_000_000).await;
+        let sip = json!({ "kind": "sip", "name": "Fund", "from_account_id": bank, "amount_minor": 500_000,
+            "start_on": months_back(10, 12), "end_on": months_back(10, 1) });
+        let sip = p.ask("POST", "/investments", sip).await.is(200);
+        assert_eq!(p.balance(&bank).await, 1_000_000);
+        assert_eq!(sip["not_found_count"], 12);
+
+        // The statement brings four of them, once each, and what the account holds now follows from it.
+        let body = five_months(&bank);
+        let (import, seen) = p.import(body.clone()).await;
+        assert_eq!(seen["summary"]["to_import"], 10);
+        assert_eq!(
+            p.balance(&bank).await,
+            1_000_000 + 5 * 790_000 - 4 * 500_000
+        );
+        let plan = |all: Value| all["items"][0].clone();
+        let now = plan(p.get("/investments").await);
+        assert_eq!(
+            (&now["invested_minor"], &now["not_found_count"]),
+            (&json!(6_000_000), &json!(8))
+        );
+        // Once more: nothing is new, and undoing that changes nothing.
+        let (again, _) = p.import(body).await;
+        p.undo(&again).await;
+        assert_eq!(plan(p.get("/investments").await)["not_found_count"], 8);
+        assert_eq!(
+            p.balance(&bank).await,
+            1_000_000 + 5 * 790_000 - 4 * 500_000
+        );
+        p.undo(&import).await;
+        assert_eq!(plan(p.get("/investments").await)["not_found_count"], 12);
+        assert_eq!(p.balance(&bank).await, 1_000_000);
+
+        // A statement from further back, which says what the account held before it.
+        let day = |m| months_back(10, m).format("%d/%m/%Y").to_string();
+        let rows = format!(
+            "{},FUND HOUSE,-5000.00\n{},FUND HOUSE,-5000.00\n",
+            day(9),
+            day(8)
+        );
+        let around = "STATEMENT SUMMARY :-\nOpening Balance,Dr Count,Cr Count,Debits,Credits,Closing Bal\n\"30,000.00\",2,0,10000.00,0.00,\"20,000.00\"\n";
+        let d = p
+            .ask("POST", "/imports", statement(&bank, &rows, around))
+            .await
+            .is(201);
+        assert_eq!(d["balance"]["balance_with_statement_minor"], 2_000_000);
+        assert_eq!(d["balance"]["balance_with_keep_minor"], 0);
+        let path = format!("/imports/{}", d["batch"]["id"].as_str().unwrap());
+        p.ask(
+            "POST",
+            &format!("{path}/commit"),
+            json!({ "opening": "statement" }),
+        )
+        .await
+        .is(200);
+        assert_eq!(p.balance(&bank).await, 2_000_000);
+        assert_eq!(plan(p.get("/investments").await)["not_found_count"], 10);
+        p.undo(&path).await;
+        assert_eq!(p.balance(&bank).await, 1_000_000);
+    });
+}
+
+#[test]
+fn balances_lowered_by_old_instalments_before_this_can_be_corrected() {
+    with_app(|app| async move {
+        let mut p = app.person().await;
+        let bank = p.account("bank", 1_000_000).await;
+        p.import(five_months(&bank)).await;
+        let honest = p.balance(&bank).await;
+        let fd = json!({ "kind": "fd", "name": "FD", "from_account_id": bank, "amount_minor": 50_000_000, "start_on": months_back(20, 14) });
+        p.ask("POST", "/investments", fd).await.is(200);
+        // As earlier versions left it.
+        sqlx::query("UPDATE transactions SET uncounted = NULL")
+            .execute(&app.state.db)
+            .await
+            .unwrap();
+        assert_eq!(p.balance(&bank).await, honest - 50_000_000);
+
+        let old = p.get("/accounts/unconfirmed").await;
+        assert_eq!(old.as_array().unwrap().len(), 1);
+        assert_eq!(
+            (
+                &old[0]["account_id"],
+                &old[0]["count"],
+                &old[0]["effect_minor"],
+                &old[0]["balance_without_minor"]
+            ),
+            (&json!(bank), &json!(1), &json!(-50_000_000), &json!(honest))
+        );
+        // Someone else sees none of it and can't touch it.
+        let mut other = app.person().await;
+        assert_eq!(other.get("/accounts/unconfirmed").await, json!([]));
+        let path = format!("/accounts/{bank}/unconfirmed");
+        other
+            .ask("POST", &path, json!({ "count": false }))
+            .await
+            .is(404);
+
+        let r = p
+            .ask("POST", &path, json!({ "count": false }))
+            .await
+            .is(200);
+        assert_eq!(p.balance(&bank).await, honest);
+        assert_eq!(p.get("/accounts/unconfirmed").await, json!([]));
+        // Undo, and it isn't offered again: the user has decided.
+        p.ask(
+            "POST",
+            "/transactions/count",
+            json!({ "ids": r["changed"], "count": true }),
+        )
+        .await
+        .is(200);
+        assert_eq!(p.balance(&bank).await, honest - 50_000_000);
+        assert_eq!(p.get("/accounts/unconfirmed").await, json!([]));
+
+        // An entry on the bank's own statement always counts.
+        let shop = p
+            .get(&format!("/transactions?account_id={bank}&q=Shop"))
+            .await["items"][0]["id"]
+            .clone();
+        p.ask(
+            "POST",
+            "/transactions/count",
+            json!({ "ids": [shop], "count": false }),
+        )
+        .await
+        .is(400);
+    });
+}
+
+#[test]
+fn a_repeating_item_with_a_past_start_follows_the_same_rule() {
+    with_app(|app| async move {
+        let mut p = app.person().await;
+        let bank = p.account("bank", 1_000_000).await;
+        // The account's history starts here, by hand. No statement says what else happened.
+        p.entry(json!({ "kind": "expense", "amount_minor": 100, "account_id": bank, "occurred_on": months_back(5, 3) })).await;
+        let sub = json!({ "kind": "expense", "amount_minor": 1_000, "account_id": bank, "frequency": "monthly", "start_on": months_back(5, 6),
+            "end_on": months_back(5, 1), "mode": "auto_post", "subscription": { "service_name": "Gym" } });
+        p.ask("POST", "/recurring", sub).await.is(200);
+        // Three from before that are spending, but not money this account still had. Three since then are both.
+        assert_eq!(p.balance(&bank).await, 1_000_000 - 100 - 3 * 1_000);
+        let all = p.get("/transactions/totals?kind=expense").await;
+        assert_eq!(all["expense_minor"], 100 + 6 * 1_000);
+        // Between two accounts, each goes by its own history.
+        let savings = p.account("savings", 5_000).await;
+        let rule = json!({ "kind": "transfer", "amount_minor": 700, "account_id": bank, "to_account_id": savings, "frequency": "monthly",
+            "start_on": months_back(20, 2), "end_on": months_back(20, 1), "mode": "auto_post" });
+        p.ask("POST", "/recurring", rule).await.is(200);
+        assert_eq!(
+            p.balance(&bank).await,
+            1_000_000 - 100 - 3 * 1_000 - 2 * 700
+        );
+        assert_eq!(p.balance(&savings).await, 5_000);
+    });
+}
+
+fn today() -> chrono::NaiveDate {
+    (Utc::now() + chrono::Duration::minutes(330)).date_naive()
+}
+
+impl Person {
+    async fn told(&mut self) -> Vec<(String, String, String)> {
+        let all = self.get("/notifications").await;
+        let list = all
+            .as_array()
+            .or(all["items"].as_array())
+            .unwrap()
+            .iter()
+            .map(|n| {
+                let s = |k: &str| n[k].as_str().unwrap_or_default().to_string();
+                (s("kind"), s("message"), s("link"))
+            });
+        list.collect()
+    }
+}
+
+#[test]
+fn people_hear_in_time_about_what_is_coming() {
+    with_app(|app| async move {
+        let mut p = app.person().await;
+        let bank = p.account("bank", 50_000).await;
+        let soon = today() + chrono::Duration::days(2);
+        let rent = json!({ "kind": "expense", "amount_minor": 1_500_000, "account_id": bank, "payee": "Rent", "frequency": "monthly", "start_on": soon });
+        let rule = p.ask("POST", "/recurring", rent).await.is(200);
+        assert_eq!(rule["remind_days"], 3);
+        let quiet = json!({ "kind": "expense", "amount_minor": 100, "account_id": bank, "payee": "Quiet", "frequency": "monthly", "start_on": soon, "remind_days": 0 });
+        p.ask("POST", "/recurring", quiet).await.is(200);
+        let ask = json!({ "kind": "expense", "amount_minor": 200, "account_id": bank, "payee": "Maid", "frequency": "monthly", "start_on": today(), "mode": "confirm" });
+        p.ask("POST", "/recurring", ask).await.is(200);
+        let card = p.account("credit_card", -30_000).await;
+        p.ask(
+            "PATCH",
+            &format!("/accounts/{card}"),
+            json!({ "due_day": soon.day() }),
+        )
+        .await
+        .is(200);
+        p.ask(
+            "PATCH",
+            &format!("/accounts/{bank}"),
+            json!({ "low_balance_minor": 60_000 }),
+        )
+        .await
+        .is(200);
+        let fd = json!({ "kind": "fd", "name": "My FD", "from_account_id": bank, "amount_minor": 1_000, "start_on": months_back(5, 3), "maturity_on": soon });
+        p.ask("POST", "/investments", fd).await.is(200);
+
+        for _ in 0..2 {
+            crate::reminders::run(&app.state.db).await.unwrap();
+            crate::reminders::run_forecasts(&app.state).await.unwrap();
+        }
+        let told = p.told().await;
+        for (kind, words, link) in [
+            ("bill", "Rent: ₹15,000.00 is due on", "/recurring"),
+            ("confirm", "Maid: ₹2.00 is due today", "/recurring"),
+            ("card_due", "You owe ₹300.00", "/accounts"),
+            (
+                "low_balance",
+                "below the ₹600.00",
+                "/transactions?account_id=",
+            ),
+            ("maturity", "My FD matures on", "/investments"),
+            ("forecast", "may go below zero on", "/forecast"),
+        ] {
+            let of: Vec<_> = told.iter().filter(|t| t.0 == kind).collect();
+            assert_eq!(of.len(), 1, "{kind}: {told:?}");
+            assert!(
+                of[0].1.contains(words) && of[0].2.starts_with(link),
+                "{:?}",
+                of[0]
+            );
+        }
+        assert!(!told.iter().any(|t| t.1.contains("Quiet")));
+
+        // A limit can be taken away again, and a wrong day is refused.
+        let a = p
+            .ask(
+                "PATCH",
+                &format!("/accounts/{bank}"),
+                json!({ "low_balance_minor": null }),
+            )
+            .await
+            .is(200);
+        assert_eq!(a["low_balance_minor"], Value::Null);
+        p.ask(
+            "PATCH",
+            &format!("/accounts/{card}"),
+            json!({ "due_day": 32 }),
+        )
+        .await
+        .is(400);
+    });
+}
+
+#[test]
+fn a_loan_goes_down_by_its_emi_less_the_interest() {
+    with_app(|app| async move {
+        let mut p = app.person().await;
+        let bank = p.account("bank", 10_000_000).await;
+        // 1,00,000 at 12%: 1,000 of the first EMI is interest.
+        let loan = json!({ "name": "Car loan", "owed_minor": 10_000_000, "annual_rate": 12.0, "emi_minor": 888_488, "next_emi_on": today(),
+            "from_account_id": bank, "borrowed_minor": 15_000_000 });
+        let mut low = loan.clone();
+        low["emi_minor"] = json!(100_000);
+        let no = p.ask("POST", "/loans", low).await;
+        assert!(no.message().contains("₹1,000.00 a month"), "{}", no.body);
+        no.is(400);
+        assert_eq!(p.get("/accounts").await.as_array().unwrap().len(), 1);
+
+        let l = p.ask("POST", "/loans", loan).await.is(200);
+        let owed = 10_000_000 + 100_000 - 888_488;
+        assert_eq!(l["owed_minor"], owed);
+        assert_eq!(l["interest_paid_minor"], 100_000);
+        assert_eq!(l["emis_left"], 11);
+        assert_eq!(p.balance(&bank).await, 10_000_000 - 888_488);
+        // Only the interest is spending.
+        let all = p.get("/transactions/totals?kind=expense").await;
+        assert_eq!(all["expense_minor"], 100_000);
+        let id = l["id"].as_str().unwrap().to_string();
+        // Nothing twice.
+        crate::loans::charge_all(&app.state.db, None, None)
+            .await
+            .unwrap();
+        assert_eq!(p.get("/loans").await[0]["owed_minor"], owed);
+
+        let s = p
+            .get(&format!("/loans/{id}/schedule?extra_minor=1000000"))
+            .await;
+        assert!(
+            s["emis_saved"].as_i64().unwrap() > 4 && s["interest_saved_minor"].as_i64() > Some(0)
+        );
+
+        // Its parts can't be taken away from under it.
+        let account = l["account_id"].as_str().unwrap().to_string();
+        p.ask("DELETE", &format!("/accounts/{account}"), Value::Null)
+            .await
+            .is(409);
+        p.ask(
+            "PATCH",
+            &format!("/accounts/{account}"),
+            json!({ "type": "bank" }),
+        )
+        .await
+        .is(409);
+        let mut other = app.person().await;
+        other
+            .ask("DELETE", &format!("/loans/{id}"), Value::Null)
+            .await
+            .is(404);
+
+        // What the lender says, and an extra payment that leaves less than one EMI.
+        let l = p
+            .ask(
+                "PATCH",
+                &format!("/loans/{id}"),
+                json!({ "owed_minor": 600_000, "annual_rate": 10.0 }),
+            )
+            .await
+            .is(200);
+        assert_eq!(
+            (&l["owed_minor"], &l["emis_left"]),
+            (&json!(600_000), &json!(1))
+        );
+        let next = p.get("/recurring/upcoming?days=60").await.to_string();
+        assert!(next.contains("605000"), "{next}");
+        // Paid off early: it closes and no EMI follows.
+        let pay = format!("/loans/{id}/pay");
+        let more = json!({ "amount_minor": 610_000, "from_account_id": bank });
+        p.ask("POST", &pay, more.clone()).await.is(400);
+        let mut all = more;
+        all["close"] = json!(true);
+        p.ask("POST", &pay, all.clone()).await.is(200);
+        p.ask("POST", &pay, all).await.is(409);
+        assert_eq!(p.balance(&bank).await, 10_000_000 - 888_488 - 610_000);
+        let l = p.get("/loans").await[0].clone();
+        assert_eq!(
+            (&l["status"], &l["next_emi_on"]),
+            (&json!("closed"), &Value::Null)
+        );
+        assert_eq!(l["interest_paid_minor"], 110_000);
+        assert_eq!(p.balance(&account).await, 0);
+        assert!(p.told().await.iter().any(|t| t.1.contains("is paid off")));
+    });
+}
+
+#[test]
+fn a_loan_can_start_from_the_emis_left() {
+    with_app(|app| async move {
+        let mut p = app.person().await;
+        let bank = p.account("bank", 10_000_000).await;
+        let mut loan = json!({ "name": "Loan", "owed_minor": 10_000_000, "emi_minor": 888_488, "next_emi_on": today() + chrono::Duration::days(3), "from_account_id": bank });
+        p.ask("POST", "/loans", loan.clone()).await.is(400);
+        loan["emis_left"] = json!(11);
+        p.ask("POST", "/loans", loan.clone()).await.is(400);
+        loan["emis_left"] = json!(12);
+        let l = p.ask("POST", "/loans", loan).await.is(200);
+        assert_eq!(l["emis_left"], 12);
+        let r = l["annual_rate"].as_f64().unwrap();
+        assert!((11.9..12.1).contains(&r), "{r}");
+    });
+}
+
+#[test]
+fn emis_from_before_a_loan_was_added_can_belong_to_it() {
+    with_app(|app| async move {
+        let mut p = app.person().await;
+        let bank = p.account("bank", 10_000_000).await;
+        app.age_accounts().await;
+        for m in 0..6 {
+            p.entry(json!({ "kind": "expense", "amount_minor": 888_488, "account_id": bank, "occurred_on": months_back(5, m), "payee": format!("ACH BAJAJ {m}") })).await;
+        }
+        // This one is not part of the row without a gap.
+        p.entry(json!({ "kind": "expense", "amount_minor": 888_488, "account_id": bank, "occurred_on": months_back(5, 7), "payee": "ACH BAJAJ" })).await;
+        let next = months_back(5, 0) + Months::new(1);
+        let q = format!("/loans/past-emis?account_id={bank}&amount_minor=888488&next_on=");
+        assert_eq!(p.get(&format!("{q}{next}")).await["count"], 6);
+        let held = p.balance(&bank).await;
+        let before = rows(&app.state.db).await;
+        let loan = json!({ "name": "Car", "owed_minor": 5_149_209, "annual_rate": 12, "emi_minor": 888_488, "next_emi_on": next, "from_account_id": bank, "past_emis": true });
+        let l = p.ask("POST", "/loans", loan).await.is(200);
+        let interest = l["interest_paid_minor"].as_i64().unwrap();
+        assert_eq!(l["owed_minor"], 5_149_209);
+        // 1,00,000 at 12% a year: the first six months cost 4,801.37.
+        assert!((480_135..=480_139).contains(&interest), "{interest}");
+        // The bank paid the same. Only the interest, and the EMI from before the gap, is spending.
+        assert_eq!(p.balance(&bank).await, held);
+        let t = p.get("/transactions/totals?kind=expense").await;
+        assert_eq!(t["expense_minor"], 888_488 + interest);
+        let id = l["id"].as_str().unwrap();
+        p.ask("DELETE", &format!("/loans/{id}"), Value::Null)
+            .await
+            .is(200);
+        let t = p.get("/transactions/totals?kind=expense").await;
+        assert_eq!(t["expense_minor"], 7 * 888_488);
+        let after = rows(&app.state.db).await;
+        for t in ["accounts", "loans", "recurring_rules"] {
+            assert_eq!(after[t], before[t], "{t}");
+        }
+    });
+}
+
+#[test]
+fn a_plan_can_use_the_account_its_transfers_went_to() {
+    with_app(|app| async move {
+        let mut p = app.person().await;
+        let bank = p.account("bank", 10_000_000).await;
+        let fund = p.account("investment", 0).await;
+        app.age_accounts().await;
+        for m in 1..=4 {
+            p.entry(json!({ "kind": "transfer", "amount_minor": 500_000, "account_id": bank, "to_account_id": fund, "occurred_on": months_back(5, m) })).await;
+        }
+        let held = p.balance(&bank).await;
+        let plan = json!({ "kind": "sip", "name": "SIP", "from_account_id": bank, "account_id": fund, "amount_minor": 500_000, "start_on": months_back(5, 4), "end_on": months_back(5, 1) });
+        let made = p.ask("POST", "/investments", plan.clone()).await.is(200);
+        assert_eq!(
+            (&made["invested_minor"], &made["not_found_count"]),
+            (&json!(2_000_000), &json!(0))
+        );
+        assert_eq!(p.balance(&bank).await, held);
+        p.ask("POST", "/investments", plan).await.is(400);
+        let gone = p
+            .ask(
+                "DELETE",
+                &format!("/investments/{}", made["id"].as_str().unwrap()),
+                Value::Null,
+            )
+            .await
+            .is(200);
+        assert_eq!(gone["account_kept"], true);
+        // The transfers are what they were.
+        assert_eq!(p.balance(&fund).await, 2_000_000);
+        assert_eq!(p.balance(&bank).await, held);
+        let t = p.get("/transactions/totals?kind=expense").await;
+        assert_eq!(t["expense_minor"], 0);
+    });
+}
+
+#[test]
+fn card_bills_and_deposits_that_mature_are_foreseen() {
+    with_app(|app| async move {
+        let mut p = app.person().await;
+        let bank = p.account("bank", 10_000_000).await;
+        let card = p.account("credit_card", 0).await;
+        let due = today() + chrono::Duration::days(5);
+        let day = chrono::Datelike::day(&due);
+        p.ask(
+            "PATCH",
+            &format!("/accounts/{card}"),
+            json!({ "due_day": day }),
+        )
+        .await
+        .is(200);
+        p.entry(json!({ "kind": "expense", "amount_minor": 700_000, "account_id": card, "occurred_on": today() - chrono::Duration::days(10) })).await;
+        let f = p.get("/forecast?days=7").await;
+        assert_eq!(f["items"][0]["delta_minor"], -700_000);
+        assert_eq!(f["safe_to_spend"]["committed_minor"], 700_000);
+        let f = p.get("/forecast?days=60").await;
+        assert!(f["items"].to_string().contains("(estimate)"));
+        let fd = json!({ "kind": "fd", "name": "FD", "from_account_id": bank, "amount_minor": 1_000_000, "start_on": months_back(5, 3), "maturity_on": due });
+        p.ask("POST", "/investments", fd).await.is(200);
+        let up = p.get("/recurring/upcoming?days=30").await;
+        let kinds: Vec<&str> = up
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|u| u["kind"].as_str().unwrap())
+            .collect();
+        assert_eq!(kinds, ["card_bill", "maturity"]);
+        // The later bills are the same ones that the forecast has.
+        let up = p.get("/recurring/upcoming?days=60").await;
+        let later = |u: &&Value| u["kind"] == "card_bill" && u["estimate"] == true;
+        assert_eq!(up.as_array().unwrap().iter().filter(later).count(), 1);
+        // What follows a bill in the bank has the bill taken off.
+        let held = p.balance(&bank).await;
+        let rent = json!({ "kind": "expense", "amount_minor": 100_000, "account_id": bank, "frequency": "monthly", "start_on": due + chrono::Duration::days(2), "payee": "Rent" });
+        let rent = p.ask("POST", "/recurring", rent).await.is(200);
+        let up = p.get("/recurring/upcoming?days=20").await;
+        let row = up
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|u| u["label"] == "Rent")
+            .unwrap()
+            .clone();
+        assert_eq!(row["projected_balance_minor"], held - 700_000 - 100_000);
+        p.ask(
+            "DELETE",
+            &format!("/recurring/{}", rent["id"].as_str().unwrap()),
+            Value::Null,
+        )
+        .await
+        .is(200);
+        // A repeating transfer that pays the card is the plan.
+        let rule = json!({ "kind": "transfer", "amount_minor": 700_000, "account_id": bank, "to_account_id": card, "frequency": "monthly", "start_on": due });
+        p.ask("POST", "/recurring", rule).await.is(200);
+        let up = p.get("/recurring/upcoming?days=30").await.to_string();
+        assert!(!up.contains("card_bill"), "{up}");
+    });
+}
+
+#[test]
+fn money_back_in_the_bank_can_lower_the_spending_it_undoes() {
+    with_app(|app| async move {
+        let mut p = app.person().await;
+        let bank = p.account("bank", 1_000_000).await;
+        let food = p.category("Groceries").await;
+        p.entry(json!({ "kind": "expense", "amount_minor": 240_000, "account_id": bank, "occurred_on": today(), "category_id": food })).await;
+        let back = p.entry(json!({ "kind": "income", "amount_minor": 120_000, "account_id": bank, "occurred_on": today(), "category_id": food, "payee": "Friend" })).await;
+        assert_eq!(p.balance(&bank).await, 1_000_000 - 120_000);
+        let d = p
+            .get(&format!("/reports/dashboard?from={0}&to={0}", today()))
+            .await;
+        assert_eq!(
+            (&d["income_minor"], &d["expense_minor"], &d["refunds_minor"]),
+            (&json!(0), &json!(120_000), &json!(120_000))
+        );
+        // It can move to another spending category with others, and be income after all.
+        let fun = p.category("Dining out").await;
+        let set = |c: Value| json!({ "ids": [back], "category_id": c });
+        p.ask("POST", "/transactions/categorize", set(json!(fun)))
+            .await
+            .is(200);
+        p.ask("POST", "/transactions/categorize", set(Value::Null))
+            .await
+            .is(200);
+        let t = p.get("/transactions/totals").await;
+        assert_eq!(t["income_minor"], 120_000);
+    });
+}
+
+#[test]
+fn deleting_a_loan_puts_everything_back() {
+    with_app(|app| async move {
+        let mut p = app.person().await;
+        let bank = p.account("bank", 10_000_000).await;
+        let before = rows(&app.state.db).await;
+        let loan = json!({ "name": "Loan", "owed_minor": 1_000_000, "annual_rate": 12, "emi_minor": 100_000, "next_emi_on": today(), "from_account_id": bank });
+        let l = p.ask("POST", "/loans", loan).await.is(200);
+        p.ask(
+            "DELETE",
+            &format!("/loans/{}", l["id"].as_str().unwrap()),
+            Value::Null,
+        )
+        .await
+        .is(200);
+        assert_eq!(p.balance(&bank).await, 10_000_000);
+        let after = rows(&app.state.db).await;
+        for t in ["accounts", "loans", "recurring_rules"] {
+            assert_eq!(after[t], before[t], "{t}");
+        }
+    });
+}
+
+#[test]
+fn money_back_from_a_deposit_is_the_deposit_and_its_interest() {
+    with_app(|app| async move {
+        let mut p = app.person().await;
+        let bank = p.account("bank", 20_000_000).await;
+        app.age_accounts().await;
+        let fd = json!({ "kind": "fd", "name": "FD", "from_account_id": bank, "amount_minor": 10_000_000, "start_on": months_back(5, 12), "maturity_on": months_back(5, 0) });
+        let plan = p.ask("POST", "/investments", fd).await.is(200);
+        let id = plan["id"].as_str().unwrap();
+        // The bank already shows it.
+        let credit = p.entry(json!({ "kind": "income", "amount_minor": 10_700_000, "account_id": bank, "occurred_on": months_back(5, 0), "payee": "FD PROCEEDS" })).await;
+        let held = p.balance(&bank).await;
+        let back = json!({ "to_account_id": bank, "amount_minor": 10_700_000, "on": months_back(5, 0), "close": true });
+        let path = format!("/investments/{id}/withdraw");
+        let done = p.ask("POST", &path, back.clone()).await.is(200);
+        assert_eq!(
+            (&done["status"], &done["invested_minor"]),
+            (&json!("closed"), &json!(0))
+        );
+        assert_eq!(p.balance(&bank).await, held);
+        let t = p.get(&format!("/transactions/{credit}")).await;
+        assert_eq!(t["kind"], "transfer");
+        let all = p.get("/transactions/totals?kind=income").await;
+        assert_eq!(all["income_minor"], 700_000);
+        p.ask("POST", &path, back).await.is(409);
+        // Taken back: without the transfer and the interest, the deposit is there again.
+        for q in ["kind=income", "kind=transfer&amount_from=107000"] {
+            let t = p.get(&format!("/transactions?{q}")).await["items"][0]["id"].clone();
+            p.ask(
+                "DELETE",
+                &format!("/transactions/{}", t.as_str().unwrap()),
+                Value::Null,
+            )
+            .await;
+        }
+        let open = p
+            .ask("POST", &format!("/investments/{id}/resume"), json!({}))
+            .await
+            .is(200);
+        assert_eq!(
+            (&open["status"], &open["invested_minor"]),
+            (&json!("ended"), &json!(10_000_000))
+        );
+        p.ask(
+            "POST",
+            &path,
+            json!({ "to_account_id": bank, "amount_minor": 1, "on": today() + chrono::Duration::days(1) }),
+        )
+        .await
+        .is(400);
+    });
+}
+
+#[test]
+fn an_imported_deposit_is_found_and_becomes_a_plan() {
+    with_app(|app| async move {
+        let mut p = app.person().await;
+        let mut other = app.person().await;
+        let bank = p.account("bank", 20_000_000).await;
+        app.age_accounts().await;
+        let (open, end) = (months_back(5, 9), months_back(5, 3));
+        for (kind, amount, on, payee) in [
+            ("expense", 10_000_000, open, "FD Booking"),
+            ("income", 60_000, months_back(5, 6), "FD Interest"),
+            ("income", 10_350_000, end, "FD Closure Proceeds"),
+            ("expense", 5_000_000, months_back(5, 1), "Fixed Deposit"),
+            ("expense", 5_000_000, end, "Croma"),
+        ] {
+            p.entry(json!({ "kind": kind, "amount_minor": amount, "account_id": bank, "occurred_on": on, "payee": payee })).await;
+        }
+        let held = p.balance(&bank).await;
+        assert_eq!(other.get("/investments/found").await, json!([]));
+        let found = p.get("/investments/found").await;
+        assert_eq!(found.as_array().unwrap().len(), 2, "{found}");
+        assert_eq!(found[0]["back_minor"], Value::Null);
+        assert_eq!(found[1]["back_minor"], 10_350_000);
+        let key = format!("fd:{}", found[0]["transaction_id"].as_str().unwrap());
+        p.ask(
+            "POST",
+            "/recurring/suggestions/dismiss",
+            json!({ "key": key }),
+        )
+        .await
+        .is(200);
+
+        let fd = json!({ "kind": "fd", "name": "FD", "from_account_id": bank, "amount_minor": 10_000_000, "start_on": open });
+        let plan = p.ask("POST", "/investments", fd).await.is(200);
+        assert_eq!(p.get("/investments/found").await, json!([]));
+        let finished = |all: Value, id: Value| {
+            let a = all.as_array().unwrap().iter().find(|a| a["id"] == id);
+            a.unwrap()["finished"].clone()
+        };
+        let account = plan["account_id"].clone();
+        assert_eq!(finished(p.get("/accounts").await, account.clone()), false);
+        let back =
+            json!({ "to_account_id": bank, "amount_minor": 10_350_000, "on": end, "close": true });
+        let path = format!("/investments/{}/withdraw", plan["id"].as_str().unwrap());
+        let done = p.ask("POST", &path, back).await.is(200);
+        assert_eq!(
+            (&done["put_in_minor"], &done["earned_minor"]),
+            (&json!(10_000_000), &json!(350_000))
+        );
+        assert_eq!(finished(p.get("/accounts").await, account), true);
+        // Only what the entries are changed. No money appeared or went.
+        assert_eq!(p.balance(&bank).await, held);
+        let all = p.get("/transactions/totals?kind=income").await;
+        assert_eq!(all["income_minor"], 410_000);
+    });
+}
+
+#[test]
+fn tags_import_rules_and_deleted_entries_can_be_managed() {
+    with_app(|app| async move {
+        let mut p = app.person().await;
+        let mut other = app.person().await;
+        let bank = p.account("bank", 0).await;
+        let empty = p.account("cash", 0).await;
+        let mut ids = vec![];
+        for tags in [json!(["trip"]), json!(["trips", "trip"]), json!(["trips"])] {
+            ids.push(p.entry(json!({ "kind": "expense", "amount_minor": 100, "account_id": bank, "occurred_on": today(), "tags": tags })).await);
+        }
+        let tags = p.get("/tags/usage").await;
+        assert_eq!(
+            (&tags[0]["name"], &tags[0]["count"]),
+            (&json!("trip"), &json!(2))
+        );
+        let trip = format!("/tags/{}", tags[0]["id"].as_str().unwrap());
+        other
+            .ask("PATCH", &trip, json!({ "name": "x" }))
+            .await
+            .is(404);
+        let r = p
+            .ask("PATCH", &trip, json!({ "name": "Trips" }))
+            .await
+            .is(200);
+        assert_eq!(r["merged"], true);
+        let tags = p.get("/tags/usage").await;
+        assert_eq!(tags.as_array().unwrap().len(), 1);
+        assert_eq!(tags[0]["count"], 3);
+        p.ask(
+            "DELETE",
+            &format!("/tags/{}", tags[0]["id"].as_str().unwrap()),
+            Value::Null,
+        )
+        .await
+        .is(200);
+
+        let food = p.category("Groceries").await;
+        let rule = json!({ "pattern": " Corner  SHOP ", "category_id": food });
+        let r = p.ask("POST", "/category-rules", rule.clone()).await.is(200);
+        assert_eq!(r["pattern"], "corner shop");
+        p.ask("POST", "/category-rules", rule.clone()).await.is(409);
+        other.ask("POST", "/category-rules", rule).await.is(400);
+        let path = format!("/category-rules/{}", r["id"].as_str().unwrap());
+        other.ask("DELETE", &path, Value::Null).await.is(404);
+        p.ask("DELETE", &path, Value::Null).await.is(200);
+
+        let moved = p.entry(json!({ "kind": "transfer", "amount_minor": 70, "account_id": bank, "to_account_id": empty, "occurred_on": today() })).await;
+        for id in [&ids[0], &moved] {
+            p.ask("DELETE", &format!("/transactions/{id}"), Value::Null)
+                .await;
+        }
+        let gone = p.get("/transactions/deleted").await;
+        assert_eq!(gone["items"].as_array().unwrap().len(), 2, "{gone}");
+        p.ask(
+            "POST",
+            &format!("/transactions/{}/restore", ids[0]),
+            json!({}),
+        )
+        .await;
+        let gone = p.get("/transactions/deleted").await;
+        assert_eq!(gone["items"].as_array().unwrap().len(), 1);
+
+        // An account nothing uses can go, and one in use says why not.
+        let no = p
+            .ask("DELETE", &format!("/accounts/{bank}"), Value::Null)
+            .await;
+        assert!(no.message().contains("3 transactions"), "{}", no.body);
+        no.is(409);
+        other
+            .ask("DELETE", &format!("/accounts/{empty}"), Value::Null)
+            .await
+            .is(404);
+        p.ask("DELETE", &format!("/accounts/{empty}"), Value::Null)
+            .await
+            .is(200);
+        assert_eq!(p.get("/accounts").await.as_array().unwrap().len(), 1);
+    });
+}
+
+#[test]
+fn a_salary_is_suggested_as_regular_income() {
+    with_app(|app| async move {
+        let mut p = app.person().await;
+        let bank = p.account("bank", 0).await;
+        let card = p.account("credit_card", 0).await;
+        for m in 0..4 {
+            for (account, amount) in [(&bank, 19_300_000), (&card, 50_000)] {
+                p.entry(json!({ "kind": "income", "amount_minor": amount, "account_id": account, "occurred_on": months_back(1, m), "payee": "NEFT ACME PAYROLL" })).await;
+            }
+        }
+        // Money back on a card is a refund, not income.
+        let all = p.get("/recurring/suggestions").await;
+        assert_eq!(all.as_array().unwrap().len(), 1, "{all}");
+        let s = &all[0];
+        assert_eq!(
+            (&s["kind"], &s["occurrences"]),
+            (&json!("income"), &json!(4))
+        );
+        // It is no payment, so Insights does not warn about it.
+        let odd = p.get("/insights/anomalies").await.to_string();
+        assert!(!odd.contains("untracked_recurring"), "{odd}");
+        let rule = json!({ "kind": "income", "amount_minor": 19_300_000, "account_id": bank, "payee": "Salary", "frequency": "monthly", "start_on": s["next_on"], "from_transaction": s["transaction_id"], "mode": "confirm" });
+        p.ask("POST", "/recurring", rule).await.is(200);
+        assert_eq!(p.get("/recurring/suggestions").await, json!([]));
+        let f = p.get("/forecast?days=60").await;
+        assert_eq!(f["items"][0]["delta_minor"], 19_300_000);
+    });
+}
+
+#[test]
+fn a_deposit_that_came_back_is_closed_when_its_plan_is_added_later() {
+    with_app(|app| async move {
+        let mut p = app.person().await;
+        let bank = p.account("bank", 20_000_000).await;
+        let fund = p.account("investment", 0).await;
+        let (start, end) = (months_back(5, 10), months_back(5, 1));
+        let mv = |from: &str, to: &str, n: i64, on: chrono::NaiveDate| json!({ "kind": "transfer", "amount_minor": n, "account_id": from, "to_account_id": to, "occurred_on": on });
+        p.entry(mv(&bank, &fund, 10_000_000, start)).await;
+        p.entry(mv(&fund, &bank, 10_512_000, end)).await;
+        p.entry(json!({ "kind": "income", "amount_minor": 512_000, "account_id": fund, "occurred_on": end })).await;
+        let fd = json!({ "kind": "fd", "name": "FD", "from_account_id": bank, "account_id": fund, "amount_minor": 10_000_000, "start_on": start });
+        let mut late = fd.clone();
+        late["start_on"] = json!(today());
+        p.ask("POST", "/investments", late).await.is(400);
+        p.ask("POST", "/investments", fd).await.is(200);
+        let plan = p.get("/investments").await["items"][0].clone();
+        assert_eq!(
+            (
+                &plan["status"],
+                &plan["put_in_minor"],
+                &plan["earned_minor"],
+                &plan["invested_minor"]
+            ),
+            (
+                &json!("closed"),
+                &json!(10_000_000),
+                &json!(512_000),
+                &json!(0)
+            )
+        );
+        let a = p.get("/accounts").await;
+        let a = a
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|a| a["id"] == fund.as_str())
+            .unwrap();
+        assert_eq!(a["finished"], true);
+    });
+}
+
+#[test]
+fn an_import_row_can_be_money_back_on_a_spending_category() {
+    with_app(|app| async move {
+        let mut p = app.person().await;
+        let bank = p.account("bank", 0).await;
+        let tax = p.category("Income tax").await;
+        let body = statement(
+            &bank,
+            "05/06/2026,Tax office,1143.00\n06/06/2026,Friend,70.00\n",
+            "",
+        );
+        let d = p.ask("POST", "/imports", body).await.is(201);
+        let path = format!("/imports/{}", d["batch"]["id"].as_str().unwrap());
+        let ids: Vec<Value> = d["rows"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|r| r["id"].clone())
+            .collect();
+        // Among many rows it stays a mistake.
+        let all = p
+            .ask("PATCH", &path, json!({ "ids": ids, "category_id": tax }))
+            .await
+            .is(200);
+        assert_ne!(all["rows"][0]["category_id"], tax.as_str());
+        let one = p
+            .ask(
+                "PATCH",
+                &path,
+                json!({ "ids": [ids[0]], "category_id": tax }),
+            )
+            .await
+            .is(200);
+        assert_eq!(one["rows"][0]["category_id"], tax.as_str());
+        p.ask("POST", &format!("{path}/commit"), json!({}))
+            .await
+            .is(200);
+        let d = p
+            .get("/reports/dashboard?from=2026-06-01&to=2026-06-30")
+            .await;
+        assert_eq!(
+            (&d["income_minor"], &d["refunds_minor"]),
+            (&json!(7_000), &json!(114_300))
+        );
+    });
+}
+
+#[test]
+fn cash_from_a_machine_is_offered_as_a_transfer() {
+    with_app(|app| async move {
+        let mut p = app.person().await;
+        let bank = p.account("bank", 0).await;
+        let body = statement(&bank, "05/06/2026,ATM WDL 0042 MG ROAD,-2000.00\n06/06/2026,ATM ANNUAL FEE,-200.00\n07/06/2026,ATMOSPHERE CAFE,-90.00\n08/06/2026,CREDIT CARD PAYMENT AUTOPAY,-900.00\n09/06/2026,UPI-FRESH MART-payment,-80.00\n10/06/2026,DEBIT CARD PAYMENT SHOP,-70.00\n", "");
+        let d = p.ask("POST", "/imports", body).await.is(201);
+        let offered: Vec<&Value> = d["rows"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|r| &r["looks_like_transfer"])
+            .collect();
+        assert_eq!(offered, [true, false, false, true, false, false]);
+    });
+}
+
+#[test]
+fn a_deleted_half_comes_back_and_joins_the_half_that_stayed() {
+    with_app(|app| async move {
+        let mut p = app.person().await;
+        let bank = p.account("bank", 1_000_000).await;
+        let cash = p.account("cash", 0).await;
+        let file = |rows: &str| statement(&bank, rows, "");
+        let d = p
+            .ask(
+                "POST",
+                "/imports",
+                file("05/06/2026,ATM WDL MG ROAD,-2000.00\n"),
+            )
+            .await
+            .is(201);
+        let path = format!("/imports/{}", d["batch"]["id"].as_str().unwrap());
+        assert_eq!(d["rows"][0]["usual_transfer_account_id"], Value::Null);
+        let to = json!({ "ids": [d["rows"][0]["id"]], "transfer_account_id": cash });
+        p.ask("PATCH", &path, to).await.is(200);
+        p.ask("POST", &format!("{path}/commit"), json!({}))
+            .await
+            .is(200);
+        let held = (p.balance(&bank).await, p.balance(&cash).await);
+        let half = p.on(&cash).await[0]["id"].as_str().unwrap().to_string();
+        let gone = p
+            .ask("DELETE", &format!("/transactions/{half}"), Value::Null)
+            .await
+            .is(200);
+        assert!(gone["kept_on"].is_string());
+        p.ask(
+            "POST",
+            &format!("/transactions/{half}/restore"),
+            Value::Null,
+        )
+        .await
+        .is(200);
+        assert_eq!((p.balance(&bank).await, p.balance(&cash).await), held);
+        assert_eq!(p.on(&bank).await[0]["kind"], "transfer");
+        assert_eq!(p.get("/transactions/totals").await["expense_minor"], 0);
+        // When the half that stayed has changed since, the two are not the same money.
+        p.ask("DELETE", &format!("/transactions/{half}"), Value::Null)
+            .await
+            .is(200);
+        let left = p.on(&bank).await[0]["id"].as_str().unwrap().to_string();
+        p.ask("DELETE", &format!("/transactions/{left}"), Value::Null)
+            .await
+            .is(200);
+        p.ask(
+            "POST",
+            &format!("/transactions/{half}/restore"),
+            Value::Null,
+        )
+        .await
+        .is(409);
+        p.ask(
+            "POST",
+            &format!("/transactions/{left}/restore"),
+            Value::Null,
+        )
+        .await
+        .is(200);
+        p.ask(
+            "POST",
+            &format!("/transactions/{half}/restore"),
+            Value::Null,
+        )
+        .await
+        .is(200);
+        assert_eq!((p.balance(&bank).await, p.balance(&cash).await), held);
+        // The next statement knows where this money goes.
+        let d = p
+            .ask(
+                "POST",
+                "/imports",
+                file("05/07/2026,ATM WDL MG ROAD,-1000.00\n"),
+            )
+            .await
+            .is(201);
+        assert_eq!(d["rows"][0]["usual_transfer_account_id"], cash.as_str());
+    });
+}
+
+#[test]
+fn a_reminder_to_confirm_goes_when_it_is_confirmed() {
+    with_app(|app| async move {
+        let mut p = app.person().await;
+        let bank = p.account("bank", 1_000_000).await;
+        p.ask("POST", "/recurring", json!({ "kind": "expense", "amount_minor": 180_000, "account_id": bank, "payee": "Power", "frequency": "monthly", "start_on": today(), "mode": "confirm" })).await.is(200);
+        crate::reminders::run(&app.state.db).await.unwrap();
+        let unread = |n: Value| {
+            n.as_array()
+                .unwrap()
+                .iter()
+                .filter(|x| x["kind"] == "confirm" && x["read_at"].is_null())
+                .count()
+        };
+        assert_eq!(unread(p.get("/notifications").await), 1);
+        let due = p.get("/recurring/pending").await[0]["id"]
+            .as_str()
+            .unwrap()
+            .to_string();
+        p.ask(
+            "POST",
+            &format!("/recurring/occurrences/{due}/confirm"),
+            json!({}),
+        )
+        .await
+        .is(200);
+        assert_eq!(unread(p.get("/notifications").await), 0);
     });
 }

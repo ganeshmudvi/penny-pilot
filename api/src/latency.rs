@@ -265,8 +265,8 @@ pub async fn watch(s: &AppState) -> AppResult<()> {
     for (what, message) in found {
         tracing::error!(alert = what, "{message}");
         sqlx::query(
-            "INSERT INTO notifications (user_id, kind, message, dedupe_key)
-             SELECT id, 'system', $1, 'system:' || $2 || ':' || (extract(epoch FROM now())::bigint / 21600)
+            "INSERT INTO notifications (user_id, kind, message, dedupe_key, link)
+             SELECT id, 'system', $1, 'system:' || $2 || ':' || (extract(epoch FROM now())::bigint / 21600), '/admin'
              FROM users WHERE is_admin AND disabled_at IS NULL
              ON CONFLICT (user_id, dedupe_key) DO NOTHING",
         )

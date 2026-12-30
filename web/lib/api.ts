@@ -169,7 +169,17 @@ export interface Account {
   opening_balance_minor: number; balance_minor: number; archived: boolean;
   /** Credit cards only. Available credit = limit + balance (balance is negative when money is owed). */
   credit_limit_minor: number | null;
+  /** Credit cards only: the day of the month a bill is due. */
+  due_day: number | null;
+  /** The user is told when the balance is below this. */
+  low_balance_minor: number | null;
+  /** The plan or loan that owns it, and where it is changed. */
+  belongs_to: "investment" | "loan" | null;
+  /** Its loan is paid off or its plan is closed, and nothing is left in it. Kept for its history. */
+  finished: boolean;
 }
+/** Accounts that new entries can go on. */
+export const inUse = (a: Account) => !a.archived && !a.finished;
 export interface Category {
   id: string; parent_id: string | null; name: string; kind: "income" | "expense";
   icon: string | null; color: string | null;
@@ -181,13 +191,19 @@ export interface Txn {
   counterpart_account_id: string | null; counterpart_account_name: string | null;
   recurring_rule_id: string | null; tags: string[];
   /** The repeating item it is a payment of. */
-  recurring_type: "subscription" | "investment" | "regular" | null; recurring_name: string | null;
+  recurring_type: "subscription" | "investment" | "loan" | "regular" | null; recurring_name: string | null;
   split_category_ids: string[]; split_category_names: string[]; split_amounts: number[];
   /** Money credited to a credit card: a refund reduces spending; a payment isn't linked to the account it came from yet. */
   card_credit: "refund" | "payment" | null;
   /** For a transfer: the account and category of the half that is an entry of its own, which it goes back to. */
   own_account_id: string | null; own_category_id: string | null;
+  /** The app added it for a past date and nothing confirms it, so the account’s balance leaves it out. */
+  uncounted: boolean;
 }
+/** An account whose balance includes old payments that nothing confirms. */
+export interface UnconfirmedPayments { account_id: string; name: string; currency: string; count: number; effect_minor: number; balance_minor: number; balance_without_minor: number }
+/** What a filtered list adds up to, in the currency of the account it is limited to, otherwise the base currency. Card refunds are taken off spending. */
+export interface TxnTotals { count: number; currency: string; income_minor: number; expense_minor: number; moved_in_minor: number; moved_out_minor: number; unconverted: number }
 export interface TxnList { items: Txn[]; next_cursor: string | null }
 export interface Budget {
   id: string; category_id: string | null; category_name: string | null; amount_minor: number; spent_minor: number;
@@ -216,16 +232,23 @@ export interface Rule {
   service_name: string | null; currency: string; variable: boolean;
   /** Its next dates, in order, including any the user skipped. Empty unless it is active. */
   coming: { date: string; amount_minor: number; skipped: boolean }[];
+  /** How many days before it is due the user is told. 0 is never. */
+  remind_days: number;
   /** It pays into an investment plan. */
   plan: boolean;
+  /** It is the EMI of a loan. */
+  loan: boolean;
 }
 export interface Pending {
   id: string; rule_id: string; due_on: string; kind: Kind; amount_minor: number;
   payee: string | null; account_name: string; currency: string; category_name: string | null; variable: boolean;
 }
 export interface UpcomingItem {
-  date: string; rule_id: string; occurrence_id: string | null; kind: Kind; amount_minor: number;
+  /** A card bill and a deposit that matures follow from the account, not from a rule. */
+  date: string; rule_id: string | null; occurrence_id: string | null; kind: Kind | "card_bill" | "maturity"; amount_minor: number;
   label: string; account_id: string; account_name: string; currency: string; pending: boolean; projected_balance_minor: number;
+  /** A later card bill, worked out from usual spending. */
+  estimate: boolean;
 }
 export interface Subscription {
   id: string; rule_id: string; service_name: string; billing_cycle: string; amount_minor: number;
@@ -243,11 +266,40 @@ export interface Subscription {
 export interface SubsResp { items: Subscription[]; monthly_total_minor: number; yearly_total_minor: number; saved_yearly_total_minor: number }
 export interface InvestmentPlan {
   id: string; kind: "sip" | "rd" | "fd" | "other"; name: string; notes: string | null; account_id: string; rule_id: string | null;
-  currency: string; invested_minor: number; already_invested_minor: number; instalment_minor: number | null; frequency: string | null; interval_n: number | null;
-  next_instalment_on: string | null; from_account_name: string | null; maturity_on: string | null;
+  currency: string; invested_minor: number; put_in_minor: number; earned_minor: number; already_invested_minor: number; instalment_minor: number | null; frequency: string | null; interval_n: number | null;
+  next_instalment_on: string | null; from_account_id: string | null; from_account_name: string | null; maturity_on: string | null;
   status: "active" | "ended" | "closed"; monthly_equivalent_minor: number;
+  /** Instalments that nothing confirms: put in, but not taken off the paying account’s balance. */
+  not_found_count: number; not_found_minor: number;
+}
+/** A fixed deposit seen in the transactions, still recorded as spending, and the credit that looks like it coming back. */
+export interface FoundDeposit {
+  transaction_id: string; payee: string; account_id: string; account_name: string; currency: string; amount_minor: number; opened_on: string;
+  back_minor: number | null; back_on: string | null; back_account_id: string | null;
 }
 export interface InvestmentsResp { items: InvestmentPlan[]; invested_total_minor: number; monthly_total_minor: number }
+export interface Loan {
+  id: string; name: string; account_id: string; rule_id: string | null; currency: string; notes: string | null;
+  annual_rate: number; borrowed_minor: number | null; owed_minor: number; interest_paid_minor: number;
+  emi_minor: number | null; next_emi_on: string | null; from_account_id: string | null; from_account_name: string | null;
+  /** Null when no EMI is due, or the EMI doesn’t cover the interest. */
+  emis_left: number | null; ends_on: string | null; interest_left_minor: number | null;
+  status: "active" | "closed";
+}
+export interface LoanSchedule {
+  currency: string; interest_minor: number; emis_saved: number; interest_saved_minor: number;
+  items: { on: string; pays_minor: number; interest_minor: number; principal_minor: number; left_minor: number }[];
+}
+export interface TagUse { id: string; name: string; count: number }
+export interface CategoryRule { id: string; pattern: string; category_id: string; category_name: string; kind: "income" | "expense" }
+export interface DeletedTxn {
+  id: string; kind: Kind; transfer_dir: string | null; amount_minor: number; currency: string; occurred_on: string;
+  payee: string | null; account_name: string; category_name: string | null; deleted_at: string;
+}
+export interface TxnChange {
+  action: string; changed_at: string;
+  snapshot: { kind: Kind; amount_minor: number; currency: string; occurred_on: string; payee: string | null; note: string | null; category_id: string | null; account_id: string; deleted_at: string | null };
+}
 export interface Suggestion {
   key: string; payee: string; frequency: "daily" | "weekly" | "monthly" | "yearly";
   /** The latest of its payments. Sent when it is added, so its payments become the item’s history. */
@@ -259,6 +311,8 @@ export interface Suggestion {
   lapsed: boolean;
   /** What the bank’s text hints at, if anything. */
   investment: "sip" | "rd" | null;
+  /** To a service people only pay for by subscription. */
+  service: boolean;
   /** Ignored before. Only listed when looking at everything again. */
   dismissed: boolean;
 }
@@ -268,7 +322,7 @@ export interface Repeats {
   /** Running items for the same thing: at this amount (its payments belong there), or still at the price from before. */
   existing: { rule_id: string; name: string; amount_minor: number; currency: string; same: boolean; close_on: string }[];
 }
-export interface Notification { id: string; kind: string; message: string; read_at: string | null; created_at: string }
+export interface Notification { id: string; kind: string; message: string; link: string | null; read_at: string | null; created_at: string }
 
 export interface CurrencyInfo { code: string; name: string; symbol: string | null; minor_digits: number }
 export interface CurrenciesResp { items: CurrencyInfo[]; rates_as_of: string | null; fetched_at: string | null }
@@ -338,6 +392,8 @@ export interface ImportRow {
   reference: string | null; category_id: string | null; category_source: string | null;
   flag: "new" | "duplicate" | "possible_duplicate"; skip: boolean;
   transfer_account_id: string | null; looks_like_transfer: boolean;
+  /** Where the last transfer with this payee went. */
+  usual_transfer_account_id: string | null;
 }
 /** What a statement means for its account's opening balance. See balances.rs for when each kind applies. */
 export interface BalanceCheck {
@@ -363,6 +419,8 @@ export interface Tracking {
 }
 export interface Envelope {
   id: string; name: string; category_id: string | null; category_name: string | null; archived: boolean;
+  /** Spending counts from this day on. */
+  since: string;
   allocated_minor: number; spent_minor: number; remaining_minor: number;
 }
 export interface EnvelopeOverview {

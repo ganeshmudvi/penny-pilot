@@ -22,7 +22,9 @@ mod insights;
 mod investments;
 mod jobs;
 mod latency;
+mod loans;
 mod mailer;
+mod manage;
 mod market;
 mod oauth;
 mod observe;
@@ -31,6 +33,7 @@ mod photo;
 mod planning;
 mod receipts;
 mod recurring;
+mod reminders;
 mod reports;
 mod reset;
 mod series;
@@ -40,6 +43,7 @@ mod summary;
 mod tokens;
 mod twofa;
 mod txns;
+mod unconfirmed;
 
 use std::{
     sync::{
@@ -313,6 +317,9 @@ fn router(state: AppState, role: Role) -> Router {
         .merge(auth::routes())
         .merge(accounts::routes())
         .merge(txns::routes())
+        .merge(unconfirmed::routes())
+        .merge(loans::routes())
+        .merge(manage::routes())
         .merge(reports::routes())
         .merge(recurring::routes())
         .merge(series::routes())
@@ -525,6 +532,9 @@ mod tests {
         let spec = include_str!("../openapi.yaml");
         let sources = [
             include_str!("accounts.rs"),
+            include_str!("unconfirmed.rs"),
+            include_str!("loans.rs"),
+            include_str!("manage.rs"),
             include_str!("auth.rs"),
             include_str!("fx.rs"),
             include_str!("main.rs"),

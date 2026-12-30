@@ -250,6 +250,19 @@ async fn what_if(
     }))
 }
 
+/// The first day within `days` on which a balance that is above zero now is expected to be below it, with that balance.
+pub(crate) async fn runs_out(
+    state: &AppState,
+    user: Uuid,
+    days: i64,
+) -> AppResult<Option<(NaiveDate, i64, String)>> {
+    let f = compute(state, user, days, 0, &WhatIf::default()).await?;
+    let above = f.start_balance_minor >= 0;
+    Ok(f.first_breach
+        .filter(|_| above)
+        .map(|b| (b.date, b.balance_minor, f.currency)))
+}
+
 async fn compute(
     state: &AppState,
     uid: Uuid,
@@ -275,13 +288,15 @@ async fn compute(
     let spendable: std::collections::HashSet<Uuid> = accts.iter().map(|a| a.0).collect();
 
     let items = project(state, uid, days).await?;
+    let bills = crate::recurring::card_bills(state, uid, today, days).await?;
     let factors = base_factors(
         state,
         &base,
         accts
             .iter()
             .map(|a| a.2.clone())
-            .chain(items.iter().map(|i| i.currency.clone())),
+            .chain(items.iter().map(|i| i.currency.clone()))
+            .chain(bills.iter().map(|b| b.currency.clone())),
     )
     .await?;
 
@@ -332,7 +347,24 @@ async fn compute(
                 label: i.label.clone(),
                 kind: i.kind.clone(),
                 delta_minor: delta,
-                rule_id: Some(i.rule_id),
+                rule_id: i.rule_id,
+            });
+        }
+    }
+    // Spending on a card reaches the bank when its bill is paid.
+    for b in bills {
+        let amount = scale(b.amount_minor, factors.get(&b.currency).copied().flatten());
+        if amount > 0 {
+            flow.push(ForecastItem {
+                date: b.date,
+                label: if b.estimate {
+                    format!("{} bill (estimate)", b.name)
+                } else {
+                    format!("{} bill", b.name)
+                },
+                kind: "card_bill".into(),
+                delta_minor: -amount,
+                rule_id: None,
             });
         }
     }
@@ -602,13 +634,13 @@ async fn compare(
     let (pf, pt) = month_range(prev_first);
 
     let rows = sqlx::query_as::<_, CompareRow>(
-        "SELECT t.category_id, COALESCE(c.name, 'Uncategorized') AS category,
+        "SELECT COALESCE(p.id, c.id) AS category_id, COALESCE(p.name, c.name, 'Uncategorized') AS category,
                 COALESCE(SUM(convert_minor(t.amount_minor, t.currency, $2)) FILTER (WHERE t.occurred_on BETWEEN $3 AND $4), 0)::bigint AS current_minor,
                 COALESCE(SUM(convert_minor(t.amount_minor, t.currency, $2)) FILTER (WHERE t.occurred_on BETWEEN $5 AND $6), 0)::bigint AS previous_minor
-         FROM txn_cat t LEFT JOIN categories c ON c.id = t.category_id
+         FROM txn_cat t LEFT JOIN categories c ON c.id = t.category_id LEFT JOIN categories p ON p.id = c.parent_id
          WHERE t.user_id = $1 AND t.deleted_at IS NULL AND t.kind = 'expense'
            AND ((t.occurred_on BETWEEN $3 AND $4) OR (t.occurred_on BETWEEN $5 AND $6))
-         GROUP BY t.category_id, c.name
+         GROUP BY 1, 2
          ORDER BY 3 DESC",
     )
     .bind(user.id)
@@ -746,6 +778,8 @@ async fn insights(State(state): State<AppState>, user: AuthUser) -> AppResult<Js
                 (COALESCE(SUM(convert_minor(t.amount_minor, t.currency, $2)) FILTER (WHERE t.occurred_on BETWEEN $4 AND $5), 0) / $6)::bigint AS avg
          FROM txn_cat t JOIN categories c ON c.id = t.category_id
          WHERE t.user_id = $1 AND t.deleted_at IS NULL AND t.kind = 'expense' AND t.occurred_on BETWEEN $4 AND $7
+           -- A premium that is known to come every few months is no surprise in the month it comes.
+           AND NOT EXISTS (SELECT 1 FROM recurring_rules r WHERE r.id = t.recurring_rule_id AND (r.frequency = 'yearly' OR (r.frequency = 'monthly' AND r.interval_n > 1)))
          GROUP BY t.category_id, c.name",
     )
     .bind(user.id)
@@ -901,10 +935,13 @@ async fn insights(State(state): State<AppState>, user: AuthUser) -> AppResult<Js
                 tone: "watch",
                 title: format!("{label} budget is used up"),
                 detail: format!(
-                    "{} spent of {} with {} days left.",
+                    "{} spent of {} with {} left.",
                     money(spent, &base, digits),
                     money(amount, &base, digits),
-                    (len - passed) as i64
+                    match (len - passed) as i64 {
+                        1 => "1 day".to_string(),
+                        n => format!("{n} days"),
+                    }
                 ),
                 link: cat.map(|c| format!("category_id={c}&kind=expense&from={first}&to={today}")),
             });
@@ -931,7 +968,15 @@ async fn insights(State(state): State<AppState>, user: AuthUser) -> AppResult<Js
     let subs = sqlx::query_as::<_, (String, bool)>(
         "SELECT s.service_name, (s.cancelled_at IS NOT NULL) FROM subscriptions s
          JOIN recurring_rules r ON r.id = s.rule_id
-         WHERE s.user_id = $1 AND (r.created_at > now() - interval '30 days' OR s.cancelled_at > now() - interval '30 days')",
+         WHERE s.user_id = $1
+           AND CASE WHEN s.cancelled_at IS NULL
+                -- One made from payments that go back further is new here, not in the user's life.
+                THEN r.created_at > now() - interval '30 days' AND NOT EXISTS (SELECT 1 FROM transactions t
+                    WHERE t.recurring_rule_id = r.id AND t.deleted_at IS NULL AND t.occurred_on < CURRENT_DATE - 35)
+                -- One saved as ended was over before, and a new price is not the end of the service.
+                ELSE s.cancelled_at > now() - interval '30 days' AND s.cancelled_at > r.created_at + interval '1 minute'
+                    AND NOT EXISTS (SELECT 1 FROM subscriptions o WHERE o.user_id = s.user_id AND o.id <> s.id
+                        AND o.cancelled_at IS NULL AND lower(btrim(o.service_name)) = lower(btrim(s.service_name))) END",
     )
     .bind(user.id)
     .fetch_all(&state.db)

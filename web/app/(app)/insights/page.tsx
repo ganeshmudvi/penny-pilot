@@ -4,6 +4,7 @@ import { useState } from "react";
 import type { Anomaly, Compare, Insight } from "@/lib/api";
 import { AiCard } from "@/components/ai-card";
 import { ReportsCard } from "@/components/reports-card";
+import { txnsHref } from "@/lib/format";
 import { useAllLoaded, useApi } from "@/lib/hooks";
 import { Card, CardTitle, Empty, ErrorNote, Field, Money, PageHeader, Segmented, Select } from "@/components/ui";
 import { CardGridSkeleton, ListSkeleton } from "@/components/skeletons";
@@ -98,14 +99,20 @@ export default function InsightsPage() {
                 <table className="w-full text-sm">
                   <thead><tr className="text-left text-xs text-muted"><th className="py-2 font-medium">Category</th><th className="py-2 pl-4 text-right font-medium">{c.current.label}</th><th className="hidden py-2 pl-4 text-right font-medium sm:table-cell">{c.previous.label}</th><th className="py-2 pl-4 text-right font-medium">Change</th></tr></thead>
                   <tbody className="divide-y divide-border">
-                    {c.categories.map((r) => (
+                    {c.categories.map((r) => {
+                      // Each amount opens the transactions of its own month.
+                      const open = (m: Compare["current"], minor: number) => minor === 0
+                        ? <Money minor={0} currency={c.currency} />
+                        : <Link href={txnsHref({ kind: "expense", category_id: r.category_id ?? "none", from: m.from, to: m.to })} aria-label={`${r.category} transactions, ${m.label}`} className="inline-flex min-h-11 items-center underline decoration-border underline-offset-4 hover:decoration-current sm:min-h-8"><Money minor={minor} currency={c.currency} /></Link>;
+                      return (
                       <tr key={r.category_id ?? "none"}>
-                        <td className="py-2">{r.category}<span className="block text-xs text-muted sm:hidden">{c.previous.label}: <Money minor={r.previous_minor} currency={c.currency} /></span></td>
-                        <td className="py-2 pl-4 text-right"><Money minor={r.current_minor} currency={c.currency} /></td>
-                        <td className="hidden py-2 pl-4 text-right text-muted sm:table-cell"><Money minor={r.previous_minor} currency={c.currency} /></td>
+                        <td className="py-2">{r.category}<span className="block text-xs text-muted sm:hidden">{c.previous.label}: {open(c.previous, r.previous_minor)}</span></td>
+                        <td className="py-2 pl-4 text-right">{open(c.current, r.current_minor)}</td>
+                        <td className="hidden py-2 pl-4 text-right text-muted sm:table-cell">{open(c.previous, r.previous_minor)}</td>
                         <td className={`py-2 pl-4 text-right ${r.delta_minor > 0 ? "text-expense" : r.delta_minor < 0 ? "text-income" : "text-muted"}`}><span className="whitespace-nowrap">{r.delta_minor > 0 ? "+" : ""}<Money minor={r.delta_minor} currency={c.currency} /></span>{r.delta_pct !== null && <span className="block text-xs sm:inline"> ({r.delta_pct > 0 ? "+" : ""}{r.delta_pct}%)</span>}</td>
                       </tr>
-                    ))}
+                      );
+                    })}
                   </tbody>
                 </table>
               </div>

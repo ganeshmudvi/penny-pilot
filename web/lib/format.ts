@@ -100,6 +100,13 @@ export function addDays(iso: string, days: number): string {
   return `${dt.getFullYear()}-${String(dt.getMonth() + 1).padStart(2, "0")}-${String(dt.getDate()).padStart(2, "0")}`;
 }
 
+/** The Transactions screen with these filters on. Empty ones are left out. */
+export function txnsHref(filters: Record<string, string | null | undefined>): string {
+  const p = new URLSearchParams();
+  Object.entries(filters).forEach(([k, v]) => v && p.set(k, v));
+  return `/transactions?${p}`;
+}
+
 export function monthStart(iso: string): string {
   return iso.slice(0, 7) + "-01";
 }

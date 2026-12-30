@@ -4,7 +4,7 @@ import { Bar, BarChart, CartesianGrid, Cell, Line, LineChart, Pie, PieChart, Res
 import { api, downloadReport, errMsg, type Account, type Category, type ReportResult, type ReportSpec, type SavedReport } from "@/lib/api";
 import { useApi } from "@/lib/hooks";
 import { compactNumber, PALETTE } from "@/lib/chart";
-import { formatMoney, minorDigits } from "@/lib/format";
+import { fmtDate, formatMoney, minorDigits } from "@/lib/format";
 import { checkForm } from "@/lib/validate";
 import { useSession } from "./session";
 import { DateField } from "./date-field";
@@ -113,7 +113,7 @@ export function ReportsCard() {
       {note && <p role="status" className="mt-2 text-sm text-income">{note}</p>}
       {result && (result.rows.length === 0 ? <p className="mt-4 text-sm text-muted">Nothing matches those filters in this period.</p> : (
         <div className="mt-4">
-          <p className="text-sm text-muted">{result.from} to {result.to} · total <span className="font-semibold text-fg">{formatMoney(result.total_minor, cur, profile.locale)}</span></p>
+          <p className="text-sm text-muted">{fmtDate(result.from, { day: "numeric", month: "short", year: "numeric" })} to {fmtDate(result.to, { day: "numeric", month: "short", year: "numeric" })} · total <span className="font-semibold text-fg">{formatMoney(result.total_minor, cur, profile.locale)}</span></p>
           <div className="mt-2 h-64 min-w-0" role="img" aria-label="Report chart">
             <ResponsiveContainer width="100%" height="100%">
               {spec.chart === "pie" ? (

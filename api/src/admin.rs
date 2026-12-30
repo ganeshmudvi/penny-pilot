@@ -176,6 +176,7 @@ async fn export_data(State(state): State<AppState>, user: AuthUser) -> AppResult
             'imports', COALESCE((SELECT jsonb_agg(to_jsonb(ib) ORDER BY ib.created_at) FROM import_batches ib WHERE ib.user_id = $1 AND ib.status <> 'staged'), '[]'),
             'category_rules', COALESCE((SELECT jsonb_agg(to_jsonb(cr)) FROM category_rules cr WHERE cr.user_id = $1), '[]'),
             'investment_plans', COALESCE((SELECT jsonb_agg(to_jsonb(ip)) FROM investment_plans ip WHERE ip.user_id = $1), '[]'),
+            'loans', COALESCE((SELECT jsonb_agg(to_jsonb(ln)) FROM loans ln WHERE ln.user_id = $1), '[]'),
             'envelopes', COALESCE((SELECT jsonb_agg(to_jsonb(en)) FROM envelopes en WHERE en.user_id = $1), '[]'),
             'saved_reports', COALESCE((SELECT jsonb_agg(to_jsonb(sr)) FROM saved_reports sr WHERE sr.user_id = $1), '[]'),
             'budgets', COALESCE((SELECT jsonb_agg(to_jsonb(b)) FROM budgets b WHERE b.user_id = $1), '[]'),
@@ -274,8 +275,9 @@ async fn delete_account(
 
 #[derive(Deserialize)]
 struct CsvQuery {
-    from: Option<NaiveDate>,
-    to: Option<NaiveDate>,
+    /// One row for each transfer, like the list on screen, rather than one for each account it touches.
+    #[serde(default)]
+    as_listed: bool,
 }
 
 /// Cells starting with = + - @ are executed as formulas by spreadsheets; neutralise them.
@@ -294,7 +296,8 @@ fn csv_cell(s: &str) -> String {
 async fn export_csv(
     State(state): State<AppState>,
     user: AuthUser,
-    Query(q): Query<CsvQuery>,
+    Query(shape): Query<CsvQuery>,
+    Query(q): Query<crate::txns::ListQuery>,
 ) -> AppResult<Response> {
     #[derive(sqlx::FromRow)]
     struct CsvRow {
@@ -308,7 +311,7 @@ async fn export_csv(
         amount: String,
         currency: String,
     }
-    let rows = sqlx::query_as::<_, CsvRow>(
+    let mut qb = sqlx::QueryBuilder::<sqlx::Postgres>::new(
         "SELECT t.occurred_on, t.kind, a.name AS account, c.name AS category, t.payee, t.note,
                 COALESCE((SELECT array_agg(g.name ORDER BY g.name) FROM transaction_tags tt JOIN tags g ON g.id = tt.tag_id WHERE tt.transaction_id = t.id), '{}') AS tags,
                 to_char((CASE t.kind WHEN 'income' THEN t.amount_minor WHEN 'expense' THEN -t.amount_minor
@@ -316,15 +319,11 @@ async fn export_csv(
                         / power(10, cu.minor_digits), 'FM999999999999990.' || repeat('0', cu.minor_digits::int)) AS amount,
                 t.currency
          FROM transactions t JOIN accounts a ON a.id = t.account_id JOIN currencies cu ON cu.code = t.currency
-         LEFT JOIN categories c ON c.id = t.category_id
-         WHERE t.user_id = $1 AND t.deleted_at IS NULL AND ($2::date IS NULL OR t.occurred_on >= $2) AND ($3::date IS NULL OR t.occurred_on <= $3)
-         ORDER BY t.occurred_on, t.created_at",
-    )
-    .bind(user.id)
-    .bind(q.from)
-    .bind(q.to)
-    .fetch_all(&state.db)
-    .await?;
+         LEFT JOIN categories c ON c.id = t.category_id",
+    );
+    crate::txns::push_filter(&mut qb, user.id, &q, !shape.as_listed)?;
+    qb.push(" ORDER BY t.occurred_on, t.created_at");
+    let rows: Vec<CsvRow> = qb.build_query_as().fetch_all(&state.db).await?;
     let mut out = String::from("Date,Type,Account,Category,Payee,Note,Tags,Amount,Currency\r\n");
     for r in rows {
         let amount = r.amount.trim_end_matches('.').to_string();

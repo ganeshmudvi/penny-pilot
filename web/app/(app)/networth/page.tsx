@@ -206,8 +206,8 @@ export default function NetWorthPage() {
         <>
           <div className="mb-4 grid grid-cols-1 gap-4 sm:grid-cols-3">
             <Card><p className="text-sm text-muted">Net worth</p><Figure><Money minor={data.net_minor} currency={cur} /></Figure></Card>
-            <Card><p className="text-sm text-muted">Assets</p><Figure size="md" className="text-income"><Money minor={data.assets_minor} currency={cur} /></Figure></Card>
-            <Card><p className="text-sm text-muted">Liabilities</p><Figure size="md" className="text-expense"><Money minor={data.liabilities_minor} currency={cur} /></Figure></Card>
+            <Card><p className="text-sm text-muted">Assets (what you own)</p><Figure size="md" className="text-income"><Money minor={data.assets_minor} currency={cur} /></Figure></Card>
+            <Card><p className="text-sm text-muted">Liabilities (what you owe)</p><Figure size="md" className="text-expense"><Money minor={data.liabilities_minor} currency={cur} /></Figure></Card>
           </div>
           {data.unconverted > 0 && <p className="mb-4 rounded-xl bg-warn/10 px-3 py-2 text-sm text-warn">{data.unconverted} item{data.unconverted > 1 ? "s" : ""} couldn’t be converted to {cur} because no exchange rate is stored yet, so the totals leave them out.</p>}
           <div className="grid grid-cols-1 gap-4 lg:grid-cols-5">

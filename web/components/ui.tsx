@@ -32,6 +32,9 @@ export function Figure({ size = "lg", className, children }: { size?: "lg" | "md
 /** Small text link that sits in a card header or empty state: padded out to a comfortable tap target. */
 export const cardLinkCls = "-mx-2 inline-flex min-h-11 items-center rounded-lg px-2 text-sm text-brand hover:bg-surface-2 sm:min-h-8";
 
+/** A text link sized like the small buttons beside it. */
+export const rowLinkCls = "inline-flex min-h-11 items-center justify-center rounded-xl px-4 text-sm font-medium text-brand hover:bg-surface-2 sm:min-h-10";
+
 type BtnProps = React.ButtonHTMLAttributes<HTMLButtonElement> & { variant?: "primary" | "ghost" | "danger" | "soft" };
 export function Button({ variant = "primary", className, ...p }: BtnProps) {
   const styles = {
@@ -296,10 +299,11 @@ export function ErrorNote({ message }: { message: string | null }) {
   );
 }
 
-export function Progress({ value, max, label }: { value: number; max: number; label: string }) {
+/** `gain` is for progress that is good, so it never turns into a warning. */
+export function Progress({ value, max, label, gain }: { value: number; max: number; label: string; gain?: boolean }) {
   const pct = max > 0 ? Math.max(0, Math.min(100, Math.round((value / max) * 100))) : 0;
-  const over = value > max;
-  const near = !over && value / max >= 0.8;
+  const over = !gain && value > max;
+  const near = !gain && !over && value / max >= 0.8;
   return (
     <div
       role="progressbar"

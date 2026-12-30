@@ -160,7 +160,7 @@ export function DateField({
   const monthTitle = new Date(shown.y, shown.m, 1).toLocaleDateString(loc, { month: "long", year: "numeric" });
 
   return (
-    <div className={cx(fieldCls, "relative flex items-center p-0 has-[[aria-invalid=true]]:border-expense focus-within:outline focus-within:outline-2 focus-within:outline-offset-2 focus-within:outline-[var(--brand)]", className)}>
+    <div className={cx(fieldCls, "relative flex items-center !p-0 has-[[aria-invalid=true]]:border-expense focus-within:outline focus-within:outline-2 focus-within:outline-offset-2 focus-within:outline-[var(--brand)]", className)}>
       {/* Hidden mirror so required/validation and checkForm keep working; focus is forwarded to the button. */}
       <input
         tabIndex={-1}

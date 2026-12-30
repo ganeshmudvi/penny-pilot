@@ -16,6 +16,8 @@ Rust (Axum + SQLx) API · PostgreSQL · Next.js PWA · RustFS (S3-compatible) fo
 - Budgets by week, month, quarter or year, with optional rollover and alerts at 80% and 100%
 - Envelope budgeting, savings goals and sinking funds
 - Recurring income, bills and subscriptions that post themselves or ask first, with price-change tracking and trial reminders. Make one from any transaction, or let the app look through all of them for ones you don't track yet
+- Loans with the interest in each EMI, the end date and the effect of extra payments
+- Messages before bills, EMIs, card bills and maturities, and when a balance is low
 - Cash-flow forecast with low-balance warnings, a safe-to-spend figure, and what-if scenarios
 
 **Insights**

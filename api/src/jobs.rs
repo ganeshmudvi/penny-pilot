@@ -12,13 +12,13 @@ use tracing::Instrument;
 use uuid::Uuid;
 
 use crate::{
-    alerts, analytics, emails, error::AppError, fx, latency, receipts, recurring, reset, summary,
-    tokens, twofa, AppState,
+    alerts, analytics, emails, error::AppError, fx, latency, loans, receipts, recurring, reminders,
+    reset, summary, tokens, twofa, AppState,
 };
 
 /// Things that happen by the clock, and how many seconds apart. Each is one row that is put back after every run, so
 /// only one copy does it each time.
-const REGULAR: [(&str, i64); 9] = [
+const REGULAR: [(&str, i64); 10] = [
     // Posts what is due and adds reminders.
     ("recurring", 60),
     ("digests", 120),
@@ -28,6 +28,8 @@ const REGULAR: [(&str, i64); 9] = [
     ("reports", 600),
     ("exchange rates", 3600),
     ("cleanup", 3600),
+    // Looks two weeks ahead for everyone whose money may run out.
+    ("forecast warnings", 21600),
     ("prune", 3600),
     // Tells administrators when the app is slow or failing, or a backup is overdue.
     ("watch", 300),
@@ -124,13 +126,15 @@ async fn work(state: AppState, job: &Job) -> JobResult {
         "recurring" => {
             // Reminders don't depend on the posting having worked.
             let posted = recurring::run_due(&state.db, state.cache.as_deref()).await;
-            recurring::run_reminders(&state.db).await?;
+            loans::charge_all(&state.db, state.cache.as_deref(), None).await?;
+            reminders::run(&state.db).await?;
             let n = posted?;
             if n > 0 {
                 tracing::info!("generated {n} recurring occurrences");
                 alerts::budget_alerts_for_all(&state.db).await;
             }
         }
+        "forecast warnings" => reminders::run_forecasts(&state).await?,
         "digests" => emails::plan_digests(&state).await?,
         "summaries" => summary::plan(&state).await?,
         "reports" => analytics::plan_reports(&state).await?,

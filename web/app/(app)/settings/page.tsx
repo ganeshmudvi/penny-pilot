@@ -299,13 +299,20 @@ export default function SettingsPage() {
         <TwoFactorCard />
         <DevicesCard />
         <Card className="!p-2">
-          <Link href="/settings/categories" className="flex min-h-14 items-center justify-between gap-3 rounded-xl px-3 hover:bg-surface-2">
-            <span>
-              <span className="block font-medium">Categories</span>
-              <span className="text-sm text-muted">Organize how income and spending are grouped</span>
-            </span>
-            <span aria-hidden className="text-muted">›</span>
-          </Link>
+          {[
+            { href: "/settings/categories", title: "Categories", about: "Organize how income and spending are grouped" },
+            { href: "/settings/import-rules", title: "Import rules", about: "Which category a payee gets when you import a statement" },
+            { href: "/settings/tags", title: "Tags", about: "Rename, combine or remove tags" },
+            { href: "/transactions/deleted", title: "Deleted transactions", about: "See them and bring them back" },
+          ].map((l) => (
+            <Link key={l.href} href={l.href} className="flex min-h-14 items-center justify-between gap-3 rounded-xl px-3 py-2 hover:bg-surface-2">
+              <span>
+                <span className="block font-medium">{l.title}</span>
+                <span className="text-sm text-muted">{l.about}</span>
+              </span>
+              <span aria-hidden className="text-muted">›</span>
+            </Link>
+          ))}
         </Card>
         <DataCard profile={profile} />
         <Card>

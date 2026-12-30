@@ -66,7 +66,7 @@ export function DataCard({ profile }: { profile: Profile }) {
           <CardTitle>Email</CardTitle>
           <div className="space-y-3 text-sm">
             {profile.email_verified ? (
-              <label className="flex items-center justify-between gap-3"><span>Email me reminders and alerts<span className="block text-xs text-muted">Renewals, trial endings, budget and goal updates go to {profile.email}.</span></span><input type="checkbox" className="size-5" checked={profile.email_notifications} onChange={(e) => setEmailNotes(e.target.checked)} /></label>
+              <label className="flex items-center justify-between gap-3"><span>Email me reminders and alerts<span className="block text-xs text-muted">Bills, renewals, card due dates, low balances, budget and goal updates go to {profile.email}.</span></span><input type="checkbox" className="size-5" checked={profile.email_notifications} onChange={(e) => setEmailNotes(e.target.checked)} /></label>
             ) : (
               <div className="space-y-2">
                 <p className="text-muted">{profile.email} isn’t confirmed yet. Confirm it to get reminders and password resets by email.</p>

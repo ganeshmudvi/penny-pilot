@@ -5,11 +5,13 @@ import { api, errMsg, type Txn } from "@/lib/api";
 import { useSession } from "./session";
 import { RepeatForm } from "./repeat-form";
 import { TxnForm } from "./txn-form";
+import { TxnHistory } from "./txn-history";
 import { Button, Modal } from "./ui";
 
 const WHERE = {
   subscription: { href: "/subscriptions", what: "subscription" },
   investment: { href: "/investments", what: "investment" },
+  loan: { href: "/loans", what: "loan" },
   regular: { href: "/recurring", what: "recurring item" },
 };
 
@@ -32,6 +34,32 @@ function Belongs({ txn, onMake, onLeave }: { txn: Txn; onMake: () => void; onLea
       <span className="min-w-0"><span aria-hidden>↻ </span>{txn.kind === "income" ? "Does this income repeat?" : "Is this a subscription, bill or SIP?"}</span>
       <span className="shrink-0 font-medium text-brand">{txn.kind === "income" ? "Make it recurring" : "Make it a subscription"}</span>
     </button>
+  );
+}
+
+/** Why the balance leaves this one out, and the way to include it. */
+function LeftOut({ txn, onCounted }: { txn: Txn; onCounted: () => void }) {
+  const { bump, notify } = useSession();
+  const [busy, setBusy] = useState(false);
+  const count = (on: boolean) => api("/transactions/count", { method: "POST", body: { ids: [txn.id], count: on } });
+  async function include() {
+    setBusy(true);
+    try {
+      await count(true);
+      onCounted();
+      bump();
+      notify(`The balance of ${txn.account_name} now includes it.`, { label: "Undo", run: () => { count(false).then(bump).catch((e) => notify(errMsg(e, "That couldn’t be undone. Try again."))); } });
+    } catch (e) {
+      notify(errMsg(e, "The balance wasn’t changed. Try again."));
+      setBusy(false);
+    }
+  }
+  return (
+    <div className="mb-4 rounded-xl border border-warn/40 px-3 py-3 text-sm">
+      <p className="font-medium">Not in the balance of {txn.account_name}</p>
+      <p className="mt-1 text-muted">The app added this payment for a past date and found no transaction for it. When you import the statement that shows it, the app includes it. If it changed the balance you see here, include it now.</p>
+      <Button variant="soft" className="mt-2" disabled={busy} onClick={include}>{busy ? "Saving…" : "Include it in the balance"}</Button>
+    </div>
   );
 }
 
@@ -82,7 +110,9 @@ export function TxnEditModal({ txn, onClose, onGone }: { txn: Txn | null; onClos
           {/* Kept while the other form is open, so nothing typed here is lost. */}
           <div hidden={repeating}>
           {!offering && <Belongs txn={txn} onMake={() => setRepeating(true)} onLeave={close} />}
+          {!offering && txn.uncounted && <LeftOut txn={txn} onCounted={close} />}
           <TxnForm initial={txn} onSaved={() => { close(); bump(); }} onOffer={setOffering} />
+          {!offering && <TxnHistory key={txn.id} txn={txn} />}
           {!offering && <div className="mt-3 border-t border-border pt-3">
             {confirming ? (
               <div className="flex items-center gap-2">

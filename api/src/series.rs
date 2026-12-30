@@ -50,9 +50,39 @@ pub(crate) struct Suggestion {
     pub(crate) lapsed: bool,
     /// sip | rd, when the bank's text says so. It only picks the first choice on the form; the user decides.
     investment: Option<&'static str>,
+    /// It is to a service people only pay for by subscription, or the user filed it as one.
+    service: bool,
     /// The user ignored it before. Only listed when asked for.
     dismissed: bool,
     yearly_cost_minor: i64,
+}
+
+impl Suggestion {
+    pub(crate) fn payee(&self) -> &str {
+        &self.payee
+    }
+
+    pub(crate) fn is_income(&self) -> bool {
+        self.kind == "income"
+    }
+
+    pub(crate) fn occurrences(&self) -> usize {
+        self.occurrences
+    }
+
+    /// How often it is paid, in words.
+    pub(crate) fn how_often(&self) -> String {
+        let unit = match self.frequency.as_str() {
+            "daily" => "day",
+            "weekly" => "week",
+            "monthly" => "month",
+            _ => "year",
+        };
+        match self.interval_n {
+            1 => format!("every {unit}"),
+            n => format!("every {n} {unit}s"),
+        }
+    }
 }
 
 /// How far back repeating payments are looked for.
@@ -158,6 +188,10 @@ fn judge(g: &[Hist], key: String, label: String, today: NaiveDate) -> Option<Sug
     let gaps: Vec<i64> = days.windows(2).map(|w| (w[1] - w[0]).num_days()).collect();
     let mid = median(&mut gaps.clone());
     let (freq, interval, typical) = rhythm(mid)?;
+    // Two payments three months apart are too often a coincidence.
+    if interval == 3 && days.len() < 3 && !g.iter().any(is_service) {
+        return None;
+    }
     // Weekly and fortnightly repeats of one amount are habits (a daily coffee, a weekly shop), not subscriptions.
     if freq == "weekly" {
         return None;
@@ -228,6 +262,7 @@ fn describe(
         next_on,
         lapsed,
         investment: g.iter().find_map(|h| investment_hint(&h.payee)),
+        service: g.iter().any(is_service),
         dismissed: false,
         yearly_cost_minor: (last.amount_minor as f64 * (365.0 / typical)).round() as i64,
     }
@@ -263,7 +298,8 @@ pub(crate) async fn suggestions(
     all: bool,
 ) -> AppResult<Vec<Suggestion>> {
     let rows: Vec<Hist> = sqlx::query_as(&format!(
-        "{UNUSED} AND t.kind = 'expense' AND NOT a.archived AND t.occurred_on >= CURRENT_DATE - $2::int
+        "{UNUSED} AND NOT a.archived AND (t.kind = 'expense' OR (a.type <> 'credit_card' AND COALESCE(c.kind, 'income') = 'income'))
+           AND t.occurred_on >= CURRENT_DATE - $2::int
          ORDER BY t.occurred_on, t.created_at"
     ))
     .bind(user_id)
@@ -279,32 +315,45 @@ pub(crate) async fn suggestions(
             .collect();
     // What is already looked after: an item for the same amount on the same account, around the same day. Investments
     // count even after they end, since their payments are no subscription either way.
-    let tracked: Vec<(Uuid, i64, String, NaiveDate)> = sqlx::query_as(
-        "SELECT r.account_id, r.amount_minor, r.frequency, r.next_run_on FROM recurring_rules r
+    let tracked: Vec<(Uuid, i64, String, NaiveDate, String)> = sqlx::query_as(
+        "SELECT r.account_id, r.amount_minor, r.frequency, r.next_run_on, r.kind FROM recurring_rules r
          WHERE r.user_id = $1 AND (r.status <> 'ended' OR EXISTS (SELECT 1 FROM investment_plans p WHERE p.rule_id = r.id))",
     )
     .bind(user_id)
     .fetch_all(&state.db)
     .await?;
     let is_tracked = |s: &Suggestion| {
-        tracked.iter().any(|(acct, amt, freq, next)| {
-            *acct == s.account_id && *amt == s.amount_minor && same_day(freq, *next, s.last_on)
+        tracked.iter().any(|(acct, amt, freq, next, kind)| {
+            (kind == "income") == s.is_income()
+                && *acct == s.account_id
+                && *amt == s.amount_minor
+                && same_day(freq, *next, s.last_on)
         })
     };
 
     let (today, _) = crate::insights::today_for(state, user_id).await?;
     let mut out: Vec<Suggestion> = vec![];
-    // One group per account and exact amount. A subscription on a credit card is found the same way as one on a bank account.
-    let mut by_amount: HashMap<(Uuid, i64), Vec<Hist>> = HashMap::new();
-    for r in rows {
+    // One group per account, direction and exact amount. A subscription on a credit card is found the same way as one on a bank account.
+    let mut by_amount: HashMap<(Uuid, i64, bool), Vec<Hist>> = HashMap::new();
+    // Cash taken from a machine is often the same amount. It is never a bill.
+    for r in rows.into_iter().filter(|h| !is_cash(h)) {
         by_amount
-            .entry((r.account_id, r.amount_minor))
+            .entry((r.account_id, r.amount_minor, r.kind == "income"))
             .or_default()
             .push(r);
     }
-    for ((acct, amount), g) in &by_amount {
-        let key = format!("amt:{acct}:{amount}");
+    for ((acct, amount, income), g) in &by_amount {
+        let key = format!("amt:{acct}:{amount}{}", if *income { ":in" } else { "" });
         for mut s in runs(g, &key, today) {
+            // A salary, a pension or rent received comes every month. Other income that repeats is too often a coincidence,
+            // and a salary that stopped is usually the one before a raise.
+            if *income
+                && (s.lapsed
+                    || s.occurrences < 3
+                    || (s.frequency.as_str(), s.interval_n) != ("monthly", 1))
+            {
+                continue;
+            }
             s.dismissed = dismissed.contains(&s.key);
             if !is_tracked(&s) && (all || !s.dismissed) {
                 out.push(s);
@@ -413,21 +462,98 @@ const SERVICE_CATEGORIES: &[&str] = &[
     "news & magazines",
 ];
 
-fn is_service(h: &Hist) -> bool {
+fn is_known_service(h: &Hist) -> bool {
     let low = h.payee.to_lowercase();
     SERVICES.iter().any(|s| low.contains(s))
+}
+
+fn is_service(h: &Hist) -> bool {
+    is_known_service(h)
         || h.category_name
             .as_deref()
             .is_some_and(|c| SERVICE_CATEGORIES.contains(&c.to_lowercase().as_str()))
 }
 
-/// A first name for the user to change: the bank's own word when it is always the same, otherwise a plain one.
-fn label(g: &[Hist]) -> String {
-    let keys: std::collections::HashSet<String> = g.iter().map(|h| payee_key(&h.payee)).collect();
-    match keys.iter().next() {
-        Some(k) if keys.len() == 1 && !k.is_empty() => title_case(k),
-        _ => "Repeated charge".to_string(),
+fn is_cash(h: &Hist) -> bool {
+    let low = h.payee.to_lowercase();
+    let words: Vec<&str> = low.split(|c: char| !c.is_alphabetic()).collect();
+    words
+        .iter()
+        .any(|w| ["atm", "nwd", "eaw", "wdl"].contains(w))
+        || (words.contains(&"cash")
+            && words
+                .iter()
+                .any(|w| w.starts_with("wdl") || w.starts_with("withdr")))
+        || h.category_name
+            .as_deref()
+            .is_some_and(|c| c.to_lowercase().contains("cash withdrawal"))
+}
+
+/// Short forms that stay in capitals in a name.
+const CAPITALS: &[&str] = &[
+    "sip", "rd", "fd", "emi", "lic", "hdfc", "icici", "sbi", "ppf", "nps",
+];
+
+/// The words of a bank's text that can name who was paid.
+fn name_words(p: &str) -> Vec<String> {
+    const CODES: &[&str] = &[
+        "upi", "neft", "imps", "rtgs", "pos", "ach", "ecs", "nach", "bbps", "txn", "ref",
+    ];
+    let mut out: Vec<String> = vec![];
+    for w in p
+        .split_whitespace()
+        .filter(|w| !w.contains('@'))
+        .flat_map(|w| w.split(|c: char| !c.is_alphabetic()))
+    {
+        let w = w.to_lowercase();
+        if w.chars().count() >= 2 && !CODES.contains(&w.as_str()) && !out.contains(&w) {
+            out.push(w);
+        }
     }
+    out
+}
+
+/// A first name for the user to change: the bank's own words when they are always the same, otherwise a plain one.
+fn label(g: &[Hist]) -> String {
+    let Some(key) = one_payee(g).filter(|k| !k.is_empty()) else {
+        return "Repeated charge".to_string();
+    };
+    if g.iter().any(is_known_service) {
+        return title_case(&key);
+    }
+    // What every payment has in common, from the start.
+    let mut common = name_words(&g[0].payee);
+    for h in &g[1..] {
+        let same = common
+            .iter()
+            .zip(name_words(&h.payee))
+            .take_while(|(a, b)| *a == b)
+            .count();
+        common.truncate(same);
+    }
+    common.truncate(4);
+    if common.is_empty() {
+        return title_case(&key);
+    }
+    common
+        .iter()
+        .map(|w| {
+            if CAPITALS.contains(&w.as_str()) {
+                w.to_uppercase()
+            } else {
+                title_case(w)
+            }
+        })
+        .collect::<Vec<_>>()
+        .join(" ")
+}
+
+/// The payee, when it is the same for all.
+fn one_payee(g: &[Hist]) -> Option<String> {
+    let first = payee_key(&g.first()?.payee);
+    g.iter()
+        .all(|h| payee_key(&h.payee) == first)
+        .then_some(first)
 }
 
 /// Income and spending of `$1` that isn't part of a repeating item yet. Add conditions, then the order.
@@ -454,34 +580,44 @@ pub(crate) fn step(d: NaiveDate, freq: &str, n: i64) -> Option<NaiveDate> {
 }
 
 /// The payments of `g` (oldest first) that follow the rhythm from `seed` in both directions. One may be missing, such as
-/// a month whose statement was never imported. A payment that doesn't fit is some other purchase of the same amount.
+/// a month whose statement was never imported. A payment that doesn't fit is some other purchase of the same amount. When
+/// two fit, the one to the same payee is taken.
 fn chain(g: &[Hist], seed: usize, freq: &str, interval: i32) -> Vec<usize> {
     let off = match freq {
         "daily" => 0,
         "weekly" => 1,
         _ => 3,
     };
-    let fits = |from: NaiveDate, to: NaiveDate, way: i64| {
-        (1..=2).any(|k| {
-            step(from, freq, way * k * interval as i64)
-                .is_some_and(|d| (d - to).num_days().abs() <= off)
+    let (who, cash) = (payee_key(&g[seed].payee), is_cash(&g[seed]));
+    let beside = |from: usize, way: i64| {
+        (1..=2).find_map(|k| {
+            let want = step(g[from].occurred_on, freq, way * k * interval as i64)?;
+            let days = Duration::days(off);
+            let lo = g.partition_point(|h| h.occurred_on < want - days);
+            let hi = g.partition_point(|h| h.occurred_on <= want + days);
+            (lo..hi)
+                .filter(|i| if way > 0 { *i > from } else { *i < from })
+                .filter(|i| cash || !is_cash(&g[*i]))
+                .min_by_key(|i| {
+                    let h = &g[*i];
+                    (
+                        payee_key(&h.payee) != who,
+                        (h.occurred_on - want).num_days().abs(),
+                    )
+                })
         })
     };
     let mut out = vec![seed];
-    let mut last = g[seed].occurred_on;
-    for i in (0..seed).rev() {
-        if fits(last, g[i].occurred_on, -1) {
-            last = g[i].occurred_on;
-            out.push(i);
-        }
+    let mut at = seed;
+    while let Some(i) = beside(at, -1) {
+        at = i;
+        out.push(i);
     }
     out.reverse();
-    last = g[seed].occurred_on;
-    for (i, h) in g.iter().enumerate().skip(seed + 1) {
-        if fits(last, h.occurred_on, 1) {
-            last = h.occurred_on;
-            out.push(i);
-        }
+    at = seed;
+    while let Some(i) = beside(at, 1) {
+        at = i;
+        out.push(i);
     }
     out
 }
@@ -505,12 +641,46 @@ fn best_rhythm(g: &[Hist], seed: usize) -> (&'static str, i32) {
 
 /// Every run of repeating payments in one amount on one account. A service can keep its price and get a new billing day,
 /// so there can be more than one.
+///
+/// Amount and day decide. The payee only settles doubt: two payments to different payees are too few to go by, and one
+/// payee paid on a steady rhythm is a run of its own among other payments of the same amount.
 fn runs(g: &[Hist], key: &str, today: NaiveDate) -> Vec<Suggestion> {
-    if let Some(s) = judge(g, key.to_string(), label(g), today) {
-        return vec![s];
+    let mixed = one_payee(g).is_none();
+    if !mixed || g.len() >= 3 {
+        if let Some(s) = judge(g, key.to_string(), label(g), today) {
+            if !mixed || s.occurrences >= 3 {
+                return vec![s];
+            }
+        }
     }
     let mut out: Vec<Suggestion> = vec![];
     let mut left = g.to_vec();
+    let name = |out: &[Suggestion], first: NaiveDate| {
+        if out.is_empty() {
+            key.to_string()
+        } else {
+            format!("{key}:{first}")
+        }
+    };
+    if mixed {
+        let mut by_payee: HashMap<String, Vec<Hist>> = HashMap::new();
+        for h in g {
+            by_payee
+                .entry(payee_key(&h.payee))
+                .or_default()
+                .push(h.clone());
+        }
+        let mut each: Vec<(String, Vec<Hist>)> =
+            by_payee.into_iter().filter(|(_, v)| v.len() >= 3).collect();
+        each.sort_by_key(|(k, v)| (std::cmp::Reverse(v[v.len() - 1].occurred_on), k.clone()));
+        for (who, mine) in each {
+            let k = name(&out, mine[0].occurred_on);
+            if let Some(s) = judge(&mine, k, label(&mine), today) {
+                out.push(s);
+                left.retain(|h| payee_key(&h.payee) != who);
+            }
+        }
+    }
     while let Some(last) = left.len().checked_sub(1) {
         let (freq, n) = best_rhythm(&left, last);
         let at = chain(&left, last, freq, n);
@@ -521,11 +691,7 @@ fn runs(g: &[Hist], key: &str, today: NaiveDate) -> Vec<Suggestion> {
         let steady = mine.len() >= 3 && between * 4 <= mine.len();
         // One payment is enough when it is to a service people subscribe to, or the user filed it as one.
         if steady || is_service(&mine[mine.len() - 1]) {
-            let k = if out.is_empty() {
-                key.to_string()
-            } else {
-                format!("{key}:{first}")
-            };
+            let k = name(&out, first);
             out.push(describe(&mine, k, label(&mine), today, freq, n));
             let mut i = 0;
             left.retain(|_| {
@@ -690,6 +856,41 @@ pub(crate) async fn members(
         .into_iter()
         .map(|i| g[i].id)
         .collect())
+}
+
+/// The monthly payments of `amount` from `account` that lead up to `next`, with no month missing, oldest first.
+pub(crate) async fn months_before(
+    conn: &mut PgConnection,
+    (user_id, account): (Uuid, Uuid),
+    amount: i64,
+    next: NaiveDate,
+) -> AppResult<Vec<(Uuid, NaiveDate)>> {
+    let g: Vec<Hist> = sqlx::query_as(&format!(
+        "{UNUSED} AND t.kind = 'expense' AND t.account_id = $2 AND t.amount_minor = $3 AND t.occurred_on < $4
+         ORDER BY t.occurred_on, t.created_at"
+    ))
+    .bind(user_id)
+    .bind(account)
+    .bind(amount)
+    .bind(next)
+    .fetch_all(&mut *conn)
+    .await?;
+    let month = |a: NaiveDate, b: NaiveDate| (20..=45).contains(&(b - a).num_days());
+    let Some(last) = g.iter().rposition(|h| month(h.occurred_on, next)) else {
+        return Ok(vec![]);
+    };
+    let mut out: Vec<(Uuid, NaiveDate)> = vec![];
+    for i in chain(&g, last, "monthly", 1).into_iter().rev() {
+        if i > last {
+            continue;
+        }
+        if out.last().is_some_and(|o| !month(g[i].occurred_on, o.1)) {
+            break;
+        }
+        out.push((g[i].id, g[i].occurred_on));
+    }
+    out.reverse();
+    Ok(out)
 }
 
 /// Unused payments of the same kind and amount on the same account as `seed`, which is always one of them.
@@ -1023,6 +1224,65 @@ mod tests {
             .collect();
         assert_eq!(best_rhythm(&q, 1), ("monthly", 3));
         assert_eq!(best_rhythm(&q[..1], 0), ("monthly", 1));
+    }
+
+    fn paid(payee: &str, day: &str) -> Hist {
+        Hist {
+            payee: payee.into(),
+            ..hist(day, 200_000)
+        }
+    }
+
+    #[test]
+    fn a_steady_payee_is_found_among_others_of_the_same_amount() {
+        let mut g = vec![];
+        for m in 1..=12 {
+            g.push(paid("ACH-AXIS SIP-99", &format!("2026-{m:02}-10")));
+        }
+        for d in [
+            "2026-02-03",
+            "2026-03-22",
+            "2026-05-09",
+            "2026-07-17",
+            "2026-09-28",
+        ] {
+            g.push(paid("Ravi Stores", d));
+        }
+        g.sort_by_key(|h| h.occurred_on);
+        let r = runs(&g, "k", ds("2026-12-29"));
+        assert_eq!(r.len(), 1);
+        assert_eq!(
+            (r[0].payee.as_str(), r[0].occurrences, r[0].lapsed),
+            ("Axis SIP", 12, false)
+        );
+        // The shop's payment on 9 May is a day before the SIP's own, and doesn't take its place.
+        let sip = g.iter().rposition(|h| h.payee.contains("SIP")).unwrap();
+        let mine = pick(&g, &chain(&g, sip, "monthly", 1));
+        assert_eq!(mine.len(), 12);
+        assert!(mine.iter().all(|h| h.payee.contains("SIP")));
+    }
+
+    #[test]
+    fn two_payees_need_more_than_two_payments_and_cash_never_counts() {
+        let two = [
+            paid("Big Bazaar", "2026-10-05"),
+            paid("Croma", "2026-11-05"),
+        ];
+        assert!(runs(&two, "k", ds("2026-11-20")).is_empty());
+        let same = [
+            paid("Sharma Properties", "2026-10-05"),
+            paid("Sharma Properties", "2026-11-05"),
+        ];
+        let r = runs(&same, "k", ds("2026-11-20"));
+        assert_eq!(
+            (r[0].payee.as_str(), r[0].service),
+            ("Sharma Properties", false)
+        );
+        assert!(is_cash(&paid("ATM WDL MG ROAD", "2026-10-05")));
+        assert!(is_cash(&paid("Cash Withdrawal", "2026-10-05")));
+        // An import can leave only this much of “ATM WDL”.
+        assert!(is_cash(&paid("Wdl", "2026-10-05")));
+        assert!(!is_cash(&paid("Cashify", "2026-10-05")));
     }
 
     #[test]

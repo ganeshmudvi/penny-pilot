@@ -24,6 +24,7 @@ tags:
   - { name: Planning }
   - { name: Import }
   - { name: Investments }
+  - { name: Loans }
   - { name: Recurring }
   - { name: Subscriptions }
   - { name: Currency }
@@ -201,9 +202,49 @@ paths:
       tags: [Accounts]
       summary: Rename, archive, change the opening balance or limit, or fix the type or the currency (relabel or convert). A card needs credit_limit_minor
       parameters: [{ $ref: '#/components/parameters/Id' }]
-      requestBody: { required: true, content: { application/json: { schema: { type: object, properties: { name: { type: string }, archived: { type: boolean }, opening_balance_minor: { type: integer, format: int64 }, credit_limit_minor: { type: integer, format: int64 }, currency: { type: string }, currency_mode: { type: string, enum: [relabel, convert] } } } } } }
+      requestBody: { required: true, content: { application/json: { schema: { type: object, properties: { name: { type: string }, archived: { type: boolean }, opening_balance_minor: { type: integer, format: int64 }, credit_limit_minor: { type: integer, format: int64 }, currency: { type: string }, currency_mode: { type: string, enum: [relabel, convert] }, due_day: { type: integer, minimum: 1, maximum: 31, nullable: true, description: 'Cards: the day of the month a bill is due. Null clears it' }, low_balance_minor: { type: integer, format: int64, nullable: true, description: 'Tell the user when the balance is below this. Null clears it' } } } } } }
       responses:
         '200': { description: Updated, content: { application/json: { schema: { $ref: '#/components/schemas/Account' } } } }
+        '404': { $ref: '#/components/responses/Error' }
+    delete:
+      tags: [Accounts]
+      summary: Delete an account that was a mistake. Refused with 409 while it has transactions, repeating items or imported statements, or belongs to a plan or a loan
+      parameters: [{ $ref: '#/components/parameters/Id' }]
+      responses:
+        '200': { description: Deleted }
+        '404': { $ref: '#/components/responses/Error' }
+        '409': { $ref: '#/components/responses/Error' }
+  /category-rules:
+    get:
+      tags: [Categories]
+      summary: The rules that give imported rows a category. A rule applies when its pattern is anywhere in the text
+      responses:
+        '200': { description: Rules }
+    post:
+      tags: [Categories]
+      summary: Add a rule for later imports
+      requestBody: { required: true, content: { application/json: { schema: { type: object, required: [pattern, category_id], properties: { pattern: { type: string }, category_id: { type: string, format: uuid } } } } } }
+      responses:
+        '200': { description: Added }
+        '400': { $ref: '#/components/responses/Error' }
+        '409': { $ref: '#/components/responses/Error' }
+  /category-rules/{id}:
+    patch:
+      tags: [Categories]
+      summary: Change a rule
+      parameters: [{ $ref: '#/components/parameters/Id' }]
+      requestBody: { required: true, content: { application/json: { schema: { type: object, required: [pattern, category_id], properties: { pattern: { type: string }, category_id: { type: string, format: uuid } } } } } }
+      responses:
+        '200': { description: Changed }
+        '400': { $ref: '#/components/responses/Error' }
+        '404': { $ref: '#/components/responses/Error' }
+        '409': { $ref: '#/components/responses/Error' }
+    delete:
+      tags: [Categories]
+      summary: Delete a rule. Transactions keep their category
+      parameters: [{ $ref: '#/components/parameters/Id' }]
+      responses:
+        '200': { description: Deleted }
         '404': { $ref: '#/components/responses/Error' }
   /categories:
     get:
@@ -238,6 +279,36 @@ paths:
       summary: Tags in use
       responses:
         '200': { description: Tags }
+  /tags/usage:
+    get:
+      tags: [Transactions]
+      summary: Every tag with its id and how many transactions carry it
+      responses:
+        '200': { description: Tags }
+  /tags/{id}:
+    patch:
+      tags: [Transactions]
+      summary: Rename a tag. With the name of another tag, the two become one
+      parameters: [{ $ref: '#/components/parameters/Id' }]
+      requestBody: { required: true, content: { application/json: { schema: { type: object, required: [name], properties: { name: { type: string } } } } } }
+      responses:
+        '200': { description: The new name, and whether it merged }
+        '404': { $ref: '#/components/responses/Error' }
+    delete:
+      tags: [Transactions]
+      summary: Remove a tag from every transaction. The transactions stay
+      parameters: [{ $ref: '#/components/parameters/Id' }]
+      responses:
+        '200': { description: Deleted }
+        '404': { $ref: '#/components/responses/Error' }
+  /transactions/deleted:
+    get:
+      tags: [Transactions]
+      summary: Transactions the user deleted, newest first, 50 at a time. A transfer is listed once
+      parameters:
+        - { name: offset, in: query, schema: { type: integer, minimum: 0, default: 0 } }
+      responses:
+        '200': { description: Deleted transactions, and whether there are more }
   /transactions:
     get:
       tags: [Transactions]
@@ -245,13 +316,18 @@ paths:
       parameters:
         - { name: q, in: query, schema: { type: string } }
         - { name: account_id, in: query, schema: { type: string, format: uuid } }
-        - { name: category_id, in: query, schema: { type: string, format: uuid } }
+        - { name: category_id, in: query, schema: { type: string }, description: 'Category ids with commas between them, each with its sub-categories. none stands for income and expenses without a category' }
         - { name: kind, in: query, schema: { type: string, enum: [income, expense, transfer] } }
         - { name: from, in: query, schema: { type: string, format: date } }
         - { name: to, in: query, schema: { type: string, format: date } }
         - { name: tag, in: query, schema: { type: string }, description: Only transactions carrying this tag }
+        - { name: rule_id, in: query, schema: { type: string, format: uuid }, description: Only payments of this repeating item }
+        - { name: uncounted, in: query, schema: { type: boolean }, description: 'true for only the entries that their account balance leaves out, false for only the ones it includes' }
         - { name: min_amount, in: query, schema: { type: integer, format: int64 }, description: Smallest amount, in minor units }
         - { name: max_amount, in: query, schema: { type: integer, format: int64 }, description: Largest amount, in minor units }
+        - { name: amount_from, in: query, schema: { type: string, example: '649.50' }, description: 'Smallest amount as people write it: in the currency of account_id when given, otherwise by worth in the base currency' }
+        - { name: amount_to, in: query, schema: { type: string, example: '1000' }, description: Largest amount as people write it }
+        - { name: sort, in: query, schema: { type: string, enum: [newest, oldest, largest, smallest], default: newest }, description: Amounts in several currencies are compared by their worth in the base currency }
         - { name: limit, in: query, schema: { type: integer } }
         - { name: cursor, in: query, schema: { type: string } }
       responses:
@@ -266,6 +342,13 @@ paths:
         '200': { description: Created }
         '400': { $ref: '#/components/responses/Error' }
   /transactions/{id}:
+    get:
+      tags: [Transactions]
+      summary: One transaction
+      parameters: [{ $ref: '#/components/parameters/Id' }]
+      responses:
+        '200': { description: The transaction }
+        '404': { $ref: '#/components/responses/Error' }
     put:
       tags: [Transactions]
       summary: Replace a transaction (previous version is kept in its history). A transfer turned into income or spending keeps the half that is an entry of its own (own_account_id); the other half goes, or stays as a separate entry if it is on its own account's statement
@@ -282,7 +365,7 @@ paths:
   /transactions/{id}/restore:
     post:
       tags: [Transactions]
-      summary: Take back a deletion. Both halves of a transfer return if both were deleted; 409 if the other half stayed as an entry of its own
+      summary: Take back a deletion. Both halves of a transfer return if both were deleted; an other half that stayed as an entry of its own joins it again, or 409 if that one is no longer the same money
       parameters: [{ $ref: '#/components/parameters/Id' }]
       responses:
         '200': { description: The restored transaction }
@@ -303,6 +386,95 @@ paths:
       requestBody: { required: true, content: { application/json: { schema: { type: object, required: [balance_minor], properties: { balance_minor: { type: integer, format: int64 }, as_of: { type: string, format: date, description: 'Defaults to today' } } } } } }
       responses:
         '200': { description: The updated account }
+  /accounts/unconfirmed:
+    get:
+      tags: [Accounts]
+      summary: Accounts whose balance includes payments the app added for past dates that nothing confirms (from before the first transaction, or missing from a statement that covers the day)
+      responses:
+        '200': { description: 'Per account: account_id, name, currency, count, effect_minor (what they do to the balance), balance_minor and balance_without_minor' }
+  /accounts/{id}/unconfirmed:
+    post:
+      tags: [Accounts]
+      summary: 'Answer for all of those payments on one account: count=false leaves them out of the balance, count=true keeps them in it and stops listing them'
+      parameters: [{ $ref: '#/components/parameters/Id' }]
+      requestBody: { required: true, content: { application/json: { schema: { type: object, required: [count], properties: { count: { type: boolean } } } } } }
+      responses:
+        '200': { description: 'changed (the ids now left out). Send them to /transactions/count with count=true to undo' }
+        '404': { $ref: '#/components/responses/Error' }
+  /transactions/count:
+    post:
+      tags: [Transactions]
+      summary: 'Include entries in their account balance (count=true) or leave them out. Entries on an imported statement or in an investment account always count'
+      requestBody: { required: true, content: { application/json: { schema: { type: object, required: [ids, count], properties: { ids: { type: array, items: { type: string, format: uuid }, minItems: 1, maxItems: 1000 }, count: { type: boolean } } } } } }
+      responses:
+        '200': { description: 'changed (the ids it made a difference to)' }
+        '400': { $ref: '#/components/responses/Error' }
+  /transactions/totals:
+    get:
+      tags: [Transactions]
+      summary: How many entries match the filters of the list, and what they add up to. In the currency of the account or repeating item the filter names, otherwise in the base currency. Card refunds are taken off expense_minor, and a category filter counts only its own parts of a split
+      parameters:
+        - { name: q, in: query, schema: { type: string } }
+        - { name: account_id, in: query, schema: { type: string, format: uuid } }
+        - { name: category_id, in: query, schema: { type: string }, description: 'Category ids with commas between them, each with its sub-categories. none stands for income and expenses without a category' }
+        - { name: kind, in: query, schema: { type: string, enum: [income, expense, transfer] } }
+        - { name: from, in: query, schema: { type: string, format: date } }
+        - { name: to, in: query, schema: { type: string, format: date } }
+        - { name: tag, in: query, schema: { type: string }, description: Only transactions carrying this tag }
+        - { name: rule_id, in: query, schema: { type: string, format: uuid }, description: Only payments of this repeating item }
+        - { name: uncounted, in: query, schema: { type: boolean }, description: 'true for only the entries that their account balance leaves out, false for only the ones it includes' }
+        - { name: min_amount, in: query, schema: { type: integer, format: int64 }, description: Smallest amount, in minor units }
+        - { name: max_amount, in: query, schema: { type: integer, format: int64 }, description: Largest amount, in minor units }
+        - { name: amount_from, in: query, schema: { type: string, example: '649.50' }, description: 'Smallest amount as people write it: in the currency of account_id when given, otherwise by worth in the base currency' }
+        - { name: amount_to, in: query, schema: { type: string, example: '1000' }, description: Largest amount as people write it }
+      responses:
+        '200': { description: 'count, currency, income_minor, expense_minor, moved_in_minor, moved_out_minor, and unconverted (left out, as no exchange rate is stored)' }
+  /transactions/delete:
+    post:
+      tags: [Transactions]
+      summary: 'Delete several entries, all of them or none'
+      requestBody: { required: true, content: { application/json: { schema: { type: object, required: [ids], properties: { ids: { type: array, items: { type: string, format: uuid }, minItems: 1, maxItems: 1000 } } } } } }
+      responses:
+        '200': { description: 'deleted, kept (transfers whose other half stays on its own statement), and undo (the ids to send to restore)' }
+        '400': { $ref: '#/components/responses/Error' }
+  /transactions/restore:
+    post:
+      tags: [Transactions]
+      summary: 'Take back the deletion of several entries, all of them or none'
+      requestBody: { required: true, content: { application/json: { schema: { type: object, required: [ids], properties: { ids: { type: array, items: { type: string, format: uuid }, minItems: 1, maxItems: 1000 } } } } } }
+      responses:
+        '200': { description: 'How many were restored' }
+        '400': { $ref: '#/components/responses/Error' }
+  /transactions/tag:
+    post:
+      tags: [Transactions]
+      summary: 'Put one tag on several entries, or take it off with remove=true'
+      requestBody: { required: true, content: { application/json: { schema: { type: object, required: [ids, tag], properties: { ids: { type: array, items: { type: string, format: uuid }, minItems: 1, maxItems: 1000 }, tag: { type: string, maxLength: 40 }, remove: { type: boolean, default: false } } } } } }
+      responses:
+        '200': { description: 'The tag as stored, and changed (the ids it made a difference to)' }
+        '400': { $ref: '#/components/responses/Error' }
+  /transactions/move:
+    post:
+      tags: [Transactions]
+      summary: 'Move income and expenses to another account in the same currency, all of them or none. Transfers are refused, and so is categorized income moved onto or off a credit card'
+      requestBody: { required: true, content: { application/json: { schema: { type: object, required: [ids, account_id], properties: { ids: { type: array, items: { type: string, format: uuid }, minItems: 1, maxItems: 1000 }, account_id: { type: string, format: uuid } } } } } }
+      responses:
+        '200': { description: 'updated, and from (the account each entry was on)' }
+        '400': { $ref: '#/components/responses/Error' }
+  /transactions/uncategorized:
+    get:
+      tags: [Transactions]
+      summary: How many income and expense entries have no category (transfers, card bill payments and splits are not counted)
+      responses:
+        '200': { description: The count }
+  /transactions/categorize:
+    post:
+      tags: [Transactions]
+      summary: Give one category to several entries, all of them or none. They must all take the same kind of category; transfers and splits are refused
+      requestBody: { required: true, content: { application/json: { schema: { type: object, required: [ids], properties: { ids: { type: array, items: { type: string, format: uuid }, minItems: 1, maxItems: 5000 }, category_id: { type: string, format: uuid, nullable: true, description: Null removes the category } } } } } }
+      responses:
+        '200': { description: How many entries were updated }
+        '400': { $ref: '#/components/responses/Error' }
   /transactions/{id}/similar:
     get:
       tags: [Transactions]
@@ -365,7 +537,7 @@ paths:
       tags: [Recurring]
       summary: 'Edit anything about a rule, or pause, resume or end it. scope=future (default) applies to the payments still to come (next_run_on moves the next one). scope=all corrects it as if it had been entered this way from the start (start_on moves the first one): payments the app made from the schedule move, change or go, and payments that are on a statement or were entered by hand keep their date and amount, or become ordinary entries again if they no longer belong. Also accepts kind, account_id, to_account_id, category_id, frequency, interval_n, last_day_of_month and max_occurrences.'
       parameters: [{ $ref: '#/components/parameters/Id' }]
-      requestBody: { required: true, content: { application/json: { schema: { type: object, properties: { scope: { type: string, enum: [future, all] }, status: { type: string, enum: [active, paused, ended] }, closed_on: { type: string, format: date, description: 'It has ended and this was the day of its last payment (not in the future). Later payments the app made are removed, and real ones become ordinary entries' }, amount_minor: { type: integer, format: int64 }, mode: { type: string, enum: [auto_post, confirm] }, payee: { type: string, nullable: true, description: 'Omit to keep, null or empty to clear' }, note: { type: string, nullable: true, description: 'Omit to keep, null or empty to clear' }, end_on: { type: string, format: date, nullable: true, description: 'Omit to keep, null to clear' }, variable: { type: boolean, description: The amount is an estimate; always confirmed before posting } } } } } }
+      requestBody: { required: true, content: { application/json: { schema: { type: object, properties: { scope: { type: string, enum: [future, all] }, status: { type: string, enum: [active, paused, ended] }, closed_on: { type: string, format: date, description: 'It has ended and this was the day of its last payment (not in the future). Later payments the app made are removed, and real ones become ordinary entries' }, amount_minor: { type: integer, format: int64 }, mode: { type: string, enum: [auto_post, confirm] }, payee: { type: string, nullable: true, description: 'Omit to keep, null or empty to clear' }, note: { type: string, nullable: true, description: 'Omit to keep, null or empty to clear' }, end_on: { type: string, format: date, nullable: true, description: 'Omit to keep, null to clear' }, variable: { type: boolean, description: The amount is an estimate; always confirmed before posting }, remind_days: { type: integer, minimum: 0, maximum: 60, description: How many days before it is due to tell the user. 0 is never } } } } } }
       responses:
         '200': { description: Updated }
         '400': { $ref: '#/components/responses/Error' }
@@ -394,7 +566,7 @@ paths:
   /recurring/upcoming:
     get:
       tags: [Recurring]
-      summary: Expected income and bills for the next days (1 to 366, default 30) with running projected balances
+      summary: Expected income and bills for the next days (1 to 366, default 30) with running projected balances. Kind card_bill is what is owed on a card on its due day, and maturity is a deposit that matures. Both have no rule_id
       parameters:
         - { name: days, in: query, schema: { type: integer, minimum: 1, maximum: 366, default: 30 } }
       responses:
@@ -422,7 +594,7 @@ paths:
         '200': { description: Plans and totals }
     post:
       tags: [Investments]
-      summary: Create a plan. This also creates its investment account and, for a repeating plan, the recurring transfer from from_account_id. An FD is a single deposit. Instalments already due post now and match entries you imported. With from_past_payments (made from a suggestion), start_on is the next instalment and only payments already recorded move into the plan; ended=true schedules nothing more, and ended_on is the day of the last payment. from_transaction limits it to the payments on the rhythm of that one
+      summary: Create a plan. This also creates its investment account and, for a repeating plan, the recurring transfer from from_account_id. An FD is a single deposit. Instalments already due post now and match entries you imported. With from_past_payments (made from a suggestion), start_on is the next instalment and only payments already recorded move into the plan; ended=true schedules nothing more, and ended_on is the day of the last payment. from_transaction limits it to the payments on the rhythm of that one. account_id uses an investment account that is there already, and matches the transfers to it
       requestBody: { required: true, content: { application/json: { schema: { type: object } } } }
       responses:
         '200': { description: The plan }
@@ -438,7 +610,7 @@ paths:
         '404': { description: Not found }
     delete:
       tags: [Investments]
-      summary: Delete a plan and its account. Instalments the app added are removed; payments that really happened become ordinary spending again. Refused with 409 while the account has entries of its own
+      summary: Delete a plan and its account. Instalments the app added are removed; payments that really happened become ordinary spending again. An account that was there before the plan, or that has other entries, stays with its transfers (account_kept=true)
       parameters: [{ $ref: '#/components/parameters/Id' }]
       responses:
         '200': { description: Deleted }
@@ -459,6 +631,86 @@ paths:
       responses:
         '200': { description: Stopped }
         '404': { description: Not found, or already stopped }
+  /investments/found:
+    get:
+      tags: [Investments]
+      summary: Fixed deposits that an import recorded as spending, each with the later credit that looks like it coming back. Dismiss one with the key fd:{transaction_id} on /recurring/suggestions/dismiss
+      responses: { '200': { description: 'transaction_id, payee, account, amount_minor, opened_on, and back_minor, back_on and back_account_id when the money came back' } }
+  /investments/{id}/withdraw:
+    post:
+      tags: [Investments]
+      summary: Record money that came back from a plan. It is one transfer to the account it reached, and uses the entry that is already there from a statement. What is above the amount put in is income. close=true ends the plan, and then a shortfall is a loss
+      parameters: [{ $ref: '#/components/parameters/Id' }]
+      requestBody: { required: true, content: { application/json: { schema: { type: object, required: [to_account_id, amount_minor], properties: { to_account_id: { type: string, format: uuid }, amount_minor: { type: integer, format: int64 }, on: { type: string, format: date }, close: { type: boolean, default: false } } } } } }
+      responses:
+        '200': { description: The plan }
+        '400': { $ref: '#/components/responses/Error' }
+        '404': { $ref: '#/components/responses/Error' }
+        '409': { $ref: '#/components/responses/Error' }
+  /loans:
+    get:
+      tags: [Loans]
+      summary: Loans with what is still owed, the next EMI, the interest and the end date
+      responses:
+        '200': { description: Loans }
+    post:
+      tags: [Loans]
+      summary: Add a loan from what is owed today. This also creates its account and the monthly transfer that pays the EMI. Each month's interest is recorded as an expense
+      requestBody: { required: true, content: { application/json: { schema: { type: object, required: [name, owed_minor, emi_minor, next_emi_on, from_account_id], properties: { name: { type: string }, owed_minor: { type: integer, format: int64 }, annual_rate: { type: number, description: Percent a year. Send this or emis_left }, emis_left: { type: integer, description: 'How many EMIs are left, when the rate is not known. The rate is worked out from it' }, past_emis: { type: boolean, default: false, description: 'Also use the EMIs on record (see /loans/past-emis). Only their interest stays spending, and what is owed today stays as given' }, emi_minor: { type: integer, format: int64 }, next_emi_on: { type: string, format: date }, from_account_id: { type: string, format: uuid }, borrowed_minor: { type: integer, format: int64, nullable: true }, notes: { type: string, nullable: true } } } } } }
+      responses:
+        '200': { description: The loan }
+        '400': { $ref: '#/components/responses/Error' }
+  /loans/{id}:
+    patch:
+      tags: [Loans]
+      summary: Change a loan from now on (same fields as adding one). owed_minor sets what is owed today, to match the lender
+      parameters: [{ $ref: '#/components/parameters/Id' }]
+      requestBody: { required: true, content: { application/json: { schema: { type: object } } } }
+      responses:
+        '200': { description: The loan }
+        '400': { $ref: '#/components/responses/Error' }
+        '404': { $ref: '#/components/responses/Error' }
+    delete:
+      tags: [Loans]
+      summary: Delete a loan that was a mistake, with its account and interest. EMIs that really happened become ordinary spending again
+      parameters: [{ $ref: '#/components/parameters/Id' }]
+      responses:
+        '200': { description: Deleted }
+        '404': { $ref: '#/components/responses/Error' }
+        '409': { $ref: '#/components/responses/Error' }
+  /loans/{id}/pay:
+    post:
+      tags: [Loans]
+      summary: Record a payment on top of the EMIs. close=true says that it pays the loan off, and what is above the amount owed is interest and charges
+      parameters: [{ $ref: '#/components/parameters/Id' }]
+      requestBody: { required: true, content: { application/json: { schema: { type: object, required: [amount_minor, from_account_id], properties: { amount_minor: { type: integer, format: int64 }, on: { type: string, format: date }, from_account_id: { type: string, format: uuid }, close: { type: boolean, default: false } } } } } }
+      responses:
+        '200': { description: The loan }
+        '400': { $ref: '#/components/responses/Error' }
+        '404': { $ref: '#/components/responses/Error' }
+        '409': { $ref: '#/components/responses/Error' }
+  /loans/past-emis:
+    get:
+      tags: [Loans]
+      summary: How many monthly payments of an EMI lead up to the next one without a gap, before a loan is added
+      parameters:
+        - { name: account_id, in: query, required: true, schema: { type: string, format: uuid } }
+        - { name: amount_minor, in: query, required: true, schema: { type: integer, format: int64 } }
+        - { name: next_on, in: query, required: true, schema: { type: string, format: date } }
+      responses:
+        '200': { description: 'count, first_on and last_on' }
+  /loans/{id}/schedule:
+    get:
+      tags: [Loans]
+      summary: The EMIs still to come, with the interest in each, and what an extra amount a month would save
+      parameters:
+        - { $ref: '#/components/parameters/Id' }
+        - { name: extra_minor, in: query, schema: { type: integer, format: int64, minimum: 0, default: 0 } }
+        - { name: once_minor, in: query, description: Paid once now on top of the EMIs, schema: { type: integer, format: int64, minimum: 0, default: 0 } }
+      responses:
+        '200': { description: The schedule }
+        '400': { $ref: '#/components/responses/Error' }
+        '404': { $ref: '#/components/responses/Error' }
   /subscriptions:
     get:
       tags: [Subscriptions]
@@ -498,7 +750,7 @@ paths:
   /notifications:
     get:
       tags: [Subscriptions]
-      summary: In-app notifications (renewal and trial reminders)
+      summary: In-app notifications. link is the screen of the app it is about, if any
       responses:
         '200': { description: Notifications }
   /notifications/read-all:
@@ -1063,7 +1315,7 @@ paths:
   /recurring/suggestions:
     get:
       tags: [Recurring]
-      summary: Repeating charges (same account, amount and day) that could become recurring items. Those with lapsed=true missed their last expected charge, may have ended, and come last. With all=true, the ones ignored before are listed too (dismissed=true)
+      summary: Repeating charges, and income that comes each month (same account, amount and day), that could become recurring items. See kind. Those with lapsed=true missed their last expected charge, may have ended, and come last. With all=true, the ones ignored before are listed too (dismissed=true)
       parameters: [{ name: all, in: query, schema: { type: boolean, default: false } }]
       responses:
         '200': { description: Suggestions }
@@ -1185,10 +1437,22 @@ paths:
   /transactions/export.csv:
     get:
       tags: [Transactions]
-      summary: All transactions as CSV (signed amounts, formulas neutralised), optionally limited by from/to
+      summary: Transactions as CSV (signed amounts, formulas neutralised). Takes the filters of the list
       parameters:
+        - { name: as_listed, in: query, schema: { type: boolean, default: false }, description: 'One row for each transfer, as in the list. Otherwise a transfer has a row for each of its accounts' }
+        - { name: q, in: query, schema: { type: string } }
+        - { name: account_id, in: query, schema: { type: string, format: uuid } }
+        - { name: category_id, in: query, schema: { type: string }, description: 'Category ids with commas between them, each with its sub-categories. none stands for income and expenses without a category' }
+        - { name: kind, in: query, schema: { type: string, enum: [income, expense, transfer] } }
         - { name: from, in: query, schema: { type: string, format: date } }
         - { name: to, in: query, schema: { type: string, format: date } }
+        - { name: tag, in: query, schema: { type: string }, description: Only transactions carrying this tag }
+        - { name: rule_id, in: query, schema: { type: string, format: uuid }, description: Only payments of this repeating item }
+        - { name: uncounted, in: query, schema: { type: boolean }, description: 'true for only the entries that their account balance leaves out, false for only the ones it includes' }
+        - { name: min_amount, in: query, schema: { type: integer, format: int64 }, description: Smallest amount, in minor units }
+        - { name: max_amount, in: query, schema: { type: integer, format: int64 }, description: Largest amount, in minor units }
+        - { name: amount_from, in: query, schema: { type: string, example: '649.50' }, description: 'Smallest amount as people write it: in the currency of account_id when given, otherwise by worth in the base currency' }
+        - { name: amount_to, in: query, schema: { type: string, example: '1000' }, description: Largest amount as people write it }
       responses:
         '200': { description: CSV attachment }
 components:
@@ -1243,12 +1507,16 @@ components:
       properties:
         id: { type: string, format: uuid }
         name: { type: string }
-        type: { type: string, enum: [cash, bank, credit_card, wallet, savings] }
+        type: { type: string, enum: [cash, bank, credit_card, wallet, savings, investment, loan] }
         currency: { type: string }
         opening_balance_minor: { type: integer, format: int64 }
         balance_minor: { type: integer, format: int64 }
         archived: { type: boolean }
         credit_limit_minor: { type: integer, format: int64, nullable: true, description: Credit cards only. Available credit = limit + balance. }
+        due_day: { type: integer, minimum: 1, maximum: 31, nullable: true, description: 'Credit cards: the day of the month a bill is due' }
+        low_balance_minor: { type: integer, format: int64, nullable: true, description: The user is told when the balance is below this }
+        belongs_to: { type: string, enum: [investment, loan], nullable: true, description: 'A plan or a loan owns it, and it is changed there' }
+        finished: { type: boolean, description: 'Its loan is paid off or its plan is closed, and nothing is left in it. Kept for its history' }
     NewAccount:
       type: object
       required: [name, type]
@@ -1258,6 +1526,8 @@ components:
         currency: { type: string, description: Defaults to the base currency }
         opening_balance_minor: { type: integer, format: int64 }
         credit_limit_minor: { type: integer, format: int64, description: Required for credit cards, forbidden for other types }
+        due_day: { type: integer, minimum: 1, maximum: 31, nullable: true, description: 'Credit cards: the day of the month a bill is due' }
+        low_balance_minor: { type: integer, format: int64, nullable: true, description: The user is told when the balance is below this }
     NewTransaction:
       type: object
       required: [kind, amount_minor, account_id, occurred_on]

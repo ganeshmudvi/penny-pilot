@@ -1,11 +1,12 @@
 "use client";
+import Link from "next/link";
 import { useState } from "react";
 import { api, errMsg, type Category, type Envelope, type EnvelopeOverview } from "@/lib/api";
 import { useApi } from "@/lib/hooks";
-import { parseAmount } from "@/lib/format";
+import { parseAmount, txnsHref } from "@/lib/format";
 import { checkForm } from "@/lib/validate";
 import { useSession } from "@/components/session";
-import { AmountInput, Button, Card, ConfirmModal, Empty, ErrorNote, Field, Input, Modal, Money, PageHeader, Progress, Select, Figure } from "@/components/ui";
+import { AmountInput, Button, Card, ConfirmModal, Empty, ErrorNote, Field, Input, Modal, Money, PageHeader, Progress, rowLinkCls, Select, Figure } from "@/components/ui";
 import { CardGridSkeleton } from "@/components/skeletons";
 
 function EnvelopeForm({ envelope, onSaved }: { envelope?: Envelope; onSaved: () => void }) {
@@ -127,6 +128,7 @@ export default function EnvelopesPage() {
                 {e.remaining_minor < 0 && <p className="mt-1 text-sm text-expense">Overspent. Move money in{active.length > 1 ? " from this month’s income or another envelope" : " from this month’s income"} to cover it.</p>}
                 <div className="mt-3 flex flex-wrap gap-1 max-sm:[&>button]:flex-auto max-sm:[&>button]:px-2.5">
                   <Button variant="soft" onClick={() => setMoving(e)}>Move money</Button>
+                  {e.category_id && <Link href={txnsHref({ kind: "expense", category_id: e.category_id, from: e.since })} aria-label={`Transactions in ${e.name}`} className={rowLinkCls}>Transactions</Link>}
                   <Button variant="ghost" onClick={() => setEditing(e)}>Edit</Button>
                   <Button variant="ghost" onClick={() => archive(e)}>Archive</Button>
                   <Button variant="ghost" onClick={() => setDeleting(e)}>Delete</Button>

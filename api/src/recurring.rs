@@ -31,7 +31,7 @@ fn days_in_month(y: i32, m: u32) -> u32 {
         .day()
 }
 
-fn add_months(d: NaiveDate, n: i32, anchor_day: u32, last_day: bool) -> NaiveDate {
+pub(crate) fn add_months(d: NaiveDate, n: i32, anchor_day: u32, last_day: bool) -> NaiveDate {
     let total = d.year() * 12 + (d.month() as i32 - 1) + n;
     let (y, m) = (total.div_euclid(12), (total.rem_euclid(12) + 1) as u32);
     let last = days_in_month(y, m);
@@ -118,6 +118,8 @@ pub struct Rule {
     pub service_name: Option<String>,
     /// The amount is an estimate: always confirmed (with the real figure) before it posts.
     pub variable: bool,
+    /// How many days before it is due the user is told. 0 is never. A subscription has its own.
+    pub remind_days: i32,
 }
 
 pub(crate) const RULE_SELECT: &str = "SELECT r.id, r.user_id, r.kind, r.amount_minor, r.account_id, a.name AS account_name, a.currency,
@@ -126,7 +128,7 @@ pub(crate) const RULE_SELECT: &str = "SELECT r.id, r.user_id, r.kind, r.amount_m
         LEAST(r.start_on, (SELECT MIN(fo.due_on) FROM recurring_occurrences fo WHERE fo.rule_id = r.id AND fo.transaction_id IS NOT NULL)) AS first_on,
         (SELECT MAX(lt.occurred_on) FROM transactions lt WHERE lt.recurring_rule_id = r.id AND lt.deleted_at IS NULL) AS last_paid_on,
         r.end_on, r.max_occurrences, r.occurrences_generated,
-        r.next_run_on, r.mode, r.status, s.id AS subscription_id, s.service_name, r.variable
+        r.next_run_on, r.mode, r.status, s.id AS subscription_id, s.service_name, r.variable, r.remind_days
      FROM recurring_rules r
      JOIN accounts a ON a.id = r.account_id
      LEFT JOIN categories c ON c.id = r.category_id
@@ -209,6 +211,7 @@ pub(crate) async fn post_occurrence(
     .bind(txn_id)
     .execute(&mut *conn)
     .await?;
+    crate::unconfirmed::judge(conn, txn_id).await?;
     Ok(txn_id)
 }
 
@@ -235,6 +238,40 @@ async fn adopt_existing_transfer(
         return Ok(false);
     };
     let window = match_window(&rule.frequency, rule.interval_n);
+    // It can be a transfer to that account already, such as a statement row the user marked as one.
+    let moved: Option<(Uuid, Uuid)> = sqlx::query_as(
+        "SELECT t.id, t.transfer_pair_id FROM transactions t
+         WHERE t.user_id = $1 AND t.account_id = $2 AND t.kind = 'transfer' AND t.transfer_dir = 'out' AND t.amount_minor = $3
+           AND t.deleted_at IS NULL AND t.recurring_rule_id IS NULL
+           AND t.occurred_on BETWEEN $4::date - $5::int AND $4::date + $5::int
+           AND EXISTS (SELECT 1 FROM transactions i WHERE i.transfer_pair_id = t.transfer_pair_id AND i.account_id = $6
+                AND i.transfer_dir = 'in' AND i.deleted_at IS NULL)
+           AND NOT EXISTS (SELECT 1 FROM recurring_occurrences o WHERE o.transaction_id = t.id)
+         ORDER BY abs(t.occurred_on - $4::date), t.created_at LIMIT 1 FOR UPDATE OF t",
+    )
+    .bind(rule.user_id)
+    .bind(rule.account_id)
+    .bind(amount)
+    .bind(due)
+    .bind(window)
+    .bind(to)
+    .fetch_optional(&mut *conn)
+    .await?;
+    if let Some((tid, pair)) = moved {
+        sqlx::query("UPDATE transactions SET recurring_rule_id = $2, updated_at = now() WHERE transfer_pair_id = $1")
+            .bind(pair)
+            .bind(rule.id)
+            .execute(&mut *conn)
+            .await?;
+        sqlx::query(
+            "UPDATE recurring_occurrences SET status = 'posted', transaction_id = $2 WHERE id = $1",
+        )
+        .bind(occ_id)
+        .bind(tid)
+        .execute(&mut *conn)
+        .await?;
+        return Ok(true);
+    }
     let found: Option<(Uuid, String, Option<String>, NaiveDate)> = sqlx::query_as(
         "SELECT t.id, t.currency, t.payee, t.occurred_on FROM transactions t
          WHERE t.user_id = $1 AND t.account_id = $2 AND t.kind = 'expense' AND t.amount_minor = $3
@@ -509,37 +546,6 @@ pub async fn run_due(pool: &PgPool, cache: Option<&crate::cache::Cache>) -> AppR
     Ok(generated_total)
 }
 
-/// In-app reminders for upcoming subscription renewals and trial ends. Deduplicated per date.
-pub async fn run_reminders(pool: &PgPool) -> AppResult<()> {
-    sqlx::query(
-        "INSERT INTO notifications (user_id, kind, message, dedupe_key)
-         SELECT s.user_id, 'renewal', s.service_name || ' renews on ' || r.next_run_on::text,
-                'renew:' || r.id || ':' || r.next_run_on
-         FROM subscriptions s
-         JOIN recurring_rules r ON r.id = s.rule_id JOIN users u ON u.id = s.user_id
-         WHERE s.cancelled_at IS NULL AND r.status = 'active'
-           AND r.next_run_on BETWEEN (now() AT TIME ZONE u.timezone)::date
-                                 AND (now() AT TIME ZONE u.timezone)::date + s.remind_days_before
-           AND NOT EXISTS (SELECT 1 FROM recurring_occurrences o WHERE o.rule_id = r.id AND o.due_on = r.next_run_on AND o.status = 'skipped')
-         ON CONFLICT (user_id, dedupe_key) DO NOTHING",
-    )
-    .execute(pool)
-    .await?;
-    sqlx::query(
-        "INSERT INTO notifications (user_id, kind, message, dedupe_key)
-         SELECT s.user_id, 'trial_end', 'Free trial for ' || s.service_name || ' ends on ' || s.trial_ends_on::text,
-                'trial:' || s.id || ':' || s.trial_ends_on
-         FROM subscriptions s JOIN users u ON u.id = s.user_id
-         WHERE s.cancelled_at IS NULL AND s.trial_ends_on IS NOT NULL
-           AND s.trial_ends_on BETWEEN (now() AT TIME ZONE u.timezone)::date
-                                   AND (now() AT TIME ZONE u.timezone)::date + s.remind_days_before
-         ON CONFLICT (user_id, dedupe_key) DO NOTHING",
-    )
-    .execute(pool)
-    .await?;
-    Ok(())
-}
-
 // ---------- Rules API ----------
 
 #[derive(Deserialize, Clone)]
@@ -578,6 +584,9 @@ pub(crate) struct NewRule {
     /// It has already stopped: the day of its last payment. Nothing is scheduled.
     #[serde(default)]
     pub(crate) ended_on: Option<NaiveDate>,
+    /// How many days before it is due to say so (3 if left out). 0 never does.
+    #[serde(default)]
+    pub(crate) remind_days: Option<i32>,
 }
 
 pub(crate) fn billing_cycle(frequency: &str, interval: i32) -> String {
@@ -725,8 +734,8 @@ pub(crate) async fn insert_rule(
     let mut tx = state.db.begin().await?;
     let rule_id: Uuid = sqlx::query_scalar(
         "INSERT INTO recurring_rules (user_id, kind, amount_minor, account_id, to_account_id, category_id, payee, note,
-            frequency, interval_n, day_of_month, last_day_of_month, start_on, end_on, max_occurrences, next_run_on, mode, variable)
-         VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15,$18,$16,$17) RETURNING id",
+            frequency, interval_n, day_of_month, last_day_of_month, start_on, end_on, max_occurrences, next_run_on, mode, variable, remind_days)
+         VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15,$18,$16,$17,$19) RETURNING id",
     )
     .bind(user_id)
     .bind(&req.kind)
@@ -746,6 +755,7 @@ pub(crate) async fn insert_rule(
     .bind(&mode)
     .bind(variable)
     .bind(first_run)
+    .bind(req.remind_days.unwrap_or(3).clamp(0, 60))
     .fetch_one(&mut *tx)
     .await?;
     if let Some(sub) = &req.subscription {
@@ -888,6 +898,8 @@ struct Listed {
     coming: Vec<Coming>,
     /// It pays into an investment plan, which is where it is started again or removed.
     plan: bool,
+    /// It is the EMI of a loan, which is where it is removed.
+    loan: bool,
 }
 
 async fn list_rules(State(state): State<AppState>, user: AuthUser) -> AppResult<Json<Vec<Listed>>> {
@@ -903,6 +915,11 @@ async fn list_rules(State(state): State<AppState>, user: AuthUser) -> AppResult<
     .bind(user.id)
     .fetch_all(&state.db)
     .await?;
+    let loans: Vec<Uuid> =
+        sqlx::query_scalar("SELECT rule_id FROM loans WHERE user_id = $1 AND rule_id IS NOT NULL")
+            .bind(user.id)
+            .fetch_all(&state.db)
+            .await?;
     let mut dates = coming(&state, user.id, &rules).await?;
     Ok(Json(
         rules
@@ -910,6 +927,7 @@ async fn list_rules(State(state): State<AppState>, user: AuthUser) -> AppResult<
             .map(|rule| Listed {
                 coming: dates.remove(&rule.id).unwrap_or_default(),
                 plan: plans.contains(&rule.id),
+                loan: loans.contains(&rule.id),
                 rule,
             })
             .collect(),
@@ -1142,6 +1160,7 @@ async fn confirm_occurrence(
     if !adopt_existing(&mut tx, &rule, id, due, amount).await? {
         post_occurrence(&mut tx, &rule, id, due, amount).await?;
     }
+    crate::reminders::settle(&mut tx, Some(user.id)).await?;
     tx.commit().await?;
     Ok(Json(serde_json::json!({ "ok": true })))
 }
@@ -1160,6 +1179,7 @@ async fn skip_occurrence(
     if n == 0 {
         return Err(AppError::NotFound);
     }
+    crate::reminders::settle(&mut *state.db.acquire().await?, Some(user.id)).await?;
     Ok(Json(serde_json::json!({ "ok": true })))
 }
 
@@ -1173,8 +1193,10 @@ struct UpcomingQuery {
 #[derive(Serialize)]
 pub struct UpcomingItem {
     pub date: NaiveDate,
-    pub rule_id: Uuid,
+    /// None for what follows from an account or a plan instead of a rule.
+    pub rule_id: Option<Uuid>,
     pub occurrence_id: Option<Uuid>,
+    /// income | expense | transfer | card_bill | maturity
     pub kind: String,
     pub amount_minor: i64,
     pub label: String,
@@ -1184,6 +1206,8 @@ pub struct UpcomingItem {
     pub account_name: String,
     pub currency: String,
     pub pending: bool,
+    /// Worked out from usual spending, for a card bill after the next one.
+    pub estimate: bool,
     /// Projected balance of `account_id` right after this item.
     pub projected_balance_minor: i64,
 }
@@ -1194,7 +1218,163 @@ async fn upcoming(
     Query(q): Query<UpcomingQuery>,
 ) -> AppResult<Json<Vec<UpcomingItem>>> {
     let days = q.days.unwrap_or(30).clamp(1, 366);
-    Ok(Json(project(&state, user.id, days).await?))
+    let mut out = project(&state, user.id, days).await?;
+    out.extend(foreseen(&state, user.id, days).await?);
+    out.sort_by_key(|i| i.date);
+    take_bills_off(&state, user.id, &mut out).await?;
+    Ok(Json(out))
+}
+
+/// A card bill is paid from the bank, so what follows it there has that much less. Which bank follows from the last bill,
+/// or from there being only one account it can come from.
+async fn take_bills_off(state: &AppState, user: Uuid, items: &mut [UpcomingItem]) -> AppResult<()> {
+    if items.iter().all(|i| i.kind != "card_bill") {
+        return Ok(());
+    }
+    let payers: HashMap<Uuid, Uuid> = sqlx::query_as::<_, (Uuid, Option<Uuid>)>(
+        "SELECT c.id, COALESCE(
+            (SELECT o.account_id FROM transactions t
+                JOIN transactions o ON o.transfer_pair_id = t.transfer_pair_id AND o.id <> t.id AND o.deleted_at IS NULL
+                JOIN accounts oa ON oa.id = o.account_id AND NOT oa.archived AND oa.currency = c.currency
+             WHERE t.account_id = c.id AND t.deleted_at IS NULL AND t.transfer_dir = 'in' ORDER BY t.occurred_on DESC, t.created_at DESC LIMIT 1),
+            (SELECT CASE WHEN count(*) = 1 THEN (array_agg(b.id))[1] END FROM accounts b
+             WHERE b.user_id = c.user_id AND NOT b.archived AND b.type IN ('bank', 'savings') AND b.currency = c.currency))
+         FROM accounts c WHERE c.user_id = $1 AND c.type = 'credit_card'",
+    )
+    .bind(user)
+    .fetch_all(&state.db)
+    .await?
+    .into_iter()
+    .filter_map(|(card, bank)| Some((card, bank?)))
+    .collect();
+    let mut change: HashMap<Uuid, i64> = HashMap::new();
+    for i in items {
+        if i.kind == "card_bill" {
+            if let Some(bank) = payers.get(&i.account_id) {
+                *change.entry(*bank).or_default() -= i.amount_minor;
+            }
+            // The purchases behind an estimate are not in the card's balance.
+            if !i.estimate {
+                *change.entry(i.account_id).or_default() += i.amount_minor;
+            }
+        } else if i.kind != "maturity" {
+            i.projected_balance_minor += change.get(&i.account_id).copied().unwrap_or(0);
+        }
+    }
+    Ok(())
+}
+
+/// What is known to come without a rule: the bill of each card with a due day, and deposits that mature.
+async fn foreseen(state: &AppState, user: Uuid, days: i64) -> AppResult<Vec<UpcomingItem>> {
+    let (today, _) = crate::insights::today_for(state, user).await?;
+    let mut out: Vec<UpcomingItem> = card_bills(state, user, today, days)
+        .await?
+        .into_iter()
+        .map(|b| UpcomingItem {
+            date: b.date,
+            rule_id: None,
+            occurrence_id: None,
+            kind: "card_bill".into(),
+            amount_minor: b.amount_minor,
+            label: format!("{} bill", b.name),
+            estimate: b.estimate,
+            account_id: b.account_id,
+            to_account_id: None,
+            category_id: None,
+            account_name: b.name,
+            currency: b.currency,
+            pending: false,
+            projected_balance_minor: 0,
+        })
+        .collect();
+    let plans: Vec<(Uuid, String, NaiveDate, String, i64)> = sqlx::query_as(&format!(
+        "SELECT p.account_id, p.name, p.maturity_on, a.currency,
+                (a.opening_balance_minor + COALESCE((SELECT sum({}) FROM transactions t WHERE t.account_id = a.id AND t.deleted_at IS NULL), 0))::bigint
+         FROM investment_plans p JOIN accounts a ON a.id = p.account_id
+         WHERE p.user_id = $1 AND p.closed_at IS NULL AND p.maturity_on BETWEEN $2 AND $3",
+        crate::accounts::SIGNED_AMOUNT
+    ))
+    .bind(user)
+    .bind(today)
+    .bind(today + Duration::days(days))
+    .fetch_all(&state.db)
+    .await?;
+    out.extend(plans.into_iter().filter(|p| p.4 > 0).map(
+        |(account_id, name, date, currency, held)| UpcomingItem {
+            date,
+            rule_id: None,
+            occurrence_id: None,
+            kind: "maturity".into(),
+            amount_minor: held,
+            label: name.clone(),
+            estimate: false,
+            account_id,
+            to_account_id: None,
+            category_id: None,
+            account_name: name,
+            currency,
+            pending: false,
+            projected_balance_minor: held,
+        },
+    ));
+    Ok(out)
+}
+
+pub(crate) struct CardBill {
+    pub(crate) date: NaiveDate,
+    pub(crate) account_id: Uuid,
+    pub(crate) name: String,
+    pub(crate) currency: String,
+    pub(crate) amount_minor: i64,
+    /// A bill after the next one: a month of usual spending on the card.
+    pub(crate) estimate: bool,
+}
+
+/// The bills of each credit card that has a due day, for the next `days` days. A card that a repeating transfer pays is
+/// left out, since that is already planned.
+pub(crate) async fn card_bills(
+    state: &AppState,
+    user: Uuid,
+    today: NaiveDate,
+    days: i64,
+) -> AppResult<Vec<CardBill>> {
+    let cards: Vec<(Uuid, String, String, i32, i64, i64)> = sqlx::query_as(&format!(
+        "SELECT a.id, a.name, a.currency, a.due_day::int,
+                -(a.opening_balance_minor + COALESCE((SELECT sum({}) FROM transactions t WHERE t.account_id = a.id AND t.deleted_at IS NULL
+                    AND t.occurred_on <= $2), 0))::bigint,
+                GREATEST(COALESCE((SELECT sum(CASE t.kind WHEN 'expense' THEN t.amount_minor ELSE -t.amount_minor END)
+                        / LEAST(3, GREATEST(1, ($2 - min(t.occurred_on)) / 30.0))
+                    FROM transactions t WHERE t.account_id = a.id AND t.deleted_at IS NULL AND t.kind <> 'transfer'
+                      AND t.occurred_on > $2 - 90 AND t.occurred_on <= $2), 0), 0)::bigint
+         FROM accounts a WHERE a.user_id = $1 AND a.type = 'credit_card' AND NOT a.archived AND a.due_day IS NOT NULL
+           AND NOT EXISTS (SELECT 1 FROM recurring_rules r WHERE r.to_account_id = a.id AND r.status = 'active')
+         ORDER BY a.created_at",
+        crate::accounts::SIGNED_AMOUNT
+    ))
+    .bind(user)
+    .bind(today)
+    .fetch_all(&state.db)
+    .await?;
+    let mut out = vec![];
+    for (account_id, name, currency, day, owed, usual) in cards {
+        let first = crate::reminders::next_day(day as u32, today);
+        for n in 0..=(days / 28) as i32 {
+            let date = add_months(first, n, day as u32, false);
+            let amount_minor = if n == 0 { owed } else { usual };
+            if date > today + Duration::days(days) || amount_minor <= 0 {
+                continue;
+            }
+            out.push(CardBill {
+                date,
+                account_id,
+                name: name.clone(),
+                currency: currency.clone(),
+                amount_minor,
+                estimate: n > 0,
+            });
+        }
+    }
+    Ok(out)
 }
 
 /// Everything the user's active rules (plus pending and pre-edited dates) will do in the next `days` days.
@@ -1392,8 +1572,9 @@ pub async fn project(state: &AppState, user_id: Uuid, days: i64) -> AppResult<Ve
                 (k, _) => format!("Unnamed {k}"),
             });
         out.push(UpcomingItem {
+            estimate: false,
             date: r.date,
-            rule_id: rule.id,
+            rule_id: Some(rule.id),
             occurrence_id: r.occurrence_id,
             kind: rule.kind.clone(),
             amount_minor: r.amount,
@@ -1527,7 +1708,7 @@ async fn create_subscription(
     }
     let id = insert_rule(&state, user.id, req).await?;
     run_due(&state.db, state.cache.as_deref()).await?;
-    run_reminders(&state.db).await?;
+    crate::reminders::run(&state.db).await?;
     Ok(Json(load_rule(&state, user.id, id).await?))
 }
 
@@ -1649,6 +1830,8 @@ struct Notification {
     id: Uuid,
     kind: String,
     message: String,
+    /// Where it leads in the app, if anywhere.
+    link: Option<String>,
     read_at: Option<chrono::DateTime<chrono::Utc>>,
     created_at: chrono::DateTime<chrono::Utc>,
 }
@@ -1659,7 +1842,7 @@ async fn list_notifications(
 ) -> AppResult<Json<Vec<Notification>>> {
     Ok(Json(
         sqlx::query_as::<_, Notification>(
-            "SELECT id, kind, message, read_at, created_at FROM notifications WHERE user_id = $1
+            "SELECT id, kind, message, link, read_at, created_at FROM notifications WHERE user_id = $1
              ORDER BY read_at IS NOT NULL, created_at DESC LIMIT 50",
         )
         .bind(user.id)
