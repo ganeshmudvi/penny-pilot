@@ -109,14 +109,18 @@ async fn anomalies(State(s): State<AppState>, user: AuthUser) -> AppResult<Json<
 
     // Repeats like a subscription but isn't tracked as one.
     let sugg = crate::series::suggestions(&s, user.id, false).await?;
-    for v in sugg.into_iter().filter(|s| !s.lapsed).take(5) {
-        let v = serde_json::to_value(v).unwrap_or_default();
+    for v in sugg
+        .into_iter()
+        .filter(|s| !s.lapsed && !s.is_income())
+        .take(5)
+    {
         out.push(Anomaly {
             kind: "untracked_recurring",
-            title: format!("Repeating charge you aren't tracking: {}", v["payee"].as_str().unwrap_or("?")),
+            title: format!("Repeating payment you aren't tracking: {}", v.payee()),
             detail: format!(
-                "Charged {} times on a {} rhythm. Add it to Upcoming so it shows in your forecast, or dismiss it if it's a coincidence.",
-                v["occurrences"], v["frequency"].as_str().unwrap_or("regular")
+                "Paid {} times, {}. Add it to Upcoming so that it shows in your forecast, or ignore it there if it is a coincidence.",
+                v.occurrences(),
+                v.how_often()
             ),
             date: None,
             link: Some("/recurring".into()),
@@ -397,8 +401,27 @@ fn xlsx(r: &Report, title: &str) -> Result<Vec<u8>, String> {
     wb.save_to_buffer().map_err(|e| e.to_string())
 }
 
-/// A small dependency-free PDF: text lines in Helvetica on A4 pages. Non-ASCII characters print as "?".
-fn pdf(lines: &[String]) -> Vec<u8> {
+/// A line of the PDF: text at the left, and columns that end at the same place on the right.
+struct PdfLine {
+    text: String,
+    amount: String,
+    count: String,
+    big: bool,
+}
+
+/// How wide a figure is in Helvetica, in thousandths of its size.
+fn figure_width(s: &str) -> usize {
+    s.chars()
+        .map(|c| match c {
+            '.' | ',' | ' ' => 278,
+            '-' => 333,
+            _ => 556,
+        })
+        .sum()
+}
+
+/// A small dependency-free PDF: Helvetica on A4 pages. Characters that the font doesn't have print as "?".
+fn pdf(lines: &[PdfLine]) -> Vec<u8> {
     const PER_PAGE: usize = 52;
     let esc = |l: &str| {
         l.chars()
@@ -409,7 +432,7 @@ fn pdf(lines: &[String]) -> Vec<u8> {
             })
             .collect::<String>()
     };
-    let pages: Vec<&[String]> = if lines.is_empty() {
+    let pages: Vec<&[PdfLine]> = if lines.is_empty() {
         vec![&[]]
     } else {
         lines.chunks(PER_PAGE).collect()
@@ -434,9 +457,27 @@ fn pdf(lines: &[String]) -> Vec<u8> {
     );
     for (i, page) in pages.iter().enumerate() {
         add(&mut out, format!("<< /Type /Page /Parent 2 0 R /MediaBox [0 0 595 842] /Resources << /Font << /F1 3 0 R >> >> /Contents {} 0 R >>", 5 + i * 2));
-        let mut c = String::from("BT /F1 11 Tf 14 TL 50 790 Td\n");
-        for l in page.iter() {
-            c.push_str(&format!("({}) Tj T*\n", esc(l)));
+        let mut c = String::from("BT\n");
+        let mut put = |x: f64, y: usize, size: usize, t: &str| {
+            if !t.is_empty() {
+                c.push_str(&format!(
+                    "/F1 {size} Tf 1 0 0 1 {x:.1} {y} Tm ({}) Tj\n",
+                    esc(t)
+                ));
+            }
+        };
+        for (n, l) in page.iter().enumerate() {
+            let (y, size) = (790 - n * 14, if l.big { 15 } else { 11 });
+            put(50.0, y, size, &l.text);
+            for (end, t) in [(440.0, &l.amount), (545.0, &l.count)] {
+                let wide = if t.chars().any(|c| c.is_alphabetic()) {
+                    // Only the headings, which are short.
+                    t.len() * 530
+                } else {
+                    figure_width(t)
+                };
+                put(end - wide as f64 * 11.0 / 1000.0, y, 11, t);
+            }
         }
         c.push_str("ET");
         add(
@@ -459,34 +500,81 @@ fn pdf(lines: &[String]) -> Vec<u8> {
     out
 }
 
-fn text_lines(r: &Report, title: &str) -> Vec<String> {
+fn text_lines(r: &Report, title: &str) -> Vec<PdfLine> {
+    let line = |text: String, amount: String, count: String| PdfLine {
+        text,
+        amount,
+        count,
+        big: false,
+    };
+    let only = |t: String| line(t, String::new(), String::new());
+    let day = |d: NaiveDate| d.format("%-d %b %Y").to_string();
     let mut v = vec![
-        title.to_string(),
-        format!("{} to {} ({})", r.from, r.to, r.currency),
-        String::new(),
+        PdfLine {
+            big: true,
+            ..only(title.to_string())
+        },
+        only(String::new()),
+        only(format!(
+            "{} to {}, in {}",
+            day(r.from),
+            day(r.to),
+            r.currency
+        )),
+        only(String::new()),
+        line("Name".into(), "Amount".into(), "Transactions".into()),
     ];
-    let w = r
-        .rows
-        .iter()
-        .map(|x| x.label.chars().count())
-        .max()
-        .unwrap_or(5)
-        .clamp(5, 40);
     for row in &r.rows {
-        let label: String = row.label.chars().take(40).collect();
-        v.push(format!(
-            "{label:<w$}  {:>14}  ({})",
-            plain(row.total_minor, r.minor_digits),
-            row.count
+        v.push(line(
+            row.label.chars().take(50).collect(),
+            grouped(row.total_minor, r.minor_digits, &r.currency),
+            row.count.to_string(),
         ));
     }
-    v.push(String::new());
-    v.push(format!(
-        "{:<w$}  {:>14}",
-        "Total",
-        plain(r.total_minor, r.minor_digits)
+    v.push(only(String::new()));
+    v.push(line(
+        "Total".into(),
+        grouped(r.total_minor, r.minor_digits, &r.currency),
+        String::new(),
     ));
     v
+}
+
+/// The same for the text of an email.
+fn plain_text(r: &Report, title: &str) -> String {
+    let lines = text_lines(r, title);
+    let row = |l: &PdfLine| {
+        let end = format!("{}  {:>15}  {}", l.text, l.amount, l.count);
+        end.trim_end().to_string()
+    };
+    lines.iter().map(row).collect::<Vec<_>>().join("\n")
+}
+
+/// "1,23,456.00" for rupees and "123,456.00" for others.
+fn grouped(minor: i64, digits: i32, currency: &str) -> String {
+    let p = plain(minor.abs(), digits);
+    let (whole, cents) = p
+        .split_once('.')
+        .map_or((p.as_str(), None), |(w, c)| (w, Some(c)));
+    let n = whole.len();
+    let mut out = String::new();
+    for (i, c) in whole.chars().enumerate() {
+        let left = n - i;
+        let mark = if currency == "INR" {
+            left == 3 || (left > 3 && left % 2 == 1)
+        } else {
+            left % 3 == 0
+        };
+        if i > 0 && mark {
+            out.push(',');
+        }
+        out.push(c);
+    }
+    let sign = if minor < 0 { "-" } else { "" };
+    match cents {
+        Some(c) => format!("{sign}{out}.{c}"),
+        None => format!("{sign}{out}"),
+    }
 }
 
 #[derive(Deserialize)]
@@ -506,7 +594,14 @@ async fn export(
         .title
         .map(|t| t.trim().chars().take(80).collect::<String>())
         .filter(|t| !t.is_empty())
-        .unwrap_or_else(|| format!("{} by {}", b.spec.kind, b.spec.dimension));
+        .unwrap_or_else(|| {
+            let what = if b.spec.kind == "income" {
+                "Income"
+            } else {
+                "Spending"
+            };
+            format!("{what} by {}", b.spec.dimension)
+        });
     let (ctype, ext, bytes): (&str, &str, Vec<u8>) = match b.format.as_str() {
         "csv" => (
             "text/csv; charset=utf-8",
@@ -694,7 +789,7 @@ pub async fn mail_report(state: &AppState, uid: Uuid, report: &str) -> JobResult
         }
         match run_spec(state, uid, &spec).await {
             Ok(r) => {
-                let body = format!("{}\n\nSent by Penny Pilot. Change or stop this email under Insights, Reports.\n", text_lines(&r, &name).join("\n"));
+                let body = format!("{}\n\nSent by Penny Pilot. Change or stop this email under Insights, Reports.\n", plain_text(&r, &name));
                 mail.send_later(&email, &format!("Your report: {name}"), body)
                     .await?;
             }

@@ -64,7 +64,7 @@ export default function DashboardPage() {
   const pie = (data?.by_category ?? []).filter((c) => c.total_minor > 0).map((c) => ({ id: c.category_id ?? NO_CATEGORY, name: c.name, value: c.total_minor / 10 ** digits }));
   const topPie =
     pie.length > 8
-      ? [...pie.slice(0, 8), { id: pie.slice(8).map((p) => p.id).join(","), name: "Other", value: pie.slice(8).reduce((a, b) => a + b.value, 0) }]
+      ? [...pie.slice(0, 8), { id: pie.slice(8).map((p) => p.id).join(","), name: "All others", value: pie.slice(8).reduce((a, b) => a + b.value, 0) }]
       : pie;
   const pieTotal = topPie.reduce((a, b) => a + b.value, 0);
   // Drill down: open the transactions behind a slice, for the selected period.
@@ -144,7 +144,7 @@ export default function DashboardPage() {
                 Net {data.income_minor - data.expense_minor >= 0 ? "saved" : "overspent"}{" "}
                 <Money minor={Math.abs(data.income_minor - data.expense_minor)} />
               </p>
-              {data.refunds_minor > 0 && <p className="mt-1 text-xs text-muted">After <Money minor={data.refunds_minor} /> refunded to your cards</p>}
+              {data.refunds_minor > 0 && <p className="mt-1 text-xs text-muted">After <Money minor={data.refunds_minor} /> refunded</p>}
             </Card>
           </div>
 

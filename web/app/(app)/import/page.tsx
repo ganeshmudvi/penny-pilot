@@ -1,11 +1,12 @@
 "use client";
 import Link from "next/link";
-import { useRef, useState } from "react";
-import { api, errMsg, type Account, type Category, type ImportBatch, type ImportDetail, type ImportRow, type ImportMapping, type ImportPreview } from "@/lib/api";
+import { useEffect, useRef, useState } from "react";
+import { api, errMsg, inUse, type Account, type Category, type ImportBatch, type ImportDetail, type ImportRow, type ImportMapping, type ImportPreview } from "@/lib/api";
 import { useApi, useMore } from "@/lib/hooks";
 import { fmtDate } from "@/lib/format";
 import { checkForm } from "@/lib/validate";
 import { BillBalance, OtherBalances, StatementBalance, type OpeningChoice } from "@/components/statement-balance";
+import { FoundDeposits } from "@/components/found-deposits";
 import { LoadedSubscriptionSuggestions } from "@/components/subscription-suggestions";
 import { NewAccountModal } from "@/components/new-account-modal";
 import { useSession } from "@/components/session";
@@ -68,6 +69,15 @@ function applyPatch(d: ImportDetail, p: RowPatch, fits: (r: ImportRow, categoryI
   };
 }
 
+const LEFT = "penny.import.";
+/** The answers about balances in a review that was left, if this device has them. */
+function leftAt(id: string): { opening: OpeningChoice | null; included: Record<string, boolean>; useBill: boolean } | null {
+  try { return JSON.parse(localStorage.getItem(LEFT + id) ?? "null"); } catch { return null; }
+}
+function forget(id: string) {
+  try { localStorage.removeItem(LEFT + id); } catch { /* nothing was kept */ }
+}
+
 /** Statements listed at a time in the history. */
 const PAGE = 20;
 
@@ -80,12 +90,14 @@ export default function ImportPage() {
   const [step, setStep] = useState<Step>("pick");
   const [accountId, setAccountId] = useState("");
   const [newAcct, setNewAcct] = useState(false);
+  // The row that a new account is made for, from its transfer list.
+  const [newFor, setNewFor] = useState<ImportRow | null>(null);
   const [file, setFile] = useState<{ name: string; b64: string; password?: string } | null>(null);
   const [shown, setShown] = useState(100);
   const [onlyTodo, setOnlyTodo] = useState(false);
   const [pickRow, setPickRow] = useState<string | null>(null);
   // Offered after picking a category on one row: the same payee's other rows that still have none.
-  const [sameOffer, setSameOffer] = useState<{ payee: string; categoryId: string; ids: string[] } | null>(null);
+  const [sameOffer, setSameOffer] = useState<{ payee: string; categoryId?: string; transferId?: string; ids: string[] } | null>(null);
   const [pwFile, setPwFile] = useState<File | null>(null);
   const [pw, setPw] = useState("");
   const [upPw, setUpPw] = useState("");
@@ -110,10 +122,16 @@ export default function ImportPage() {
   const balanceRef = useRef<HTMLDivElement>(null);
   const [undoing, setUndoing] = useState<{ id: string; name: string } | null>(null);
   const input = useRef<HTMLInputElement>(null);
+  // The server keeps the choices on rows. The answers about balances are kept here until the import is added.
+  const batchId = step === "review" ? detail?.batch.id : undefined;
+  useEffect(() => {
+    if (!batchId) return;
+    try { localStorage.setItem(LEFT + batchId, JSON.stringify({ opening, included, useBill })); } catch { /* private mode: only this visit keeps them */ }
+  }, [batchId, opening, included, useBill]);
 
   // Money credited to a card is a refund, filed under the spending it gives back.
   const onCard = (accounts.data ?? []).find((a) => a.id === detail?.batch.account_id)?.type === "credit_card";
-  const accts = (accounts.data ?? []).filter((a) => !a.archived);
+  const accts = (accounts.data ?? []).filter((a) => inUse(a) && a.type !== "loan");
   const acct = accts.find((a) => a.id === accountId);
   const refresh = () => { history.reload(); };
 
@@ -164,9 +182,17 @@ export default function ImportPage() {
     }
   }
 
+  const key = (p: string) => p.trim().replace(/\s+/g, " ").toLowerCase();
+  /** One payee’s money usually goes to the same place each month, so the other rows are offered too. */
+  function markTransfer(r: ImportRow, transferId: string) {
+    patch({ ids: [r.id], transfer_account_id: transferId });
+    const ids = key(r.payee) ? rows.filter((o) => o.id !== r.id && !o.skip && !o.transfer_account_id && key(o.payee) === key(r.payee) && (o.amount_minor > 0) === (r.amount_minor > 0)).map((o) => o.id) : [];
+    setSameOffer(ids.length ? { payee: r.payee, transferId, ids } : null);
+  }
   function offerSame(r: ImportRow, categoryId: string) {
-    const key = (p: string) => p.trim().replace(/\s+/g, " ").toLowerCase();
-    const ids = categoryId && key(r.payee) ? rows.filter((o) => o.id !== r.id && !o.skip && !o.category_id && !o.transfer_account_id && key(o.payee) === key(r.payee) && (o.amount_minor > 0) === (r.amount_minor > 0)).map((o) => o.id) : [];
+    // Money back is judged one row at a time.
+    const back = r.amount_minor > 0 && !onCard && categories.data?.find((c) => c.id === categoryId)?.kind === "expense";
+    const ids = categoryId && !back && key(r.payee) ? rows.filter((o) => o.id !== r.id && !o.skip && !o.category_id && !o.transfer_account_id && key(o.payee) === key(r.payee) && (o.amount_minor > 0) === (r.amount_minor > 0)).map((o) => o.id) : [];
     setSameOffer(ids.length ? { payee: r.payee, categoryId, ids } : null);
   }
 
@@ -178,7 +204,7 @@ export default function ImportPage() {
     setError(null);
     const url = `/imports/${detail.batch.id}`;
     const kindOf = (id: string) => categories.data?.find((c) => c.id === id)?.kind;
-    setDetail((d) => (d ? applyPatch(d, body, (r, cat) => kindOf(cat) === (r.amount_minor > 0 && !onCard ? "income" : "expense")) : d));
+    setDetail((d) => (d ? applyPatch(d, body, (r, cat) => kindOf(cat) === (r.amount_minor > 0 && !onCard ? "income" : "expense") || (body.ids?.length === 1 && !body.save_rule && kindOf(cat) === "expense")) : d));
     const mine = ++saving.current.n;
     const show = (next: ImportDetail) => { if (mine === saving.current.n) setDetail((d) => (d?.batch.id === next.batch.id ? next : d)); };
     saving.current.last = saving.current.last.then(async () => {
@@ -209,6 +235,7 @@ export default function ImportPage() {
       if (!(await saving.current.last)) return;
       setError(null);
       setResult(await api(`/imports/${detail.batch.id}/commit`, { method: "POST", body: { opening: detail.bill ? (useBill ? "statement" : "keep") : detail.balance?.kind === "ask" ? opening : undefined, included } }));
+      forget(detail.batch.id);
       setStep("done");
       refresh();
     } catch (e) {
@@ -218,7 +245,25 @@ export default function ImportPage() {
     }
   }
 
+  /** Picks up a review that was left. Its choices were saved as they were made. */
+  async function resume(id: string) {
+    setError(null);
+    try {
+      const d = await api<ImportDetail>(`/imports/${id}`);
+      reset();
+      setAccountId(d.batch.account_id);
+      setDetail(d);
+      const left = leftAt(id);
+      setOpening(left?.opening ?? null); setIncluded(left?.included ?? {}); setUseBill(left?.useBill ?? true); setOpeningMissing(false); setSameOffer(null);
+      setStep("review");
+      window.scrollTo({ top: 0 });
+    } catch (e) {
+      notify(errMsg(e, "Couldn’t open that import. Try again."));
+    }
+  }
+
   async function discard() {
+    if (detail) forget(detail.batch.id);
     if (detail && detail.batch.status === "staged") await api(`/imports/${detail.batch.id}`, { method: "DELETE" }).catch(() => {});
     reset();
   }
@@ -258,6 +303,18 @@ export default function ImportPage() {
   const filtered = onlyTodo ? rows.filter((r) => !r.skip && !r.category_id && !r.transfer_account_id) : rows;
   const visible = filtered.slice(0, shown);
   const others = accts.filter((a) => a.id !== accountId && a.currency === detail?.batch.currency);
+  /** The other account, when the row leaves no doubt. With one other account, that can still be the wrong one. */
+  function sureTransfer(r: ImportRow): string | null {
+    if (others.some((a) => a.id === r.usual_transfer_account_id)) return r.usual_transfer_account_id;
+    if (!r.looks_like_transfer) return null;
+    const cards = others.filter((a) => a.type === "credit_card");
+    const cash = others.filter((a) => a.type === "cash");
+    if (/\b(atm|nwd|eaw|awb)\b|cash w(d|ith)/i.test(r.description)) return cash.length === 1 ? cash[0].id : null;
+    // Each plan and deposit has its own account, so which one it is stays the user’s answer.
+    if (/\b(sip|rd|fd|mutual|deposit)\b/i.test(r.description)) return null;
+    if (/card|\bcc\b/i.test(r.description)) return cards.length === 1 ? cards[0].id : null;
+    return null;
+  }
   const set = <K extends keyof ImportMapping>(k: K, v: ImportMapping[K]) => mapping && setMapping({ ...mapping, [k]: v });
   const allSelected = rows.length > 0 && rows.every((r) => selected.has(r.id));
   const toggle = (id: string) => setSelected((s) => { const n = new Set(s); if (n.has(id)) n.delete(id); else n.add(id); return n; });
@@ -371,7 +428,7 @@ export default function ImportPage() {
           {onCard && backwards && (
             <div role="alert" className="mb-3 rounded-xl bg-warn/10 px-3 py-3 text-sm">
               <p><span className="font-semibold">Most of this statement is counted as money paid to the card, not spending.</span> If these are purchases, go back and pick the Cr / Dr column, or tick “My statement lists spending as positive numbers”.</p>
-              <Button variant="soft" className="mt-3" onClick={recheck}>Go back to the columns</Button>
+              <Button variant="soft" className="mt-3" onClick={file ? recheck : discard}>Go back to the columns</Button>
             </div>
           )}
           {detail.rejected.length > 0 && <p className="mb-3 rounded-xl bg-warn/10 px-3 py-2 text-sm text-warn">{detail.rejected.length} line{detail.rejected.length > 1 ? "s" : ""} couldn’t be read and were left out. {detail.rejected[0]}</p>}
@@ -399,9 +456,11 @@ export default function ImportPage() {
             {sameOffer && (
               <div role="status" className="flex flex-wrap items-center gap-2 border-b border-border bg-brand/5 p-3 text-sm">
                 <p className="min-w-0 flex-1 basis-56">
-                  {sameOffer.ids.length === 1 ? "1 other row" : `${sameOffer.ids.length} other rows`} to <span className="font-semibold">{sameOffer.payee}</span> {sameOffer.ids.length === 1 ? "has" : "have"} no category. Mark {sameOffer.ids.length === 1 ? "it" : "them"} as <span className="font-semibold">{(categories.data ?? []).find((c) => c.id === sameOffer.categoryId)?.name ?? "this category"}</span> too?
+                  {sameOffer.ids.length === 1 ? "1 other row" : `${sameOffer.ids.length} other rows`} to <span className="font-semibold">{sameOffer.payee}</span> {sameOffer.transferId
+                    ? <>{sameOffer.ids.length === 1 ? "is" : "are"} not a transfer yet. Mark {sameOffer.ids.length === 1 ? "it" : "them"} as a transfer with <span className="font-semibold">{others.find((a) => a.id === sameOffer.transferId)?.name ?? "this account"}</span> too?</>
+                    : <>{sameOffer.ids.length === 1 ? "has" : "have"} no category. Mark {sameOffer.ids.length === 1 ? "it" : "them"} as <span className="font-semibold">{(categories.data ?? []).find((c) => c.id === sameOffer.categoryId)?.name ?? "this category"}</span> too?</>}
                 </p>
-                <Button variant="soft" onClick={() => { patch({ ids: sameOffer.ids, category_id: sameOffer.categoryId }); setSameOffer(null); }}>{sameOffer.ids.length === 1 ? "Yes, mark it" : `Yes, mark all ${sameOffer.ids.length}`}</Button>
+                <Button variant="soft" onClick={() => { patch({ ids: sameOffer.ids, ...(sameOffer.transferId ? { transfer_account_id: sameOffer.transferId } : { category_id: sameOffer.categoryId }) }); setSameOffer(null); }}>{sameOffer.ids.length === 1 ? "Yes, mark it" : `Yes, mark all ${sameOffer.ids.length}`}</Button>
                 <Button variant="ghost" onClick={() => setSameOffer(null)}>No</Button>
               </div>
             )}
@@ -418,25 +477,28 @@ export default function ImportPage() {
                     <Money minor={Math.abs(r.amount_minor)} currency={detail.batch.currency} sign={r.amount_minor > 0 ? "income" : "expense"} className="text-sm font-semibold" />
                     <div className="w-40 shrink-0">
                       {r.transfer_account_id ? (
-                        <Select aria-label={`Transfer account for ${r.payee}`} value={r.transfer_account_id} onChange={(e) => (e.target.value ? patch({ ids: [r.id], transfer_account_id: e.target.value }) : patch({ ids: [r.id], clear_transfer: true }))}>
+                        <Select aria-label={`Transfer account for ${r.payee}`} value={r.transfer_account_id} onChange={(e) => { if (e.target.value === "new") { setNewFor(r); setNewAcct(true); } else if (e.target.value) markTransfer(r, e.target.value); else patch({ ids: [r.id], clear_transfer: true }); }}>
                           <option value="">Not a transfer</option>
                           {others.map((a) => <option key={a.id} value={a.id}>{r.amount_minor > 0 ? "From" : "To"} {a.name}</option>)}
+                          <option value="new">Create a new account…</option>
                         </Select>
                       ) : (
                         <>
                           <Select aria-label={`Category for ${r.payee}`} value={r.category_id ?? ""} onChange={(e) => { patch({ ids: [r.id], category_id: e.target.value || undefined, clear_category: !e.target.value }); offerSame(r, e.target.value); }} className={cx(!r.category_id && !r.skip && "border-warn")}>
                             <option value="">{r.category_id ? "—" : "Pick a category"}</option>
                             {cats.map((c) => <option key={c.id} value={c.id}>{c.name}</option>)}
+                            {r.amount_minor > 0 && !onCard && <optgroup label="Money back on spending in">{(categories.data ?? []).filter((c) => c.kind === "expense").map((c) => <option key={c.id} value={c.id}>{c.name}</option>)}</optgroup>}
                           </Select>
                           {r.category_source && r.category_source !== "manual" && <span className="text-[0.6875rem] text-muted">suggested ({r.category_source === "keyword" ? "keyword" : r.category_source === "rule" ? "your rule" : "past entries"})</span>}
-                          {others.length > 0 && pickRow === r.id ? (
-                            <Select aria-label={`Transfer account for ${r.payee}`} value="" onChange={(e) => { if (e.target.value) patch({ ids: [r.id], transfer_account_id: e.target.value }); setPickRow(null); }} className="mt-1.5">
+                          {pickRow === r.id ? (
+                            <Select aria-label={`Transfer account for ${r.payee}`} value="" onChange={(e) => { if (e.target.value === "new") { setNewFor(r); setNewAcct(true); } else if (e.target.value) markTransfer(r, e.target.value); setPickRow(null); }} className="mt-1.5">
                               <option value="">Choose the other account</option>
                               {others.map((a) => <option key={a.id} value={a.id}>{a.name}</option>)}
+                              <option value="new">Create a new account…</option>
                             </Select>
-                          ) : others.length > 0 && (
-                            <button type="button" className={cx("inline-flex min-h-11 items-center text-xs sm:min-h-8", r.looks_like_transfer ? "font-medium text-brand" : "text-muted underline")} onClick={() => { const pool = r.looks_like_transfer && r.amount_minor < 0 && others.some((a) => a.type === "investment") ? others.filter((a) => a.type === "investment") : others; if (pool.length === 1) patch({ ids: [r.id], transfer_account_id: pool[0].id }); else setPickRow(r.id); }}>
-                              {r.looks_like_transfer ? "Looks like a transfer: mark it" : "Mark as transfer"}
+                          ) : (
+                            <button type="button" className={cx("inline-flex min-h-11 items-center text-xs sm:min-h-8", (r.looks_like_transfer || r.usual_transfer_account_id) ? "font-medium text-brand" : "text-muted underline")} onClick={() => { const sure = sureTransfer(r); if (sure) markTransfer(r, sure); else setPickRow(r.id); }}>
+                              {r.looks_like_transfer || r.usual_transfer_account_id ? "Looks like a transfer: mark it" : "Mark as transfer"}
                             </button>
                           )}
                         </>
@@ -465,7 +527,7 @@ export default function ImportPage() {
           <div className="mt-4 flex gap-2"><Button variant={result.uncategorized > 0 ? "soft" : "primary"} onClick={reset}>Import another</Button>{detail && <Button variant="ghost" onClick={() => setUndoing({ id: detail.batch.id, name: detail.batch.filename })}>Undo this import</Button>}</div>
         </Card>
       )}
-      {step === "done" && result && <div className="mt-4"><LoadedSubscriptionSuggestions /></div>}
+      {step === "done" && result && <div className="mt-4"><FoundDeposits className="mb-4" /><LoadedSubscriptionSuggestions /></div>}
 
       <Card className="mt-6">
         <CardTitle>Import history</CardTitle>
@@ -476,6 +538,7 @@ export default function ImportPage() {
             <li key={b.id} className="flex flex-wrap items-center gap-3 py-2.5">
               <div className="min-w-0 flex-1"><p className="truncate font-medium">{b.filename}</p><p className="text-xs text-muted">{b.account_name} · {stamp(b.created_at)} · {b.status === "committed" ? `${b.added_count} added` : b.status === "undone" ? "undone" : "not finished"}</p></div>
               {b.status === "committed" && <Button variant="ghost" onClick={() => setUndoing({ id: b.id, name: b.filename })}>Undo</Button>}
+              {b.status === "staged" && detail?.batch.id !== b.id && <Button variant="soft" onClick={() => resume(b.id)} aria-label={`Continue ${b.filename}`}>Continue</Button>}
               {b.status !== "committed" && <Button variant="ghost" onClick={() => removeBatch(b.id)}>Remove</Button>}
             </li>
           ))}
@@ -484,8 +547,13 @@ export default function ImportPage() {
       </Card>
       <NewAccountModal
         open={newAcct}
-        onClose={() => setNewAcct(false)}
-        onCreated={(a) => { setAccountId(a.id); setNewAcct(false); setError(null); bump(); }}
+        onClose={() => { setNewAcct(false); setNewFor(null); }}
+        onCreated={(a) => {
+          if (newFor && a.currency === detail?.batch.currency) markTransfer(newFor, a.id);
+          else if (newFor) notify(`${a.name} is in ${a.currency}, so it can’t be the other side of this transfer.`);
+          else setAccountId(a.id);
+          setNewAcct(false); setNewFor(null); setError(null); bump();
+        }}
       />
       <Modal open={pwFile !== null} onClose={() => { setPwFile(null); setPw(""); setPwError(null); }} title="This PDF is password-protected">
         <form onSubmit={(e) => { const problem = checkForm(e); setPwError(problem); if (!problem) pickFile(pwFile ?? undefined, pw); }} noValidate className="space-y-3">

@@ -1,4 +1,5 @@
 "use client";
+import Link from "next/link";
 import { DateField } from "@/components/date-field";
 import { useSearchParams } from "next/navigation";
 import { Suspense, useCallback, useEffect, useMemo, useRef, useState } from "react";
@@ -277,6 +278,7 @@ function Transactions() {
         {loading && (items.length === 0 || cursor) && <ListSkeleton rows={items.length === 0 ? 8 : 2} icon />}
         {cursor && !loading && <Button variant="soft" className="mt-4 w-full" onClick={() => load(true, cursor)}>Load more</Button>}
       </Card>
+      <Link href="/transactions/deleted" className="mt-2 inline-flex min-h-11 items-center rounded-lg px-2 text-sm text-muted hover:bg-surface-2 hover:text-fg">Deleted transactions</Link>
       </div>
 
       {picked.length > 0 && <GroupBar key={filing ? "file" : "any"} first={filing ? "category" : null} picked={picked} categories={categories.data ?? []} accounts={accounts.data ?? []} tags={tags.data ?? []} onDone={() => setChosen(new Set())} />}

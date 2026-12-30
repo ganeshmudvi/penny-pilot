@@ -548,6 +548,16 @@ fn months_between(from: NaiveDate, to: NaiveDate) -> i64 {
     }
 }
 
+/// Full months, so that the last one saved for has ended when the money is needed.
+fn full_months(from: NaiveDate, to: NaiveDate) -> i64 {
+    let m = (to.year() - from.year()) as i64 * 12 + to.month() as i64 - from.month() as i64;
+    if to.day() < from.day() {
+        m - 1
+    } else {
+        m
+    }
+}
+
 fn decorate(r: GoalRow, today: NaiveDate) -> Goal {
     let remaining = (r.target_minor - r.saved_minor).max(0);
     let percent = if r.target_minor > 0 {
@@ -557,7 +567,7 @@ fn decorate(r: GoalRow, today: NaiveDate) -> Goal {
     };
     let suggested = match r.target_date {
         Some(d) if remaining > 0 && d > today => {
-            let m = months_between(today, d).max(1);
+            let m = full_months(today, d).max(1);
             Some((remaining + m - 1) / m)
         }
         _ => None,
@@ -878,7 +888,7 @@ async fn add_contribution(
             } else {
                 format!("{} is {m}% funded.", after.row.name)
             };
-            sqlx::query("INSERT INTO notifications (user_id, kind, message, dedupe_key) VALUES ($1,'goal',$2,$3) ON CONFLICT DO NOTHING")
+            sqlx::query("INSERT INTO notifications (user_id, kind, message, dedupe_key, link) VALUES ($1,'goal',$2,$3,'/goals') ON CONFLICT DO NOTHING")
                 .bind(user.id)
                 .bind(msg)
                 .bind(format!("goal:{id}:{m}"))
@@ -988,6 +998,9 @@ mod tests {
         assert_eq!(months_between(d(2026, 1, 10), d(2026, 3, 10)), 2);
         assert_eq!(months_between(d(2026, 1, 10), d(2026, 3, 11)), 3);
         assert_eq!(months_between(d(2026, 12, 20), d(2027, 1, 5)), 1);
+        // Five salaries come between 30 December and 1 June.
+        assert_eq!(full_months(d(2026, 12, 30), d(2027, 6, 1)), 5);
+        assert_eq!(full_months(d(2026, 1, 10), d(2026, 3, 10)), 2);
     }
 
     fn row(target: i64, saved: i64, pace: i64, date: Option<NaiveDate>) -> GoalRow {

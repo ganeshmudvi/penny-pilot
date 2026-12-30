@@ -615,7 +615,7 @@ pub async fn check(conn: &mut PgConnection, batch: Uuid) -> AppResult<Option<Che
                 min(r.occurred_on), max(r.occurred_on), COALESCE(sum(r.amount_minor), 0)::bigint,
                 COALESCE(sum(r.amount_minor) FILTER (WHERE {ROW_ADDS}), 0)::bigint
          FROM import_batches b JOIN accounts a ON a.id = b.account_id JOIN import_rows r ON r.batch_id = b.id
-         WHERE b.id = $1 AND b.status = 'staged' AND a.type NOT IN ('credit_card', 'investment')
+         WHERE b.id = $1 AND b.status = 'staged' AND a.type NOT IN ('credit_card', 'investment', 'loan')
          GROUP BY a.id, b.id",
     ))
     .bind(batch)

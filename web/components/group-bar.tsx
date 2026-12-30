@@ -1,6 +1,6 @@
 "use client";
 import { useState } from "react";
-import { api, errMsg, type Account, type Category, type Txn } from "@/lib/api";
+import { api, errMsg, inUse, type Account, type Category, type Txn } from "@/lib/api";
 import { useSession } from "./session";
 import { categoryOptions } from "./txn-form";
 import { Button, cx, ErrorNote, Input, Select } from "./ui";
@@ -41,7 +41,7 @@ export function GroupBar({ picked, categories, accounts, tags, first, onDone }: 
   // A category chosen for expenses is no use once only income is selected.
   const target = categories.find((c) => c.id === category && c.kind === kind);
   // Only accounts that can take all of them.
-  const places = accounts.filter((a) => !a.archived && a.type !== "investment" && picked.every((t) => t.currency === a.currency) && picked.some((t) => t.account_id !== a.id));
+  const places = accounts.filter((a) => inUse(a) && a.type !== "investment" && a.type !== "loan" && picked.every((t) => t.currency === a.currency) && picked.some((t) => t.account_id !== a.id));
   const place = places.find((a) => a.id === account);
   const ids = picked.map((t) => t.id);
 

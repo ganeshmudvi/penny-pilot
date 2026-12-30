@@ -35,12 +35,13 @@ fn made_here(t: &str) -> String {
 
 /// Whether nothing confirms entry `t`: it was made from a schedule, for a day before its account's history begins or one
 /// that the account's statements cover without showing it. The last days of a statement don't count as covered, since the
-/// bank may book a payment a little late. An investment account only holds what was put in, so there every entry counts.
+/// bank may book a payment a little late. An investment account only holds what was put in, and a loan what was
+/// paid off, so there every entry counts.
 fn unseen() -> String {
     let (this, first) = (made_here("t"), made_here("f"));
     format!(
         "({this} AND EXISTS (SELECT 1 FROM accounts ua JOIN users uu ON uu.id = ua.user_id
-            WHERE ua.id = t.account_id AND ua.type <> 'investment' AND (
+            WHERE ua.id = t.account_id AND ua.type NOT IN ('investment', 'loan') AND (
                 t.occurred_on < LEAST((ua.created_at AT TIME ZONE uu.timezone)::date,
                     (SELECT min(f.occurred_on) FROM transactions f
                      WHERE f.account_id = ua.id AND f.deleted_at IS NULL AND f.uncounted IS NOT TRUE AND NOT {first}))
@@ -151,7 +152,7 @@ async fn count_many(
     if !req.count {
         let sure: i64 = sqlx::query_scalar(
             "SELECT count(*) FROM transactions t JOIN accounts a ON a.id = t.account_id
-             WHERE t.id = ANY($1) AND (a.type = 'investment'
+             WHERE t.id = ANY($1) AND (a.type IN ('investment', 'loan')
                 OR EXISTS (SELECT 1 FROM import_batches b WHERE b.id = t.import_batch_id AND b.account_id = t.account_id AND b.status = 'committed')
                 OR EXISTS (SELECT 1 FROM import_rows r JOIN import_batches b ON b.id = r.batch_id AND b.status = 'committed'
                            WHERE (r.matched_txn_id = t.id AND b.account_id = t.account_id) OR r.linked_txn_id = t.id))",

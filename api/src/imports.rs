@@ -1226,6 +1226,8 @@ struct RowOut {
     transfer_account_id: Option<Uuid>,
     /// The row reads like a card payment, so the screen offers to mark it as a transfer.
     looks_like_transfer: bool,
+    /// Where the user's last transfer with this payee went, in the same direction. Not for fixed deposits: each is its own.
+    usual_transfer_account_id: Option<Uuid>,
 }
 
 #[derive(Serialize)]
@@ -1287,6 +1289,12 @@ fn summarize(rows: &[RowOut]) -> Summary {
 /// purchase, not a payment, whatever else its text says.
 const CARD_PAYMENT: &str = "is_card_payment_text(r.description)";
 
+/// Bank text for a credit card bill being paid. A purchase with a debit card or by UPI is not one.
+const CARD_BILL: &str = "(credit ?card|\\mcc\\M) ?(bill|dues|pay|auto ?pay)";
+
+/// Bank text for cash taken from a machine or at the counter. The money is still the user's, now as cash.
+const CASH_TAKEN: &str = "\\m(atm|nwd|eaw|awb)\\M|cash w(d|ith)";
+
 /// The kind of category an import row (alias `r`) takes: money credited to a card is a refund, filed under spending.
 const ROW_CATEGORY_KIND: &str = "CASE WHEN r.amount_minor > 0 AND NOT EXISTS (SELECT 1 FROM import_batches rb JOIN accounts ra ON ra.id = rb.account_id \
      WHERE rb.id = r.batch_id AND ra.type = 'credit_card') THEN 'income' ELSE 'expense' END";
@@ -1309,7 +1317,14 @@ async fn load_detail(
                     (r.amount_minor > 0 AND a.type = 'credit_card'
                      AND {CARD_PAYMENT})
                  OR (r.amount_minor < 0 AND a.type <> 'credit_card'
-                     AND r.description ~* '(\\msip\\M|mutual fund|\\mrd\\M|recurring deposit|\\mnach\\M|\\mfd\\M|fixed deposit)'))) AS looks_like_transfer
+                     AND r.description ~* '(\\msip\\M|mutual fund|\\mrd\\M|recurring deposit|\\mnach\\M|\\mfd\\M|fixed deposit)')
+                 OR (r.amount_minor < 0 AND a.type NOT IN ('credit_card', 'cash') AND r.description ~* '{CARD_BILL}')
+                 OR (r.amount_minor < 0 AND a.type NOT IN ('credit_card', 'cash') AND r.description ~* '{CASH_TAKEN}' AND r.description !~* '\\m(fee|charge|chg|gst)'))) AS looks_like_transfer,
+                (SELECT o.account_id FROM transactions t JOIN transactions o ON o.transfer_pair_id = t.transfer_pair_id AND o.id <> t.id
+                 WHERE t.user_id = b.user_id AND t.account_id = b.account_id AND t.deleted_at IS NULL AND o.deleted_at IS NULL
+                   AND r.payee <> '' AND lower(t.payee) = lower(r.payee) AND t.transfer_dir = CASE WHEN r.amount_minor > 0 THEN 'in' ELSE 'out' END
+                   AND r.description !~* '(\\mfd\\M|fixed deposit)'
+                 ORDER BY t.occurred_on DESC, t.created_at DESC LIMIT 1) AS usual_transfer_account_id
          FROM import_rows r
          JOIN import_batches b ON b.id = r.batch_id
          JOIN accounts a ON a.id = b.account_id
@@ -1827,14 +1842,15 @@ async fn patch_rows(
         return Err(AppError::BadRequest("a payee can't be blank".into()));
     }
     let mut tx = state.db.begin().await?;
-    // Category must match the direction of each row (expense categories only on money out).
+    // Category must match the direction of each row (expense categories only on money out). Money back can go under the
+    // spending it undoes, but only when that one row was chosen: among many rows it is more likely a mistake.
     sqlx::query(&format!(
         "UPDATE import_rows r SET
             category_id = CASE WHEN $4 OR $7::uuid IS NOT NULL THEN NULL WHEN $3::uuid IS NOT NULL THEN
-                 COALESCE((SELECT c.id FROM categories c WHERE c.id = $3 AND c.kind = {ROW_CATEGORY_KIND}), r.category_id)
+                 COALESCE((SELECT c.id FROM categories c WHERE c.id = $3 AND (c.kind = {ROW_CATEGORY_KIND} OR ($9 AND c.kind = 'expense'))), r.category_id)
                  ELSE r.category_id END,
             category_source = CASE WHEN $4 OR $7::uuid IS NOT NULL THEN NULL WHEN $3::uuid IS NOT NULL THEN
-                 CASE WHEN EXISTS (SELECT 1 FROM categories c WHERE c.id = $3 AND c.kind = {ROW_CATEGORY_KIND})
+                 CASE WHEN EXISTS (SELECT 1 FROM categories c WHERE c.id = $3 AND (c.kind = {ROW_CATEGORY_KIND} OR ($9 AND c.kind = 'expense')))
                       THEN 'manual' ELSE r.category_source END
                  ELSE r.category_source END,
             skip = COALESCE($5, r.skip), payee = COALESCE($6, r.payee),
@@ -1849,6 +1865,7 @@ async fn patch_rows(
     .bind(&payee)
     .bind(p.transfer_account_id)
     .bind(p.clear_transfer.unwrap_or(false))
+    .bind(ids.len() == 1 && !p.save_rule.unwrap_or(false))
     .execute(&mut *tx)
     .await?;
     if let (Some(cat), true, Some(rows)) =

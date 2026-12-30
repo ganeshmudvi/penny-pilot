@@ -176,6 +176,7 @@ async fn export_data(State(state): State<AppState>, user: AuthUser) -> AppResult
             'imports', COALESCE((SELECT jsonb_agg(to_jsonb(ib) ORDER BY ib.created_at) FROM import_batches ib WHERE ib.user_id = $1 AND ib.status <> 'staged'), '[]'),
             'category_rules', COALESCE((SELECT jsonb_agg(to_jsonb(cr)) FROM category_rules cr WHERE cr.user_id = $1), '[]'),
             'investment_plans', COALESCE((SELECT jsonb_agg(to_jsonb(ip)) FROM investment_plans ip WHERE ip.user_id = $1), '[]'),
+            'loans', COALESCE((SELECT jsonb_agg(to_jsonb(ln)) FROM loans ln WHERE ln.user_id = $1), '[]'),
             'envelopes', COALESCE((SELECT jsonb_agg(to_jsonb(en)) FROM envelopes en WHERE en.user_id = $1), '[]'),
             'saved_reports', COALESCE((SELECT jsonb_agg(to_jsonb(sr)) FROM saved_reports sr WHERE sr.user_id = $1), '[]'),
             'budgets', COALESCE((SELECT jsonb_agg(to_jsonb(b)) FROM budgets b WHERE b.user_id = $1), '[]'),

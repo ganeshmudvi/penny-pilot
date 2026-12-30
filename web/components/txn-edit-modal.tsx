@@ -5,11 +5,13 @@ import { api, errMsg, type Txn } from "@/lib/api";
 import { useSession } from "./session";
 import { RepeatForm } from "./repeat-form";
 import { TxnForm } from "./txn-form";
+import { TxnHistory } from "./txn-history";
 import { Button, Modal } from "./ui";
 
 const WHERE = {
   subscription: { href: "/subscriptions", what: "subscription" },
   investment: { href: "/investments", what: "investment" },
+  loan: { href: "/loans", what: "loan" },
   regular: { href: "/recurring", what: "recurring item" },
 };
 
@@ -110,6 +112,7 @@ export function TxnEditModal({ txn, onClose, onGone }: { txn: Txn | null; onClos
           {!offering && <Belongs txn={txn} onMake={() => setRepeating(true)} onLeave={close} />}
           {!offering && txn.uncounted && <LeftOut txn={txn} onCounted={close} />}
           <TxnForm initial={txn} onSaved={() => { close(); bump(); }} onOffer={setOffering} />
+          {!offering && <TxnHistory key={txn.id} txn={txn} />}
           {!offering && <div className="mt-3 border-t border-border pt-3">
             {confirming ? (
               <div className="flex items-center gap-2">

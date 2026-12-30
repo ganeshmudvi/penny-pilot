@@ -57,7 +57,7 @@ export default function SubscriptionsPage() {
       </Card>
       <ErrorNote message={error} />
       {!ready && <StatsSkeleton n={2} rows={4} />}
-      {ready && <SubscriptionSuggestions source={suggestions} />}
+      {ready && <SubscriptionSuggestions source={suggestions} payments />}
       {ready && data && (
         <>
           <div className="mb-4 grid grid-cols-1 gap-4 sm:grid-cols-2">

@@ -5,7 +5,7 @@ import { useApi, useFresh } from "@/lib/hooks";
 import { fmtDate, minorDigits, minorToInput, parseAmount } from "@/lib/format";
 import { checkForm } from "@/lib/validate";
 import { FormSkeleton } from "./skeletons";
-import { LifeFields, ScheduleFields, ScopeNote, scheduleBody, useSchedule, type Scope } from "./schedule-fields";
+import { LifeFields, RemindField, ScheduleFields, ScopeNote, scheduleBody, useSchedule, type Scope } from "./schedule-fields";
 import { AmountInput, Button, ErrorNote, Field, Input, Segmented, Select } from "./ui";
 
 /** Changes a recurring item: one upcoming date, everything still to come, or all of it from the start. */
@@ -27,6 +27,7 @@ function Loaded({ rule, accounts, categories, onSaved }: { rule: Rule; accounts:
   const [note, setNote] = useState(rule.note ?? "");
   const [mode, setMode] = useState(rule.mode);
   const [variable, setVariable] = useState(rule.variable);
+  const [remind, setRemind] = useState(String(rule.remind_days));
   const dates = rule.coming;
   const [date, setDate] = useState((dates.find((d) => !d.skipped) ?? dates[0])?.date ?? "");
   const chosen = dates.find((d) => d.date === date);
@@ -61,7 +62,7 @@ function Loaded({ rule, accounts, categories, onSaved }: { rule: Rule; accounts:
     return run(() => api(`/recurring/${rule.id}`, {
       method: "PATCH",
       // Explicit null clears a field on the server; omitting it would leave the old value in place.
-      body: { ...made.body, payee: payee.trim() || null, note: note.trim() || null, variable: estimate, mode: estimate ? "confirm" : mode },
+      body: { ...made.body, payee: payee.trim() || null, note: note.trim() || null, variable: estimate, mode: estimate ? "confirm" : mode, remind_days: Number(remind) || 0 },
     }));
   }
 
@@ -94,6 +95,7 @@ function Loaded({ rule, accounts, categories, onSaved }: { rule: Rule; accounts:
           {running && !(variable && s.v.kind === "expense") && (
             <Field group label="When it comes due"><Segmented label="When due" value={mode} onChange={setMode} options={[{ value: "confirm", label: "Ask me first" }, { value: "auto_post", label: "Post automatically" }]} /></Field>
           )}
+          {running && !rule.subscription_id && s.v.kind !== "income" && (s.v.frequency === "monthly" || s.v.frequency === "yearly") && <RemindField value={remind} onChange={setRemind} />}
           <Field label="Note"><Input value={note} onChange={(e) => setNote(e.target.value)} maxLength={1000} placeholder="Optional" /></Field>
         </>
       )}

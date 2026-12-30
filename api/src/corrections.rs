@@ -55,6 +55,7 @@ pub(crate) struct RuleChange {
     #[serde(default, deserialize_with = "double_opt")]
     pub max_occurrences: Option<Option<i32>>,
     pub variable: Option<bool>,
+    pub remind_days: Option<i32>,
 }
 
 fn bad<T>(m: impl Into<String>) -> AppResult<T> {
@@ -151,7 +152,7 @@ async fn save(conn: &mut PgConnection, r: &Rule) -> AppResult<()> {
         "UPDATE recurring_rules SET kind = $2, amount_minor = $3, account_id = $4, to_account_id = $5, category_id = $6,
             payee = $7, note = $8, frequency = $9, interval_n = $10, day_of_month = $11, last_day_of_month = $12,
             start_on = $13, end_on = $14, max_occurrences = $15, occurrences_generated = $16, next_run_on = $17,
-            mode = $18, status = $19, variable = $20 WHERE id = $1",
+            mode = $18, status = $19, variable = $20, remind_days = $21 WHERE id = $1",
     )
     .bind(r.id)
     .bind(&r.kind)
@@ -173,6 +174,7 @@ async fn save(conn: &mut PgConnection, r: &Rule) -> AppResult<()> {
     .bind(&r.mode)
     .bind(&r.status)
     .bind(r.variable)
+    .bind(r.remind_days)
     .execute(&mut *conn)
     .await?;
     sqlx::query("UPDATE subscriptions SET billing_cycle = $2 WHERE rule_id = $1")
@@ -242,6 +244,7 @@ pub(crate) async fn change_rule(
     new.payee = text(&ch.payee, &old.payee);
     new.note = text(&ch.note, &old.note);
     new.variable = ch.variable.unwrap_or(old.variable);
+    new.remind_days = ch.remind_days.unwrap_or(old.remind_days).clamp(0, 60);
     // An estimate can't post by itself: someone has to enter the real amount.
     new.mode = if new.variable {
         "confirm".into()
@@ -515,7 +518,8 @@ async fn take_out(conn: &mut PgConnection, txn: Uuid, made_here: bool) -> AppRes
                 .bind(id)
                 .execute(&mut *conn)
                 .await?;
-            record_history(conn, id, "delete").await?;
+            // Not something the user deleted, so it isn't offered for restoring.
+            record_history(conn, id, "rule_delete").await?;
         }
     }
     Ok(())
@@ -875,6 +879,15 @@ pub(crate) async fn forget_rule(conn: &mut PgConnection, user_id: Uuid, id: Uuid
     if plan {
         return Err(AppError::Conflict(
             "This belongs to an investment plan. Delete the plan under Investments instead.".into(),
+        ));
+    }
+    let loan: bool = sqlx::query_scalar("SELECT EXISTS (SELECT 1 FROM loans WHERE rule_id = $1)")
+        .bind(id)
+        .fetch_one(&mut *conn)
+        .await?;
+    if loan {
+        return Err(AppError::Conflict(
+            "This is the EMI of a loan. Delete the loan under Loans instead.".into(),
         ));
     }
     sqlx::query("UPDATE transactions SET recurring_rule_id = NULL, idempotency_key = NULL WHERE recurring_rule_id = $1")

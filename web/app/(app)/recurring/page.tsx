@@ -36,6 +36,9 @@ export default function RecurringPage() {
   const [removing, setRemoving] = useState<Rule | null>(null);
   const [modalError, setModalError] = useState<string | null>(null);
 
+  // A closed plan and a loan that is paid off have their own screens.
+  const listed = (rules.data ?? []).filter((r) => r.status !== "ended" || !(r.plan || r.loan));
+
   // bump() makes every list on this page (and the rest of the app) refetch once.
   const refresh = () => bump();
   /** Runs a mutation. Returns whether it worked; on failure the message goes to `report`. */
@@ -108,16 +111,16 @@ export default function RecurringPage() {
           {upcoming.data && upcoming.data.length === 0 && <Empty title="Nothing scheduled" hint="Add recurring rent, salary, bills, or subscriptions to see them here." action={<Button variant="soft" onClick={() => setAdding(true)}>Add recurring</Button>} />}
           <ul className="divide-y divide-border">
             {upcoming.data?.map((u, i) => (
-              <li key={`${u.rule_id}-${u.date}-${i}`} className="flex items-center gap-3 py-2.5">
+              <li key={`${u.rule_id ?? u.account_id}-${u.date}-${i}`} className="flex items-center gap-3 py-2.5">
                 <div className="w-14 shrink-0 text-center text-xs text-muted">
                   <div className="text-base font-semibold text-fg">{fmtDate(u.date, { day: "numeric" })}</div>
                   {fmtDate(u.date, { month: "short" })}
                 </div>
                 <div className="min-w-0 flex-1">
                   <p className="font-medium [overflow-wrap:anywhere]">{u.label}{u.pending && <span className="ml-2 whitespace-nowrap rounded-full bg-warn/15 px-2 py-0.5 text-xs text-warn">to confirm</span>}</p>
-                  <p className="text-xs text-muted">{u.account_name} · balance after <Money minor={u.projected_balance_minor} currency={u.currency} className={cx(u.projected_balance_minor < 0 && "text-expense")} /></p>
+                  {u.kind === "card_bill" ? <p className="text-xs text-muted">{u.estimate ? "Estimate, from what you usually spend on the card" : "What you owe on the card now. New purchases can add to it"}</p> : u.kind === "maturity" ? <p className="text-xs text-muted">Matures. What you put in can come back, with interest.</p> : <p className="text-xs text-muted">{u.account_name} · balance after <Money minor={u.projected_balance_minor} currency={u.currency} className={cx(u.projected_balance_minor < 0 && "text-expense")} /></p>}
                 </div>
-                <Money minor={u.amount_minor} currency={u.currency} sign={u.kind} className="font-semibold" />
+                <Money minor={u.amount_minor} currency={u.currency} sign={u.kind === "card_bill" ? "expense" : u.kind === "maturity" ? undefined : u.kind} className="font-semibold" />
               </li>
             ))}
           </ul>
@@ -126,15 +129,16 @@ export default function RecurringPage() {
         <Card>
           <CardTitle>Recurring rules</CardTitle>
           {rules.loading && !rules.data && <ListSkeleton rows={3} />}
-          {rules.data && rules.data.length === 0 && <Empty title="No rules yet" hint="A rule records a repeating payment for you, or asks you first." action={<Button variant="soft" onClick={() => setAdding(true)}>Add recurring</Button>} />}
+          {rules.data && listed.length === 0 && <Empty title="No rules yet" hint="A rule records a repeating payment for you, or asks you first." action={<Button variant="soft" onClick={() => setAdding(true)}>Add recurring</Button>} />}
           <ul className="divide-y divide-border">
-            {rules.data?.map((r) => (
+            {listed.map((r) => (
               <li key={r.id} className="flex flex-wrap items-center gap-3 py-3">
                 <div className="min-w-0 grow basis-full sm:basis-0">
                   <p className="font-medium [overflow-wrap:anywhere]">
                     {r.service_name ?? r.payee ?? r.category_name ?? r.kind}
                     {r.status !== "active" && <span className="ml-2 rounded-full bg-surface-2 px-2 py-0.5 text-xs text-muted">{r.status}</span>}
                     {r.subscription_id && <span className="ml-2 rounded-full bg-brand/10 px-2 py-0.5 text-xs text-brand">subscription</span>}
+                    {r.loan && <span className="ml-2 rounded-full bg-brand/10 px-2 py-0.5 text-xs text-brand">loan</span>}
                   </p>
                   <p className="text-xs text-muted">
                     {r.max_occurrences === 1 ? "Once" : describe(r)} · {r.mode === "auto_post" ? "posts automatically" : "asks first"}
@@ -145,12 +149,12 @@ export default function RecurringPage() {
                 <Money minor={r.amount_minor} currency={r.currency} sign={r.kind} className="font-semibold" />
                 <div className="flex flex-wrap gap-1">
                   {r.last_paid_on && <Link href={txnsHref({ rule_id: r.id })} aria-label={`Payments of ${r.service_name ?? r.payee ?? r.category_name ?? "this item"}`} className={rowLinkCls}>Payments</Link>}
-                  <Button variant="ghost" onClick={() => setEditingRule(r)}>Edit</Button>
+                  {r.loan ? <Link href="/loans" className={rowLinkCls}>Edit loan</Link> : <Button variant="ghost" onClick={() => setEditingRule(r)}>Edit</Button>}
                   {r.status === "active" && <Button variant="ghost" onClick={() => setStatus(r, "paused")}>Pause</Button>}
                   {r.status === "paused" && <Button variant="soft" onClick={() => setStatus(r, "active")}>Resume</Button>}
-                  {r.status !== "ended" && <Button variant="ghost" onClick={() => setEnding(r)}>End</Button>}
-                  {r.status === "ended" && !r.plan && r.max_occurrences !== 1 && <Button variant="ghost" onClick={() => setStatus(r, "active")}>Start again</Button>}
-                  {r.status === "ended" && !r.plan && <Button variant="ghost" onClick={() => setRemoving(r)}>Remove</Button>}
+                  {r.status !== "ended" && !r.loan && <Button variant="ghost" onClick={() => setEnding(r)}>End</Button>}
+                  {r.status === "ended" && !r.plan && !r.loan && r.max_occurrences !== 1 && <Button variant="ghost" onClick={() => setStatus(r, "active")}>Start again</Button>}
+                  {r.status === "ended" && !r.plan && !r.loan && <Button variant="ghost" onClick={() => setRemoving(r)}>Remove</Button>}
                 </div>
               </li>
             ))}

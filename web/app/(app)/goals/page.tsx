@@ -1,6 +1,6 @@
 "use client";
 import { useState } from "react";
-import { api, errMsg, type Account, type Contribution, type Goal } from "@/lib/api";
+import { api, errMsg, inUse, type Account, type Contribution, type Goal } from "@/lib/api";
 import { useApi } from "@/lib/hooks";
 import { fmtDate, formatMoney, minorToInput, parseAmount, todayStr } from "@/lib/format";
 import { checkForm } from "@/lib/validate";
@@ -64,7 +64,7 @@ function GoalForm({ goal, onSaved }: { goal?: Goal; onSaved: () => void }) {
       {!sinking && <Field label="Track an account (optional)" hint={accountId ? "Progress follows this account’s balance. Move money into it to make progress." : "Leave empty to add contributions by hand."}>
         <Select value={accountId} onChange={(e) => setAccountId(e.target.value)}>
           <option value="">No, I’ll add contributions myself</option>
-          {(accounts ?? []).filter((a) => (!a.archived || a.id === goal?.account_id) && a.type !== "credit_card").map((a) => <option key={a.id} value={a.id}>{a.name} ({a.currency})</option>)}
+          {(accounts ?? []).filter((a) => a.id === goal?.account_id || (inUse(a) && a.type !== "credit_card" && a.type !== "loan")).map((a) => <option key={a.id} value={a.id}>{a.name} ({a.currency})</option>)}
         </Select>
       </Field>}
       <ErrorNote message={error} />

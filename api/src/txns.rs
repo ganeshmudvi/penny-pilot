@@ -56,7 +56,7 @@ fn clean(s: &Option<String>, max: usize) -> AppResult<Option<String>> {
     }
 }
 
-fn normalize_tags(tags: &[String]) -> AppResult<Vec<String>> {
+pub(crate) fn normalize_tags(tags: &[String]) -> AppResult<Vec<String>> {
     let mut out: Vec<String> = Vec::new();
     for t in tags {
         let t = t.trim().trim_start_matches('#').to_lowercase();
@@ -123,13 +123,15 @@ async fn check_category(
     account_id: Uuid,
     kind: &str,
 ) -> AppResult<()> {
-    let kind = category_kind(conn, account_id, kind).await?;
+    let side = category_kind(conn, account_id, kind).await?;
+    // Money back in a bank account can go under the spending it undoes, instead of being income.
     let ok: bool = sqlx::query_scalar(
-        "SELECT EXISTS (SELECT 1 FROM categories WHERE id = $1 AND user_id = $2 AND kind = $3)",
+        "SELECT EXISTS (SELECT 1 FROM categories WHERE id = $1 AND user_id = $2 AND (kind = $3 OR $4))",
     )
     .bind(category_id)
     .bind(user_id)
-    .bind(kind)
+    .bind(side)
+    .bind(kind == "income" && side == "income")
     .fetch_one(&mut *conn)
     .await?;
     if ok {
@@ -264,7 +266,7 @@ async fn transfer_to(
 
 /// Gives a transfer its other half on `account`. It may already exist as a plain entry (a card bill paid is an expense
 /// on the bank statement and a credit on the card's), which is used rather than counting the same money twice.
-async fn add_half(
+pub(crate) async fn add_half(
     conn: &mut PgConnection,
     (user_id, pair): (Uuid, Uuid),
     (account, dir): (Uuid, &str),
@@ -551,7 +553,8 @@ pub static TXN_SELECT: std::sync::LazyLock<String> = std::sync::LazyLock::new(||
         t.kind, t.amount_minor, t.currency, t.occurred_on, t.payee, t.note, t.transfer_pair_id, t.transfer_dir,
         cp.account_id AS counterpart_account_id, ca.name AS counterpart_account_name, t.recurring_rule_id,
         CASE WHEN t.recurring_rule_id IS NULL THEN NULL WHEN EXISTS (SELECT 1 FROM subscriptions s WHERE s.rule_id = t.recurring_rule_id) THEN 'subscription'
-             WHEN EXISTS (SELECT 1 FROM investment_plans ip WHERE ip.rule_id = t.recurring_rule_id) THEN 'investment' ELSE 'regular' END AS recurring_type,
+             WHEN EXISTS (SELECT 1 FROM investment_plans ip WHERE ip.rule_id = t.recurring_rule_id) THEN 'investment'
+             WHEN EXISTS (SELECT 1 FROM loans ln WHERE ln.rule_id = t.recurring_rule_id) THEN 'loan' ELSE 'regular' END AS recurring_type,
         COALESCE((SELECT s.service_name FROM subscriptions s WHERE s.rule_id = t.recurring_rule_id LIMIT 1),
                  (SELECT ip.name FROM investment_plans ip WHERE ip.rule_id = t.recurring_rule_id LIMIT 1),
                  (SELECT r.payee FROM recurring_rules r WHERE r.id = t.recurring_rule_id)) AS recurring_name,
@@ -1196,6 +1199,17 @@ async fn delete_one(conn: &mut PgConnection, user_id: Uuid, id: Uuid) -> AppResu
     .fetch_optional(&mut *conn)
     .await?;
     if let Some((k, _)) = &kept {
+        // Bringing this entry back joins the two again, so the history has to say which one it was.
+        let known: bool = sqlx::query_scalar(
+            "SELECT EXISTS (SELECT 1 FROM transaction_history WHERE transaction_id = $1 AND snapshot->>'transfer_pair_id' = $2::text)",
+        )
+        .bind(k)
+        .bind(pair)
+        .fetch_one(&mut *conn)
+        .await?;
+        if !known {
+            record_history(conn, *k, "update").await?;
+        }
         restore_half(conn, *k).await?;
     }
     let ids: Vec<Uuid> = sqlx::query_scalar(
@@ -1255,10 +1269,29 @@ async fn restore_one(conn: &mut PgConnection, user_id: Uuid, id: Uuid) -> AppRes
     .fetch_all(&mut *conn)
     .await?;
     if pair.is_some() && ids.len() != 2 {
-        // Its other half stayed as an entry of its own, so there is no transfer to go back to.
-        return Err(AppError::Conflict(
-            "The other side of that transfer is a separate entry now. Open it and change its type to Transfer to join them again.".into(),
-        ));
+        // Its other half stayed as an entry of its own. It becomes the other half again if it is still the same money.
+        let other: Option<Uuid> = sqlx::query_scalar(
+            "UPDATE transactions o SET kind = 'transfer', category_id = NULL, transfer_pair_id = $3, updated_at = now(),
+                transfer_dir = CASE t.transfer_dir WHEN 'in' THEN 'out' ELSE 'in' END
+             FROM transactions t
+             WHERE t.id = $2 AND o.user_id = $1 AND o.id <> t.id AND o.deleted_at IS NULL AND o.transfer_pair_id IS NULL
+               AND o.account_id <> t.account_id AND o.amount_minor = t.amount_minor AND o.currency = t.currency
+               AND o.kind = CASE t.transfer_dir WHEN 'in' THEN 'expense' ELSE 'income' END
+               AND NOT EXISTS (SELECT 1 FROM transaction_splits s WHERE s.transaction_id = o.id)
+               AND EXISTS (SELECT 1 FROM transaction_history h WHERE h.transaction_id = o.id AND h.snapshot->>'transfer_pair_id' = $3::text)
+             RETURNING o.id",
+        )
+        .bind(user_id)
+        .bind(id)
+        .bind(pair)
+        .fetch_optional(&mut *conn)
+        .await?;
+        let other = other.ok_or_else(|| {
+            AppError::Conflict(
+                "The other side of this transfer was changed or deleted after this, so the two can't be joined again. Open the other side and change its type to Transfer, or add this entry again.".into(),
+            )
+        })?;
+        record_history(conn, other, "update").await?;
     }
     for tid in &ids {
         record_history(conn, *tid, "update").await?;
@@ -1650,7 +1683,8 @@ async fn categorize(
     let mut tx = state.db.begin().await?;
     // Whether each takes an income category. A refund on a card goes under the spending it undoes.
     let found: Vec<(Uuid, bool)> = sqlx::query_as(
-        "SELECT t.id, t.kind = 'income' AND a.type <> 'credit_card' FROM transactions t JOIN accounts a ON a.id = t.account_id
+        "SELECT t.id, t.kind = 'income' AND a.type <> 'credit_card' AND NOT EXISTS (SELECT 1 FROM categories c WHERE c.id = t.category_id AND c.kind = 'expense')
+         FROM transactions t JOIN accounts a ON a.id = t.account_id
          WHERE t.user_id = $1 AND t.id = ANY($2) AND t.deleted_at IS NULL AND t.kind <> 'transfer'
            AND NOT EXISTS (SELECT 1 FROM transaction_splits s WHERE s.transaction_id = t.id)
          ORDER BY t.id FOR UPDATE OF t",

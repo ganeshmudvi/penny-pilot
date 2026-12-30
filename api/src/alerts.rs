@@ -53,7 +53,7 @@ async fn run(pool: &PgPool, user_id: Uuid) -> Result<(), sqlx::Error> {
         ] {
             if pct >= threshold {
                 sqlx::query(
-                    "INSERT INTO notifications (user_id, kind, message, dedupe_key) VALUES ($1,'budget',$2,$3) ON CONFLICT DO NOTHING",
+                    "INSERT INTO notifications (user_id, kind, message, dedupe_key, link) VALUES ($1,'budget',$2,$3,'/budgets') ON CONFLICT DO NOTHING",
                 )
                 .bind(user_id)
                 .bind(msg)

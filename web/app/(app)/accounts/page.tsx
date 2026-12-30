@@ -1,13 +1,14 @@
 "use client";
 import Link from "next/link";
 import { useRef, useState } from "react";
-import { api, errMsg, type Account, type CurrenciesResp } from "@/lib/api";
+import { api, errMsg, inUse, type Account, type CurrenciesResp } from "@/lib/api";
 import { useApi } from "@/lib/hooks";
 import { formatMoney, minorDigits, minorToInput, parseAmount, todayStr, txnsHref } from "@/lib/format";
 import { DateField } from "@/components/date-field";
 import { checkForm } from "@/lib/validate";
+import { OverdrawnInvestments } from "@/components/overdrawn-investments";
 import { useSession } from "@/components/session";
-import { AmountInput, Button, Card, cardLinkCls, Empty, ErrorNote, Field, Input, Modal, Money, PageHeader, Progress, rowLinkCls, Select } from "@/components/ui";
+import { AmountInput, Button, Card, cardLinkCls, ConfirmModal, Empty, ErrorNote, Field, Input, Modal, Money, PageHeader, Progress, rowLinkCls, Select } from "@/components/ui";
 import { BalanceNotice } from "@/components/balance-notice";
 import { CardGridSkeleton } from "@/components/skeletons";
 
@@ -19,7 +20,9 @@ const TYPES = [
   { value: "savings", label: "Savings" },
   { value: "investment", label: "Investment (what you put in)" },
 ];
-const label = (t: string) => TYPES.find((x) => x.value === t)?.label ?? t;
+const label = (t: string) => t === "loan" ? "Loan" : TYPES.find((x) => x.value === t)?.label ?? t;
+
+const lowOf = (a: Account) => (a.low_balance_minor === null ? "" : minorToInput(a.low_balance_minor, a.currency));
 
 function CardUsage({ a }: { a: Account }) {
   const { profile, bump } = useSession();
@@ -71,7 +74,7 @@ function CardUsage({ a }: { a: Account }) {
         </div>
       </div>
       <div className="mt-2"><Progress value={Math.max(0, -balance)} max={a.credit_limit_minor} label={`${a.name} credit used`} /></div>
-      <p className="mt-1.5 text-xs text-muted">Limit {fmt(a.credit_limit_minor)}{available < 0 ? " · over limit" : ""}</p>
+      <p className="mt-1.5 text-xs text-muted">Limit {fmt(a.credit_limit_minor)}{available < 0 ? " · over limit" : ""}{a.due_day ? ` · bill due on day ${a.due_day} of the month` : ""}</p>
       {(inCredit || available > a.credit_limit_minor) && (
         <p role="status" className="mt-2 rounded-xl bg-warn/10 px-3 py-2 text-xs">
           The entries here add up to more payments than spending, so money owed before your first entry is missing. Match this card to a statement to fill it in.
@@ -101,12 +104,12 @@ export default function AccountsPage() {
   const { profile, bump, notify } = useSession();
   const { data, error, loading, optimistic } = useApi<Account[]>("/accounts");
   const currencies = useApi<CurrenciesResp>("/fx/currencies");
-  const [form, setForm] = useState<{ id?: string; name: string; type: string; currency: string; opening: string; limit: string; origType?: string; origCurrency?: string; origOpening?: string; origLimit?: string; mode: "relabel" | "convert" } | null>(null);
+  const [form, setForm] = useState<{ id?: string; name: string; type: string; currency: string; opening: string; limit: string; dueDay: string; low: string; owned?: boolean; origType?: string; origCurrency?: string; origOpening?: string; origLimit?: string; origLow?: string; mode: "relabel" | "convert" } | null>(null);
   const [formError, setFormError] = useState<string | null>(null);
   const [busy, setBusy] = useState(false);
 
-  const active = data?.filter((a) => !a.archived) ?? [];
-  const archived = data?.filter((a) => a.archived) ?? [];
+  const active = data?.filter(inUse) ?? [];
+  const archived = data?.filter((a) => !inUse(a)) ?? [];
 
   const saving = useRef(false);
   async function save(e: React.FormEvent) {
@@ -131,19 +134,29 @@ export default function AccountsPage() {
       if (limitMinor === null) return setFormError("That credit limit doesn’t look like a number. Use digits and one decimal point, for example 50,000.");
       if (limitMinor <= 0) return setFormError("A card with a zero limit can’t be used for anything. Enter the limit your bank gave you.");
     }
+    const dueDay = isCard && form.dueDay ? Number(form.dueDay) : null;
+    let low: number | null = null;
+    if (!isCard && form.low.trim() !== "") {
+      const typed = parseAmount(form.low.replace(/^-/, ""), form.currency);
+      if (typed === null) return setFormError("That low balance limit doesn’t look like a number. Use digits and one decimal point, for example 5,000, or leave it empty.");
+      low = form.low.trim().startsWith("-") ? -typed : typed;
+    }
+    // Left as it was, a limit converted with the currency would be written over with its old number.
+    const lowKept = serverAdjusts && form.low === form.origLow;
     saving.current = true;
     setBusy(true);
     try {
+      const alerts = { due_day: dueDay, ...(lowKept ? {} : { low_balance_minor: low }) };
       const type = form.id && form.type !== form.origType ? { type: form.type } : {};
       // When the currency changes, the server relabels/converts the opening balance and limit itself.
       if (form.id) await api(`/accounts/${form.id}`, { method: "PATCH", body: serverAdjusts
         ? {
-            ...type, name: form.name, currency: form.currency, currency_mode: form.mode,
+            ...type, ...alerts, name: form.name, currency: form.currency, currency_mode: form.mode,
             ...(form.opening.trim() !== "" ? { opening_balance_minor: openingMinor } : {}),
             ...(limitMinor !== null ? { credit_limit_minor: limitMinor } : {}),
           }
-        : { ...type, name: form.name, ...(currencyChanged ? { currency: form.currency, currency_mode: form.mode } : {}), opening_balance_minor: openingMinor, credit_limit_minor: limitMinor } });
-      else await api("/accounts", { method: "POST", body: { name: form.name, type: form.type, currency: form.currency, opening_balance_minor: openingMinor, credit_limit_minor: limitMinor } });
+        : { ...type, ...alerts, name: form.name, ...(currencyChanged ? { currency: form.currency, currency_mode: form.mode } : {}), opening_balance_minor: openingMinor, credit_limit_minor: limitMinor } });
+      else await api("/accounts", { method: "POST", body: { ...alerts, name: form.name, type: form.type, currency: form.currency, opening_balance_minor: openingMinor, credit_limit_minor: limitMinor } });
       setForm(null);
       setFormError(null);
       bump();
@@ -162,6 +175,7 @@ export default function AccountsPage() {
       notify(errMsg(err, `Couldn’t ${archived ? "archive" : "restore"} ${a.name}. Try again.`));
     }
   }
+  const [deleting, setDeleting] = useState<Account | null>(null);
   const [archiving, setArchiving] = useState(false);
   async function archiveFromForm(id: string) {
     setBusy(true);
@@ -178,7 +192,7 @@ export default function AccountsPage() {
     }
   }
 
-  const openNew = () => { setFormError(null); setForm({ name: "", type: "bank", currency: profile.base_currency, opening: "", limit: "", mode: "relabel" }); };
+  const openNew = () => { setFormError(null); setForm({ name: "", type: "bank", currency: profile.base_currency, opening: "", limit: "", dueDay: "", low: "", mode: "relabel" }); };
   /** A card's opening amount is typed as what is owed, any other account's as what is held, so the sign turns with the type. */
   function changeType(type: string) {
     if (!form) return;
@@ -193,6 +207,7 @@ export default function AccountsPage() {
       <PageHeader title="Accounts" action={<Button onClick={openNew}>+ Account</Button>} />
       <ErrorNote message={error} />
       <BalanceNotice />
+      <OverdrawnInvestments className="mb-4" />
       {loading && !data && <CardGridSkeleton />}
       {data && active.length === 0 && <Card><Empty title="Add your first account" hint="A bank account, credit card, or cash wallet. Balances come from your transactions." action={<Button variant="soft" onClick={openNew}>Add an account</Button>} /></Card>}
       <div className="grid grid-cols-1 gap-4 sm:grid-cols-2">
@@ -203,23 +218,24 @@ export default function AccountsPage() {
                 <h2 className="font-semibold">{a.name}</h2>
                 <p className="text-xs text-muted">{label(a.type)} · {a.currency}</p>
               </div>
-              <Button variant="ghost" onClick={() => { setFormError(null); setForm({ id: a.id, name: a.name, type: a.type, currency: a.currency, opening: minorToInput(a.type === "credit_card" ? -a.opening_balance_minor : a.opening_balance_minor, a.currency), limit: a.credit_limit_minor ? minorToInput(a.credit_limit_minor, a.currency) : "", origType: a.type, origCurrency: a.currency, origOpening: minorToInput(a.type === "credit_card" ? -a.opening_balance_minor : a.opening_balance_minor, a.currency), origLimit: a.credit_limit_minor ? minorToInput(a.credit_limit_minor, a.currency) : "", mode: "relabel" }); }}>Edit</Button>
+              {a.belongs_to === "loan" ? <Link href="/loans" className={rowLinkCls}>Edit loan</Link> : <Button variant="ghost" onClick={() => { setFormError(null); setForm({ dueDay: a.due_day ? String(a.due_day) : "", low: lowOf(a), origLow: lowOf(a), owned: !!a.belongs_to, id: a.id, name: a.name, type: a.type, currency: a.currency, opening: minorToInput(a.type === "credit_card" ? -a.opening_balance_minor : a.opening_balance_minor, a.currency), limit: a.credit_limit_minor ? minorToInput(a.credit_limit_minor, a.currency) : "", origType: a.type, origCurrency: a.currency, origOpening: minorToInput(a.type === "credit_card" ? -a.opening_balance_minor : a.opening_balance_minor, a.currency), origLimit: a.credit_limit_minor ? minorToInput(a.credit_limit_minor, a.currency) : "", mode: "relabel" }); }}>Edit</Button>}
             </div>
             {a.type === "credit_card" ? <CardUsage a={a} /> : (
               <p className={`mt-3 text-2xl font-semibold ${a.balance_minor < 0 ? "text-expense" : ""}`}><Money minor={a.balance_minor} currency={a.currency} /></p>
             )}
+            {a.low_balance_minor !== null && a.type !== "credit_card" && a.balance_minor < a.low_balance_minor && <p className="mt-1 text-xs text-warn">Below the <Money minor={a.low_balance_minor} currency={a.currency} /> you chose</p>}
             <Link href={txnsHref({ account_id: a.id })} aria-label={`Transactions of ${a.name}`} className={`mt-1 ${cardLinkCls}`}>See transactions</Link>
           </Card>
         ))}
       </div>
       {archived.length > 0 && (
         <Card className="mt-4">
-          <h2 className="mb-2 text-sm font-semibold text-muted">Archived</h2>
+          <h2 className="mb-2 text-sm font-semibold text-muted">Archived and finished</h2>
           <ul className="divide-y divide-border">
             {archived.map((a) => (
               <li key={a.id} className="flex items-center justify-between py-2 text-sm">
-                <span className="text-muted">{a.name}</span>
-                <span className="flex"><Link href={txnsHref({ account_id: a.id })} aria-label={`Transactions of ${a.name}`} className={rowLinkCls}>Transactions</Link><Button variant="ghost" onClick={() => setArchived(a, false)}>Restore</Button></span>
+                <span className="min-w-0 text-muted [overflow-wrap:anywhere]">{a.name}{a.finished && !a.archived && <span className="block text-xs">{a.belongs_to === "loan" ? "Loan paid off" : "Plan closed, money is back"}</span>}</span>
+                <span className="flex"><Link href={txnsHref({ account_id: a.id })} aria-label={`Transactions of ${a.name}`} className={rowLinkCls}>Transactions</Link>{a.archived && <Button variant="ghost" onClick={() => setArchived(a, false)}>Restore</Button>}</span>
               </li>
             ))}
           </ul>
@@ -265,7 +281,17 @@ export default function AccountsPage() {
                 <Field label="Owed before your first entry" hint="Optional. What you owed on this card before the earliest transaction you recorded. To match what the card owes today, use Match to my statement instead."><AmountInput currency={form.currency} allowNegative value={form.opening} onChange={(e) => setForm({ ...form, opening: e.target.value })} placeholder={auto ? "Converted automatically" : minorDigits(form.currency) === 0 ? "0" : "0.00"} /></Field>
               </>
             ) : (
-              <Field label="Opening balance" hint="Start with - if the account is overdrawn."><AmountInput currency={form.currency} allowNegative value={form.opening} onChange={(e) => setForm({ ...form, opening: e.target.value })} placeholder={auto ? "Converted automatically" : minorDigits(form.currency) === 0 ? "0" : "0.00"} /></Field>
+              <Field label="Opening balance" hint={form.id ? "What it held before the first entry recorded here, not what it holds today. Start with - if it was overdrawn." : "Start with - if the account is overdrawn."}><AmountInput currency={form.currency} allowNegative value={form.opening} onChange={(e) => setForm({ ...form, opening: e.target.value })} placeholder={auto ? "Converted automatically" : minorDigits(form.currency) === 0 ? "0" : "0.00"} /></Field>
+            )}
+            {form.type === "credit_card" ? (
+              <Field label="Bill due day (optional)" hint="We remind you 3 days before, unless the bill is already paid.">
+                <Select value={form.dueDay} onChange={(e) => setForm({ ...form, dueDay: e.target.value })}>
+                  <option value="">No reminder</option>
+                  {Array.from({ length: 31 }, (_, i) => <option key={i} value={i + 1}>Day {i + 1} of the month</option>)}
+                </Select>
+              </Field>
+            ) : form.type !== "investment" && (
+              <Field label="Tell me when the balance is below (optional)" hint="A message appears under the bell, once a week at most."><AmountInput currency={form.currency} allowNegative value={form.low} onChange={(e) => setForm({ ...form, low: e.target.value })} placeholder={minorDigits(form.currency) === 0 ? "0" : "0.00"} /></Field>
             )}
             <ErrorNote message={formError} />
             <Button type="submit" disabled={busy} className="w-full">{busy ? "Saving…" : "Save account"}</Button>
@@ -283,9 +309,19 @@ export default function AccountsPage() {
                 </div>
               </div>
             ) : <Button type="button" variant="danger" disabled={busy} className="w-full" onClick={() => setArchiving(true)}>Archive account</Button>)}
+            {form.id && !form.owned && !archiving && <Button type="button" variant="ghost" disabled={busy} className="w-full" onClick={() => { const a = data?.find((x) => x.id === form.id); if (a) { setForm(null); setDeleting(a); } }}>Added by mistake? Delete it</Button>}
           </form>
         )}
       </Modal>
+      <ConfirmModal
+        open={deleting !== null}
+        onClose={() => setDeleting(null)}
+        title="Delete this account?"
+        message={<>{deleting?.name} will be gone for good. This is for an account that you added by mistake, so it works only while the account has no transactions. To keep the history of an account that you no longer use, archive it instead.</>}
+        confirmLabel="Delete account"
+        danger
+        onConfirm={async () => { if (deleting) { await api(`/accounts/${deleting.id}`, { method: "DELETE" }); bump(); } }}
+      />
     </>
   );
 }

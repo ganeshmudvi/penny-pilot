@@ -192,7 +192,7 @@ async fn get_summary(
     Ok(Json(build(&state, user.id, first).await?))
 }
 
-fn money(minor: i64, cur: &str, digits: u32) -> String {
+pub(crate) fn money(minor: i64, cur: &str, digits: u32) -> String {
     let div = 10i64.pow(digits);
     let (whole, frac) = (
         minor.unsigned_abs() as i128 / div as i128,

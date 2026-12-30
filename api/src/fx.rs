@@ -446,9 +446,18 @@ async fn apply(
             .bind(user.id)
             .execute(&mut *tx)
             .await?;
+        sqlx::query(&format!(
+            "UPDATE loans l SET borrowed_minor = {acct_fn}(l.borrowed_minor, a.currency, $2) FROM accounts a
+             WHERE a.id = l.account_id AND l.user_id = $1 AND a.currency <> $2"
+        ))
+        .bind(user.id)
+        .bind(&to)
+        .execute(&mut *tx)
+        .await?;
         accounts_changed = sqlx::query(&format!(
             "UPDATE accounts SET opening_balance_minor = {acct_fn}(opening_balance_minor, currency, $2),
-                credit_limit_minor = {acct_fn}(credit_limit_minor, currency, $2), currency = $2
+                credit_limit_minor = {acct_fn}(credit_limit_minor, currency, $2),
+                low_balance_minor = {acct_fn}(low_balance_minor, currency, $2), currency = $2
              WHERE user_id = $1 AND currency <> $2"
         ))
         .bind(user.id)

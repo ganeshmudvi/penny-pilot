@@ -18,6 +18,7 @@ use crate::{
     corrections::{change_rule, undo_rule, RuleChange},
     error::{AppError, AppResult},
     recurring::{adopt_past_transfers, double_opt, insert_rule, run_due, NewRule},
+    txns::{add_half, create_txn, NewTxn},
     AppState,
 };
 
@@ -34,6 +35,10 @@ struct PlanOut {
     currency: String,
     /// What has been put in so far (the plan account's balance).
     invested_minor: i64,
+    /// All that was ever put in, whether or not it has come back.
+    put_in_minor: i64,
+    /// What it earned, or lost (below zero), as recorded when the money came back.
+    earned_minor: i64,
     /// What had been put in before the first instalment here (the account's opening balance).
     already_invested_minor: i64,
     /// One instalment (the recurring transfer's amount), if the plan repeats.
@@ -41,6 +46,7 @@ struct PlanOut {
     frequency: Option<String>,
     interval_n: Option<i32>,
     next_instalment_on: Option<NaiveDate>,
+    from_account_id: Option<Uuid>,
     from_account_name: Option<String>,
     maturity_on: Option<NaiveDate>,
     /// active | ended (no more instalments are due) | closed (stopped by the user)
@@ -54,20 +60,31 @@ struct PlanOut {
 #[derive(Serialize)]
 struct PlansResp {
     items: Vec<PlanOut>,
-    /// Totals in the user's base currency, active and ended plans.
+    /// Totals in the user's base currency: active and ended plans, and investment accounts without a plan.
     invested_total_minor: i64,
     monthly_total_minor: i64,
 }
+
+/// A deposit (plan `p`, account `a`) that was made and has all come back, whether or not the user said that it is closed.
+pub(crate) const CAME_BACK: &str = "p.kind = 'fd' AND EXISTS (SELECT 1 FROM transactions t WHERE t.account_id = a.id AND t.deleted_at IS NULL AND t.transfer_dir = 'in')
+    AND EXISTS (SELECT 1 FROM transactions t WHERE t.account_id = a.id AND t.deleted_at IS NULL AND t.transfer_dir = 'out')
+    AND NOT EXISTS (SELECT 1 FROM recurring_rules fr WHERE fr.id = p.rule_id AND fr.status = 'active')
+    AND a.opening_balance_minor + COALESCE((SELECT sum(CASE WHEN t.uncounted THEN 0 WHEN t.kind = 'income' OR t.transfer_dir = 'in' THEN t.amount_minor ELSE -t.amount_minor END)
+        FROM transactions t WHERE t.account_id = a.id AND t.deleted_at IS NULL), 0) <= 0";
 
 fn select() -> String {
     format!("SELECT p.id, p.kind, p.name, p.notes, p.account_id, p.rule_id, a.currency,
         (a.opening_balance_minor + COALESCE((SELECT SUM({SIGNED_AMOUNT})
             FROM transactions t WHERE t.account_id = a.id AND t.deleted_at IS NULL), 0))::bigint AS invested_minor,
+        (a.opening_balance_minor + COALESCE((SELECT sum(t.amount_minor) FROM transactions t
+            WHERE t.account_id = a.id AND t.deleted_at IS NULL AND t.transfer_dir = 'in'), 0))::bigint AS put_in_minor,
+        COALESCE((SELECT sum(CASE t.kind WHEN 'income' THEN t.amount_minor ELSE -t.amount_minor END) FROM transactions t
+            WHERE t.account_id = a.id AND t.deleted_at IS NULL AND t.kind <> 'transfer'), 0)::bigint AS earned_minor,
         a.opening_balance_minor AS already_invested_minor,
         r.amount_minor AS instalment_minor, r.frequency, r.interval_n,
         CASE WHEN r.status = 'active' THEN r.next_run_on END AS next_instalment_on,
-        fa.name AS from_account_name, p.maturity_on,
-        CASE WHEN p.closed_at IS NOT NULL THEN 'closed' WHEN r.id IS NULL OR r.status = 'ended' THEN 'ended' ELSE 'active' END AS status,
+        r.account_id AS from_account_id, fa.name AS from_account_name, p.maturity_on,
+        CASE WHEN p.closed_at IS NOT NULL OR ({CAME_BACK}) THEN 'closed' WHEN r.id IS NULL OR r.status = 'ended' THEN 'ended' ELSE 'active' END AS status,
         CASE WHEN p.closed_at IS NOT NULL OR r.id IS NULL OR r.status <> 'active' OR p.kind = 'fd' THEN 0
              ELSE ROUND(r.amount_minor::float8 * CASE r.frequency
                 WHEN 'daily' THEN 30.4375 / r.interval_n WHEN 'weekly' THEN 4.348125 / r.interval_n
@@ -96,7 +113,7 @@ async fn list(State(state): State<AppState>, user: AuthUser) -> AppResult<Json<P
         }
     }
     let (invested_total_minor, monthly_total_minor): (i64, i64) = sqlx::query_as(&format!(
-        "SELECT COALESCE(SUM(convert_minor(x.invested, x.currency, u.base_currency)), 0)::bigint,
+        "SELECT COALESCE(SUM(convert_minor(GREATEST(x.invested, 0), x.currency, u.base_currency)), 0)::bigint,
                 COALESCE(SUM(convert_minor(x.monthly, x.currency, u.base_currency)), 0)::bigint
          FROM (SELECT a.currency,
                   (a.opening_balance_minor + COALESCE((SELECT SUM({SIGNED_AMOUNT})
@@ -105,8 +122,8 @@ async fn list(State(state): State<AppState>, user: AuthUser) -> AppResult<Json<P
                        ELSE ROUND(r.amount_minor::float8 * CASE r.frequency
                           WHEN 'daily' THEN 30.4375 / r.interval_n WHEN 'weekly' THEN 4.348125 / r.interval_n
                           WHEN 'monthly' THEN 1.0 / r.interval_n ELSE 1.0 / (12.0 * r.interval_n) END)::bigint END AS monthly
-               FROM investment_plans p JOIN accounts a ON a.id = p.account_id LEFT JOIN recurring_rules r ON r.id = p.rule_id
-               WHERE p.user_id = $1) x
+               FROM accounts a LEFT JOIN investment_plans p ON p.account_id = a.id LEFT JOIN recurring_rules r ON r.id = p.rule_id
+               WHERE a.user_id = $1 AND a.type = 'investment' AND (p.id IS NOT NULL OR NOT a.archived)) x
          CROSS JOIN users u WHERE u.id = $1",
     ))
     .bind(user.id)
@@ -117,6 +134,93 @@ async fn list(State(state): State<AppState>, user: AuthUser) -> AppResult<Json<P
         invested_total_minor,
         monthly_total_minor,
     }))
+}
+
+/// A fixed deposit seen in the transactions, still recorded as spending.
+#[derive(Serialize, FromRow)]
+struct FoundDeposit {
+    transaction_id: Uuid,
+    payee: String,
+    account_id: Uuid,
+    account_name: String,
+    currency: String,
+    amount_minor: i64,
+    opened_on: NaiveDate,
+    /// The credit that looks like this deposit coming back.
+    back_minor: Option<i64>,
+    back_on: Option<NaiveDate>,
+    back_account_id: Option<Uuid>,
+}
+
+/// Bank text that names a fixed deposit.
+const DEPOSIT_TEXT: &str = r"\m(fd|fdr|tdr|stdr|fixed deposit|term deposit)\M";
+
+#[derive(FromRow)]
+struct DepositEntry {
+    id: Uuid,
+    kind: String,
+    payee: String,
+    account_id: Uuid,
+    account_name: String,
+    currency: String,
+    amount_minor: i64,
+    occurred_on: NaiveDate,
+    dismissed: bool,
+}
+
+/// Money put in a fixed deposit is not spent, and money that comes back is not income. This finds the ones an import
+/// recorded that way, so that the user can make them into a plan.
+async fn found(
+    State(state): State<AppState>,
+    user: AuthUser,
+) -> AppResult<Json<Vec<FoundDeposit>>> {
+    let rows: Vec<DepositEntry> = sqlx::query_as(
+        "SELECT t.id, t.kind, COALESCE(NULLIF(btrim(t.payee), ''), t.note, '') AS payee, t.account_id, a.name AS account_name, t.currency,
+                t.amount_minor, t.occurred_on,
+                EXISTS (SELECT 1 FROM dismissed_suggestions d WHERE d.user_id = t.user_id AND d.payee_key = 'fd:' || t.id) AS dismissed
+         FROM transactions t JOIN accounts a ON a.id = t.account_id
+         WHERE t.user_id = $1 AND t.kind IN ('expense', 'income') AND t.deleted_at IS NULL AND t.recurring_rule_id IS NULL
+           AND NOT a.archived AND a.type NOT IN ('investment', 'loan', 'credit_card')
+           AND concat_ws(' ', t.payee, t.note) ~* $2
+         ORDER BY t.occurred_on, t.created_at",
+    )
+    .bind(user.id)
+    .bind(DEPOSIT_TEXT)
+    .fetch_all(&state.db)
+    .await?;
+    Ok(Json(pair_deposits(rows)))
+}
+
+/// Gives each deposit the first later credit of about its amount or more. Interest that is paid out is far smaller.
+fn pair_deposits(rows: Vec<DepositEntry>) -> Vec<FoundDeposit> {
+    let (mut back, put): (Vec<_>, Vec<_>) = rows.into_iter().partition(|r| r.kind == "income");
+    let mut out = vec![];
+    for p in put {
+        let at = back.iter().position(|b| {
+            b.currency == p.currency
+                && b.occurred_on > p.occurred_on
+                && b.amount_minor >= p.amount_minor / 100 * 95
+                && b.amount_minor <= p.amount_minor.saturating_mul(2)
+        });
+        let b = at.map(|i| back.remove(i));
+        if p.dismissed {
+            continue;
+        }
+        out.push(FoundDeposit {
+            transaction_id: p.id,
+            payee: p.payee,
+            account_id: p.account_id,
+            account_name: p.account_name,
+            currency: p.currency,
+            amount_minor: p.amount_minor,
+            opened_on: p.occurred_on,
+            back_minor: b.as_ref().map(|b| b.amount_minor),
+            back_on: b.as_ref().map(|b| b.occurred_on),
+            back_account_id: b.map(|b| b.account_id),
+        });
+    }
+    out.reverse();
+    out
 }
 
 #[derive(Deserialize)]
@@ -135,6 +239,8 @@ struct NewPlan {
     notes: Option<String>,
     /// Already put in before the first instalment tracked here.
     already_invested_minor: Option<i64>,
+    /// An investment account that is there already, for a plan whose payments were recorded as transfers to it.
+    account_id: Option<Uuid>,
     /// Every this many months, weeks or years (1 if left out).
     interval_n: Option<i32>,
     /// Made from a suggestion: `start_on` is the next instalment, and the payments already recorded for this amount on
@@ -215,7 +321,7 @@ async fn create(
         ));
     }
     let from: Option<String> = sqlx::query_scalar(
-        "SELECT currency FROM accounts WHERE id = $1 AND user_id = $2 AND NOT archived AND type <> 'investment'",
+        "SELECT currency FROM accounts WHERE id = $1 AND user_id = $2 AND NOT archived AND type NOT IN ('investment', 'loan')",
     )
     .bind(req.from_account_id)
     .bind(user.id)
@@ -225,15 +331,57 @@ async fn create(
         AppError::BadRequest("pick the bank or cash account the money comes from".into())
     })?;
 
-    let account_id: Uuid = sqlx::query_scalar(
-        "INSERT INTO accounts (user_id, name, type, currency, opening_balance_minor) VALUES ($1,$2,'investment',$3,$4) RETURNING id",
-    )
-    .bind(user.id)
-    .bind(&name)
-    .bind(&currency)
-    .bind(already)
-    .fetch_one(&state.db)
-    .await?;
+    let own_account = req.account_id.is_none();
+    let account_id: Uuid = if let Some(id) = req.account_id {
+        if already > 0 {
+            return Err(AppError::BadRequest(
+                "this account already has its own opening balance. Leave “already invested” empty"
+                    .into(),
+            ));
+        }
+        let same: Option<String> = sqlx::query_scalar(
+            "SELECT currency FROM accounts a WHERE id = $1 AND user_id = $2 AND NOT archived AND type = 'investment'
+               AND NOT EXISTS (SELECT 1 FROM investment_plans p WHERE p.account_id = a.id)",
+        )
+        .bind(id)
+        .bind(user.id)
+        .fetch_optional(&state.db)
+        .await?;
+        if same.as_deref() != Some(currency.as_str()) {
+            return Err(AppError::BadRequest(format!(
+                "pick an investment account in {currency} that has no plan yet"
+            )));
+        }
+        // Another date would record the same deposit a second time.
+        if req.kind == "fd" {
+            let made: Option<NaiveDate> = sqlx::query_scalar(
+                "SELECT occurred_on FROM transactions WHERE account_id = $1 AND transfer_dir = 'in' AND amount_minor = $2 AND deleted_at IS NULL
+                 ORDER BY abs(occurred_on - $3) LIMIT 1",
+            )
+            .bind(id)
+            .bind(req.amount_minor)
+            .bind(req.start_on)
+            .fetch_optional(&state.db)
+            .await?;
+            if let Some(d) = made.filter(|d| (*d - req.start_on).num_days().abs() > 3) {
+                return Err(AppError::BadRequest(format!(
+                    "This account already has a deposit of this amount, made on {}. Use that date, or leave the account empty for a new deposit.",
+                    d.format("%-d %b %Y")
+                )));
+            }
+        }
+        id
+    } else {
+        sqlx::query_scalar(
+            "INSERT INTO accounts (user_id, name, type, currency, opening_balance_minor) VALUES ($1,$2,'investment',$3,$4) RETURNING id",
+        )
+        .bind(user.id)
+        .bind(&name)
+        .bind(&currency)
+        .bind(already)
+        .fetch_one(&state.db)
+        .await?
+    };
 
     let one_time = req.kind == "fd";
     let rule = NewRule {
@@ -264,20 +412,23 @@ async fn create(
         subscription: None,
         from_transaction: None,
         ended_on: None,
+        remind_days: None,
     };
     let rule_id = match insert_rule(&state, user.id, rule).await {
         Ok(id) => id,
         Err(e) => {
-            // Leave nothing behind: the account existed only for this plan.
-            let _ = sqlx::query("DELETE FROM accounts WHERE id = $1")
-                .bind(account_id)
-                .execute(&state.db)
-                .await;
+            // Leave nothing behind: a new account existed only for this plan.
+            if own_account {
+                let _ = sqlx::query("DELETE FROM accounts WHERE id = $1")
+                    .bind(account_id)
+                    .execute(&state.db)
+                    .await;
+            }
             return Err(e);
         }
     };
     let plan_id: Uuid = sqlx::query_scalar(
-        "INSERT INTO investment_plans (user_id, account_id, rule_id, kind, name, notes, maturity_on) VALUES ($1,$2,$3,$4,$5,$6,$7) RETURNING id",
+        "INSERT INTO investment_plans (user_id, account_id, rule_id, kind, name, notes, maturity_on, own_account) VALUES ($1,$2,$3,$4,$5,$6,$7,$8) RETURNING id",
     )
     .bind(user.id)
     .bind(account_id)
@@ -286,6 +437,7 @@ async fn create(
     .bind(&name)
     .bind(notes)
     .bind(req.maturity_on)
+    .bind(own_account)
     .fetch_one(&state.db)
     .await?;
     if req.from_past_payments {
@@ -295,10 +447,12 @@ async fn create(
                 .bind(rule_id)
                 .execute(&state.db)
                 .await;
-            let _ = sqlx::query("DELETE FROM accounts WHERE id = $1")
-                .bind(account_id)
-                .execute(&state.db)
-                .await;
+            let q = if own_account {
+                "DELETE FROM accounts WHERE id = $1"
+            } else {
+                "DELETE FROM investment_plans WHERE account_id = $1"
+            };
+            let _ = sqlx::query(q).bind(account_id).execute(&state.db).await;
             return Err(e);
         }
     }
@@ -501,7 +655,7 @@ async fn check_source(
 ) -> AppResult<()> {
     let found: Option<(String, String)> = sqlx::query_as(
         "SELECT a.currency, p.currency FROM accounts a, accounts p
-         WHERE a.id = $1 AND a.user_id = $2 AND a.type <> 'investment' AND p.id = $3",
+         WHERE a.id = $1 AND a.user_id = $2 AND a.type NOT IN ('investment', 'loan') AND p.id = $3",
     )
     .bind(from)
     .bind(uid)
@@ -529,8 +683,9 @@ async fn resume(
 ) -> AppResult<Json<PlanOut>> {
     let (today, _) = crate::insights::today_for(&state, user.id).await?;
     let mut tx = state.db.begin().await?;
+    // A deposit has nothing more to pay in, so only the plan opens again.
     let rule_id: Option<Uuid> =
-        sqlx::query_scalar("SELECT rule_id FROM investment_plans WHERE id = $1 AND user_id = $2")
+        sqlx::query_scalar("SELECT CASE WHEN kind <> 'fd' THEN rule_id END FROM investment_plans WHERE id = $1 AND user_id = $2")
             .bind(id)
             .bind(user.id)
             .fetch_optional(&mut *tx)
@@ -560,8 +715,8 @@ async fn remove(
     Path(id): Path<Uuid>,
 ) -> AppResult<Json<serde_json::Value>> {
     let mut tx = state.db.begin().await?;
-    let (account_id, rule_id): (Uuid, Option<Uuid>) = sqlx::query_as(
-        "SELECT account_id, rule_id FROM investment_plans WHERE id = $1 AND user_id = $2 FOR UPDATE",
+    let (account_id, rule_id, own): (Uuid, Option<Uuid>, bool) = sqlx::query_as(
+        "SELECT account_id, rule_id, own_account FROM investment_plans WHERE id = $1 AND user_id = $2 FOR UPDATE",
     )
     .bind(id)
     .bind(user.id)
@@ -569,6 +724,18 @@ async fn remove(
     .await?
     .ok_or(AppError::NotFound)?;
     if let Some(rule_id) = rule_id {
+        if !own {
+            // Transfers to an account that stays are still transfers. Only what the schedule added goes.
+            sqlx::query(
+                "WITH kept AS (UPDATE recurring_occurrences o SET transaction_id = NULL FROM transactions t
+                     WHERE o.rule_id = $1 AND t.id = o.transaction_id AND t.idempotency_key IS DISTINCT FROM 'rec:' || o.rule_id || ':' || o.due_on
+                     RETURNING t.transfer_pair_id)
+                 UPDATE transactions SET recurring_rule_id = NULL WHERE transfer_pair_id IN (SELECT transfer_pair_id FROM kept)",
+            )
+            .bind(rule_id)
+            .execute(&mut *tx)
+            .await?;
+        }
         undo_rule(&mut tx, user.id, rule_id).await?;
     }
     let (entries, used): (i64, bool) = sqlx::query_as(
@@ -579,17 +746,15 @@ async fn remove(
     .bind(account_id)
     .fetch_one(&mut *tx)
     .await?;
-    if entries > 0 {
-        return Err(AppError::Conflict(format!(
-            "This plan also has {entries} {} you added yourself. Delete {} or move {} to another account first, then delete the plan.",
-            if entries == 1 { "entry" } else { "entries" },
-            if entries == 1 { "it" } else { "them" },
-            if entries == 1 { "it" } else { "them" },
-        )));
-    }
-    if used {
-        return Err(AppError::Conflict(
-            "This plan's account is used by a recurring item or a statement you imported. Remove that first, then delete the plan.".into(),
+    if !own || entries > 0 || used {
+        // The account holds more than the plan put there, so it stays, with what is in it.
+        sqlx::query("DELETE FROM investment_plans WHERE id = $1")
+            .bind(id)
+            .execute(&mut *tx)
+            .await?;
+        tx.commit().await?;
+        return Ok(Json(
+            serde_json::json!({ "ok": true, "account_kept": true }),
         ));
     }
     // Only halves of transfers that are gone are left in it.
@@ -603,6 +768,123 @@ async fn remove(
         .await?;
     tx.commit().await?;
     Ok(Json(serde_json::json!({ "ok": true })))
+}
+
+#[derive(Deserialize)]
+struct Withdraw {
+    to_account_id: Uuid,
+    /// What reached the account, with any interest or growth.
+    amount_minor: i64,
+    on: Option<NaiveDate>,
+    /// Nothing is left in it: the difference from what was put in is what it earned or lost.
+    #[serde(default)]
+    close: bool,
+}
+
+/// Records money coming back from a plan. It is one entry on the bank's side, as on its statement, and joins the one
+/// that is already there. What the plan earned is income on the plan's own account, and a loss is an expense there.
+async fn withdraw(
+    State(state): State<AppState>,
+    user: AuthUser,
+    Path(id): Path<Uuid>,
+    Json(req): Json<Withdraw>,
+) -> AppResult<Json<PlanOut>> {
+    if !(1..=100_000_000_000_000).contains(&req.amount_minor) {
+        return Err(AppError::BadRequest(
+            "enter the amount that reached your bank".into(),
+        ));
+    }
+    let (today, _) = crate::insights::today_for(&state, user.id).await?;
+    let on = req.on.unwrap_or(today);
+    if on > today {
+        return Err(AppError::BadRequest(
+            "the money can't have arrived in the future. Record it once it is in your bank".into(),
+        ));
+    }
+    let mut tx = state.db.begin().await?;
+    let account: Option<Uuid> = sqlx::query_scalar(
+        "SELECT account_id FROM investment_plans WHERE id = $1 AND user_id = $2 FOR UPDATE",
+    )
+    .bind(id)
+    .bind(user.id)
+    .fetch_optional(&mut *tx)
+    .await?;
+    let account = account.ok_or(AppError::NotFound)?;
+    // Read with the plan locked, so that the same click twice doesn't take the same money out twice.
+    let plan = load(&state, user.id, id).await?;
+    if plan.invested_minor <= 0 {
+        return Err(AppError::Conflict(
+            "All the money of this plan is already back. Nothing is left to record.".into(),
+        ));
+    }
+    check_source(&mut tx, user.id, req.to_account_id, account).await?;
+    let earned = req.amount_minor - plan.invested_minor;
+    let entry = |kind: &str, amount: i64, category: Option<Uuid>, payee: String| NewTxn {
+        kind: kind.into(),
+        amount_minor: amount,
+        account_id: account,
+        to_account_id: None,
+        category_id: category,
+        occurred_on: on,
+        payee: Some(payee.chars().take(200).collect()),
+        note: None,
+        tags: vec![],
+        splits: vec![],
+        recurring_rule_id: None,
+        idempotency_key: None,
+    };
+    let moved = entry("transfer", req.amount_minor, None, plan.name.clone());
+    let pair = Uuid::new_v4();
+    for (acct, dir) in [(account, "out"), (req.to_account_id, "in")] {
+        add_half(
+            &mut tx,
+            (user.id, pair),
+            (acct, dir),
+            &moved,
+            &plan.currency,
+        )
+        .await?;
+    }
+    if earned > 0 {
+        let wanted = if ["fd", "rd"].contains(&plan.kind.as_str()) {
+            "interest"
+        } else {
+            "capital gains"
+        };
+        let category: Option<Uuid> = sqlx::query_scalar(
+            "SELECT id FROM categories WHERE user_id = $1 AND kind = 'income' AND lower(name) = $2 LIMIT 1",
+        )
+        .bind(user.id)
+        .bind(wanted)
+        .fetch_optional(&mut *tx)
+        .await?;
+        let e = entry(
+            "income",
+            earned,
+            category,
+            format!("{} earnings", plan.name),
+        );
+        create_txn(&mut tx, user.id, &e).await?;
+    } else if earned < 0 && req.close {
+        let e = entry("expense", -earned, None, format!("{} loss", plan.name));
+        create_txn(&mut tx, user.id, &e).await?;
+    }
+    if req.close {
+        sqlx::query(
+            "UPDATE investment_plans SET closed_at = COALESCE(closed_at, now()) WHERE id = $1",
+        )
+        .bind(id)
+        .execute(&mut *tx)
+        .await?;
+        if let Some(rule) = plan.rule_id {
+            sqlx::query("UPDATE recurring_rules SET status = 'ended' WHERE id = $1")
+                .bind(rule)
+                .execute(&mut *tx)
+                .await?;
+        }
+    }
+    tx.commit().await?;
+    Ok(Json(load(&state, user.id, id).await?))
 }
 
 /// Stops the plan: no more instalments are created. What was put in so far stays in the account and in history.
@@ -636,4 +918,6 @@ pub fn routes() -> Router<AppState> {
         .route("/investments/{id}", patch(update).delete(remove))
         .route("/investments/{id}/resume", post(resume))
         .route("/investments/{id}/stop", post(stop))
+        .route("/investments/found", get(found))
+        .route("/investments/{id}/withdraw", post(withdraw))
 }

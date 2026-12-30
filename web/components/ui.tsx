@@ -299,10 +299,11 @@ export function ErrorNote({ message }: { message: string | null }) {
   );
 }
 
-export function Progress({ value, max, label }: { value: number; max: number; label: string }) {
+/** `gain` is for progress that is good, so it never turns into a warning. */
+export function Progress({ value, max, label, gain }: { value: number; max: number; label: string; gain?: boolean }) {
   const pct = max > 0 ? Math.max(0, Math.min(100, Math.round((value / max) * 100))) : 0;
-  const over = value > max;
-  const near = !over && value / max >= 0.8;
+  const over = !gain && value > max;
+  const near = !gain && !over && value / max >= 0.8;
   return (
     <div
       role="progressbar"

@@ -1,6 +1,7 @@
 "use client";
 import Link from "next/link";
 import { useState } from "react";
+import { categoryOptions } from "@/components/txn-form";
 import { api, errMsg, type Budget, type Category } from "@/lib/api";
 import { useApi } from "@/lib/hooks";
 import { fmtDate, minorToInput, parseAmount, todayStr, txnsHref } from "@/lib/format";
@@ -21,7 +22,8 @@ export default function BudgetsPage() {
   const unit = (p: Budget["period"]) => (p === "weekly" ? "week" : p === "monthly" ? "month" : p === "quarterly" ? "quarter" : "year");
 
   const used = new Set((budgets.data ?? []).map((b) => b.category_id ?? ""));
-  const choices = (categories.data ?? []).filter((c) => c.kind === "expense" && !c.parent_id);
+  const tree = categoryOptions(categories.data ?? [], "expense");
+  const choices = tree.flatMap(({ parent, children }) => [parent, ...children]);
 
   const openNew = () => { setError(null); setEditing({ category_id: used.has("") ? (choices.find((c) => !used.has(c.id))?.id ?? "") : "", amount: "", period: "monthly", rollover: false }); };
 
@@ -72,7 +74,7 @@ export default function BudgetsPage() {
       <ErrorNote message={budgets.error} />
       {budgets.loading && !budgets.data && <CardGridSkeleton tall />}
       {budgets.data && budgets.data.length === 0 && (
-        <Card><Empty title="No budgets yet" hint="Create an overall monthly budget, or one for a category like Food." action={<Button variant="soft" onClick={openNew}>Set a budget</Button>} /></Card>
+        <Card><Empty title="No budgets yet" hint="Create an overall monthly budget, or one for a category like Food or Dining out." action={<Button variant="soft" onClick={openNew}>Set a budget</Button>} /></Card>
       )}
       <div className="grid grid-cols-1 gap-4 sm:grid-cols-2">
         {budgets.data?.map((b) => {
@@ -113,7 +115,12 @@ export default function BudgetsPage() {
             <Field label="Applies to">
               <Select value={editing.category_id} onChange={(e) => setEditing({ ...editing, category_id: e.target.value })}>
                 {(!used.has("") || (budgets.data ?? []).some((b) => b.id === editing.id && !b.category_id)) && <option value="">Overall (all expenses)</option>}
-                {choices.filter((c) => !used.has(c.id) || c.id === (budgets.data ?? []).find((b) => b.id === editing.id)?.category_id).map((c) => <option key={c.id} value={c.id}>{c.name}</option>)}
+                {tree.map(({ parent, children }) => {
+                  const free = (id: string) => !used.has(id) || id === (budgets.data ?? []).find((b) => b.id === editing.id)?.category_id;
+                  const inside = children.filter((c) => free(c.id));
+                  const whole = free(parent.id) && <option key={parent.id} value={parent.id}>{parent.name}{children.length > 0 && " (all of it)"}</option>;
+                  return inside.length === 0 ? whole : <optgroup key={parent.id} label={parent.name}>{whole}{inside.map((c) => <option key={c.id} value={c.id}>{c.name}</option>)}</optgroup>;
+                })}
               </Select>
             </Field>
             <Field label="Repeats">

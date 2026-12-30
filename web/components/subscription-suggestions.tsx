@@ -32,10 +32,10 @@ function SuggestionList({ items, title, intro, actions }: { items: Suggestion[];
         <div className="min-w-0 flex-1">
           <p className="truncate font-medium">{s.payee}</p>
           <p className="text-xs text-muted">
-            {s.lapsed ? "was " : ""}{cadence(s)} · {s.occurrences === 1 ? "seen once" : `seen ${s.occurrences} times`} · from {s.account_name} · {s.lapsed ? `last paid ${fmtDate(s.last_on, { month: "short", day: "numeric", year: "numeric" })}` : `next around ${fmtDate(s.next_on)}`}
+            {s.lapsed ? "was " : ""}{cadence(s)} · {s.occurrences === 1 ? "seen once" : `seen ${s.occurrences} times`} · {s.kind === "income" ? "into" : "from"} {s.account_name} · {s.lapsed ? `last paid ${fmtDate(s.last_on, { month: "short", day: "numeric", year: "numeric" })}` : `next around ${fmtDate(s.next_on)}`}
           </p>
         </div>
-        <Money minor={s.amount_minor} currency={s.currency} sign="expense" className="font-semibold" />
+        <Money minor={s.amount_minor} currency={s.currency} sign={s.kind} className="font-semibold" />
       </div>
       <div className="flex gap-2">{actions(s)}</div>
     </li>
@@ -72,9 +72,10 @@ function SuggestionList({ items, title, intro, actions }: { items: Suggestion[];
 }
 
 /** Charges that repeat on a steady rhythm (the same amount on the same day), offered as what they might be. */
-export function SubscriptionSuggestions({ source, title = "Is this a subscription or an investment?", usual = "subscription", className = "mb-4" }: { source: SuggestionSource; title?: string; usual?: SaveAs; className?: string }) {
+export function SubscriptionSuggestions({ source, title = "Is this a subscription or an investment?", usual = "subscription", payments = false, className = "mb-4" }: { source: SuggestionSource; title?: string; usual?: SaveAs; /** Leave out income. */ payments?: boolean; className?: string }) {
   const { bump, notify } = useSession();
-  const { data, optimistic } = source;
+  const { optimistic } = source;
+  const data = source.data?.filter((s) => !payments || s.kind === "expense");
   const [picked, setPicked] = useState<Suggestion | null>(null);
   if (!data || (data.length === 0 && !picked)) return null;
 
@@ -91,7 +92,7 @@ export function SubscriptionSuggestions({ source, title = "Is this a subscriptio
       <SuggestionList
         items={data}
         title={title}
-        intro="These payments keep going out at the same amount on about the same day. Add each one as a subscription, a regular payment, or an investment such as a SIP or RD."
+        intro={data.some((s) => s.kind === "income") ? "These amounts repeat on about the same day. Add your salary or other income to make the forecast correct. Add a payment as a subscription, a regular payment, or an investment such as a SIP or RD." : "These payments keep going out at the same amount on about the same day. Add each one as a subscription, a regular payment, or an investment such as a SIP or RD."}
         actions={(s) => (
           <>
             <Button variant="soft" onClick={() => setPicked(s)} aria-label={`Add ${s.payee}`}>Add</Button>
@@ -99,7 +100,7 @@ export function SubscriptionSuggestions({ source, title = "Is this a subscriptio
           </>
         )}
       />
-      <Modal open={picked !== null} onClose={() => setPicked(null)} title="Add repeating payment">
+      <Modal open={picked !== null} onClose={() => setPicked(null)} title={picked?.kind === "income" ? "Add regular income" : "Add repeating payment"}>
         {picked && <RepeatForm key={picked.key} txnId={picked.transaction_id} start={picked} usual={usual} onDone={() => { setPicked(null); bump(); }} />}
       </Modal>
     </Card>
@@ -109,7 +110,8 @@ export function SubscriptionSuggestions({ source, title = "Is this a subscriptio
 /** Looks through the transactions again, on request, including what was ignored before. */
 export function FindSubscriptions() {
   const { bump } = useSession();
-  const { data, error } = useApi<Suggestion[]>("/recurring/suggestions?all=true");
+  const { data: found, error } = useApi<Suggestion[]>("/recurring/suggestions?all=true");
+  const data = found?.filter((s) => s.kind === "expense");
   const [picked, setPicked] = useState<Suggestion | null>(null);
   if (error) return <ErrorNote message={error} />;
   if (!data) return <ListSkeleton rows={4} />;

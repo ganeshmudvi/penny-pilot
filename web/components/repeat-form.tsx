@@ -42,7 +42,8 @@ export function RepeatForm({ txnId, start, usual = "subscription", onDone }: { t
   return (
     <Loaded
       {...data}
-      usual={usual}
+      // Rent or a bill already has its category. A subscription is a service, such as Netflix.
+      usual={start?.service ? "subscription" : start?.category_id && usual === "subscription" ? "regular" : usual}
       onDone={onDone}
       settled={!rhythm || (rhythm.frequency === data.found.frequency && every === data.found.interval_n)}
       rhythm={

@@ -61,7 +61,7 @@ export default function ForecastPage() {
             <p className="mb-4 rounded-2xl bg-income/10 px-4 py-3 text-sm text-income">Smooth sailing: your balance stays above {fmt(data.min_balance_minor)} for the next {data.days} days.</p>
           )}
           <div className="mb-4 grid grid-cols-1 gap-4 sm:grid-cols-3">
-            <Card><p className="text-sm text-muted">Safe to spend this week</p><Figure><Money minor={data.safe_to_spend.week_minor} currency={cur} /></Figure><p className="mt-1 text-xs text-muted">About <Money minor={data.safe_to_spend.per_day_minor} currency={cur} /> a day, after <Money minor={data.safe_to_spend.committed_minor} currency={cur} /> of bills{data.safe_to_spend.goals_minor > 0 && <> and <Money minor={data.safe_to_spend.goals_minor} currency={cur} /> for goals</>}. Expected income isn’t counted until it lands.</p></Card>
+            <Card><p className="text-sm text-muted">Left after this week’s bills</p><Figure><Money minor={data.safe_to_spend.week_minor} currency={cur} /></Figure><p className="mt-1 text-xs text-muted">Your money now, less <Money minor={data.safe_to_spend.committed_minor} currency={cur} /> of bills{data.safe_to_spend.goals_minor > 0 && <> and <Money minor={data.safe_to_spend.goals_minor} currency={cur} /> for goals</>} in the next 7 days. It is not a target: rent and bills after that still need money.</p></Card>
             <Card><p className="text-sm text-muted">Spendable now</p><Figure size="md"><Money minor={data.start_balance_minor} currency={cur} /></Figure><p className="mt-1 text-xs text-muted">Bank, cash, wallet and savings accounts.</p></Card>
             <Card><p className="text-sm text-muted">Lowest point</p><Figure size="md"><Money minor={data.lowest?.expected_minor ?? 0} currency={cur} /></Figure><p className="mt-1 text-xs text-muted">{data.lowest ? fmtDate(data.lowest.date) : "-"}</p></Card>
           </div>
@@ -91,6 +91,7 @@ export default function ForecastPage() {
                 ))}
               </ul>
             )}
+            <p className="mt-2 text-xs text-muted">A deposit that matures is not included, because you can put the money in again. Upcoming shows its date.</p>
           </Card>
           <WhatIfCard forecast={data} days={Number(days)} min={min} />
         </>

@@ -21,6 +21,7 @@ const ICONS: Record<string, string> = {
   subscriptions: "M2 5h20v14H2z M2 10h20",
   networth: "M3 17l6-6 4 4 8-8 M15 7h6v6",
   investments: "M12 2v20 M17 6.5C17 4.6 14.8 3 12 3S7 4.6 7 6.5 9.2 10 12 10s5 1.6 5 3.5S14.8 17 12 17s-5-1.6-5-3.5",
+  loans: "M3 21h18 M5 21V10l7-6 7 6v11 M10 21v-6h4v6",
   forecast: "M3 3v18h18 M7 15l4-4 3 3 5-6",
   insights: "M9 18h6 M10 22h4 M12 2a7 7 0 0 0-4 12.7c.6.5 1 1.2 1 2V17h6v-.3c0-.8.4-1.5 1-2A7 7 0 0 0 12 2z",
   import: "M12 3v12 M7 10l5 5 5-5 M4 21h16",
@@ -56,6 +57,7 @@ const NAV = [
   { href: "/subscriptions", label: "Subscriptions", icon: "subscriptions" },
   { href: "/accounts", label: "Accounts", icon: "accounts" },
   { href: "/investments", label: "Investments", icon: "investments" },
+  { href: "/loans", label: "Loans", icon: "loans" },
   { href: "/networth", label: "Net worth", icon: "networth" },
   { href: "/goals", label: "Goals", icon: "goals" },
   { href: "/envelopes", label: "Envelopes", icon: "budgets" },
@@ -90,6 +92,9 @@ function ThemeToggle() {
   );
 }
 
+/** Where notifications from before they carried a link lead. */
+const LEADS: Record<string, string> = { renewal: "/subscriptions", trial_end: "/subscriptions", budget: "/budgets", goal: "/goals", system: "/admin" };
+
 function Bell() {
   const { data, optimistic } = useApi<Notification[]>("/notifications");
   const [open, setOpen] = useState(false);
@@ -120,6 +125,13 @@ function Bell() {
       setError(errMsg(e));
     }
   }
+  function follow(n: Notification) {
+    setOpen(false);
+    if (n.read_at) return;
+    const now = new Date().toISOString();
+    // Only the badge depends on it, so a failure isn’t worth a message.
+    optimistic((all) => all.map((x) => (x.id === n.id ? { ...x, read_at: x.read_at ?? now } : x)), () => api(`/notifications/${n.id}/read`, { method: "POST", body: {} })).catch(() => {});
+  }
   return (
     <div className="relative" ref={wrap}>
       <button
@@ -144,14 +156,20 @@ function Bell() {
           </div>
           {error && <div className="px-2 pb-2"><ErrorNote message={error} /></div>}
           {!data?.length ? (
-            <p className="px-2 py-6 text-center text-sm text-muted">Nothing yet. Renewal and free-trial reminders appear here.</p>
+            <p className="px-2 py-6 text-center text-sm text-muted">Nothing yet. Bills, renewals, card due dates and low balances appear here.</p>
           ) : (
             <ul className="max-h-80 overflow-y-auto">
-              {data.map((n) => (
-                <li key={n.id} className={cx("rounded-xl px-2 py-2 text-sm", !n.read_at && "bg-brand/5")}>
-                  {n.message}
-                </li>
-              ))}
+              {data.map((n) => {
+                const to = n.link ?? LEADS[n.kind];
+                const cls = cx("flex min-h-11 items-center justify-between gap-3 rounded-xl px-2 py-2 text-sm", !n.read_at && "bg-brand/5");
+                return (
+                  <li key={n.id} className="mb-0.5">
+                    {to ? (
+                      <Link href={to} onClick={() => follow(n)} className={cx(cls, "hover:bg-surface-2")}><span className="min-w-0">{n.message}</span><span aria-hidden className="shrink-0 text-muted">›</span></Link>
+                    ) : <p className={cls}>{n.message}</p>}
+                  </li>
+                );
+              })}
             </ul>
           )}
         </div>

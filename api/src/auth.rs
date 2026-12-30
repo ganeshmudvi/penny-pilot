@@ -504,6 +504,7 @@ const DEFAULT_EXPENSE: &[(&str, &[&str])] = &[
             "Personal loan",
             "Education loan",
             "EMI",
+            "Loan interest",
         ],
     ),
     (

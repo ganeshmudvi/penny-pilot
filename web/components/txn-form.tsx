@@ -2,7 +2,7 @@
 import Link from "next/link";
 import { ReceiptsField, uploadReceipt } from "./receipts";
 import { useMemo, useRef, useState } from "react";
-import { api, type Account, type Category, type Kind, type Txn } from "@/lib/api";
+import { api, inUse, type Account, type Category, type Kind, type Txn } from "@/lib/api";
 import { useApi } from "@/lib/hooks";
 import { currencySymbol, formatMoney, minorDigits, minorToInput, parseAmount, todayStr } from "@/lib/format";
 import { checkForm } from "@/lib/validate";
@@ -39,7 +39,7 @@ export function TxnForm({ initial, onSaved, onOffer }: { initial?: Txn; onSaved:
   if (!accounts.data || !categories.data) {
     return <FormSkeleton />;
   }
-  const active = accounts.data.filter((a) => !a.archived || a.id === initial?.account_id);
+  const active = accounts.data.filter((a) => inUse(a) || a.id === initial?.account_id);
   if (active.length === 0) {
     return (
       <p className="py-6 text-center text-sm text-muted">
@@ -51,6 +51,14 @@ export function TxnForm({ initial, onSaved, onOffer }: { initial?: Txn; onSaved:
 }
 
 /** For credit cards: how much of the limit is left, live as the amount is typed. */
+/** Cash can't go below nothing, so this is a zero too many, or cash that was never recorded. Saving stays possible. */
+function CashShort({ account, kind, amount, initial }: { account: Account; kind: Kind; amount: string; initial?: Txn }) {
+  const { profile } = useSession();
+  const typed = parseAmount(amount, account.currency) ?? 0;
+  if ((account.type !== "cash" && account.type !== "wallet") || kind === "income" || initial || typed <= Math.max(0, account.balance_minor)) return null;
+  return <p role="status" className="rounded-xl bg-warn/10 px-3 py-2 text-xs text-warn">{account.name} holds {formatMoney(account.balance_minor, account.currency, profile.locale)} here, so this takes it below zero. Check the amount, or first record the money that you put in it.</p>;
+}
+
 function CreditLeft({ account, kind, amount, initial }: { account: Account; kind: Kind; amount: string; initial?: Txn }) {
   const { profile } = useSession();
   if (account.type !== "credit_card" || !account.credit_limit_minor) return null;
@@ -78,7 +86,8 @@ function Inner({ accounts, categories, initial, onSaved, onOffer }: { accounts: 
   // New entries default to an account in the base currency (last used one first), so amounts are entered in the
   // currency the user expects; only fall back to other currencies when no such account exists.
   const inBase = accounts.filter((a) => a.currency === profile.base_currency);
-  const pool = inBase.length ? inBase : accounts;
+  const usual = (inBase.length ? inBase : accounts).filter((a) => a.type !== "loan" && a.type !== "investment");
+  const pool = usual.length ? usual : inBase.length ? inBase : accounts;
   // A transfer opened from the receiving account's list is the same transfer: always show it from where the money left.
   const received = initial?.transfer_dir === "in" && !!initial.counterpart_account_id;
   const defaultAccount = (received ? initial.counterpart_account_id : initial?.account_id) ?? (pool.find((a) => a.id === lastAccount) ?? pool[0]).id;
@@ -95,7 +104,7 @@ function Inner({ accounts, categories, initial, onSaved, onOffer }: { accounts: 
   // Money credited to a card is a refund: it takes the category of the spending it gives back.
   const catKindFor = (k: Kind, a?: Account) => (k === "income" && a?.type !== "credit_card" ? "income" : "expense");
   const saved = categories.find((x) => x.id === initial?.category_id);
-  const savedCategory = saved && initial && saved.kind === catKindFor(initial.kind, accounts.find((a) => a.id === defaultAccount)) ? saved.id : "";
+  const savedCategory = saved && initial && (saved.kind === catKindFor(initial.kind, accounts.find((a) => a.id === defaultAccount)) || initial.kind === "income") ? saved.id : "";
   const [categoryId, setCategoryId] = useState(savedCategory);
   const [date, setDate] = useState(initial?.occurred_on ?? todayStr());
   const [payee, setPayee] = useState(initial?.payee ?? "");
@@ -118,6 +127,9 @@ function Inner({ accounts, categories, initial, onSaved, onOffer }: { accounts: 
 
   const catKind = catKindFor(kind, account);
   const refund = kind === "income" && account.type === "credit_card";
+  // Money back can reach a bank too. Under a spending category it lowers that spending instead of being income.
+  const canUndo = kind === "income" && !refund;
+  const undoes = canUndo && categories.find((c) => c.id === categoryId)?.kind === "expense";
   const groups = useMemo(() => (kind === "transfer" ? [] : categoryOptions(categories, catKind)), [categories, kind, catKind]);
   const recent = useMemo(
     () => (kind === "transfer" ? [] : recentIds().map((id) => categories.find((c) => c.id === id && c.kind === catKind)).filter(Boolean).slice(0, 5) as Category[]),
@@ -227,7 +239,7 @@ function Inner({ accounts, categories, initial, onSaved, onOffer }: { accounts: 
       if (categoryId && !parts) {
         localStorage.setItem(LS_RECENT, JSON.stringify([categoryId, ...recentIds().filter((i) => i !== categoryId)].slice(0, 8)));
       }
-      if (!editing && savedId && repeats && kind !== "transfer" && !refund) {
+      if (!editing && savedId && repeats && kind !== "transfer" && !refund && !undoes) {
         bump();
         setMade(savedId);
         return;
@@ -335,7 +347,7 @@ function Inner({ accounts, categories, initial, onSaved, onOffer }: { accounts: 
         {refused && <AmountRefused />}
       </div>
 
-      {recent.length > 0 && (
+      {recent.length > 0 && !parts && kind !== "transfer" && (
         <div className="flex flex-wrap gap-2" aria-label="Recent categories">
           {recent.map((c) => (
             <button
@@ -358,12 +370,15 @@ function Inner({ accounts, categories, initial, onSaved, onOffer }: { accounts: 
       )}
 
       <CreditLeft account={account} kind={kind} amount={amount} initial={initial} />
+      <CashShort account={account} kind={kind} amount={amount} initial={initial} />
+      {undoes && <p className="rounded-xl bg-surface-2 px-3 py-2 text-xs text-muted">This lowers your spending in {categories.find((c) => c.id === categoryId)?.name}. It doesn’t count as income.</p>}
       {refund && <p className="rounded-xl bg-surface-2 px-3 py-2 text-xs text-muted">A refund lowers your spending in the category you pick. If this was you paying the card bill, choose Transfer instead.</p>}
 
       <div className="grid grid-cols-1 gap-3 sm:grid-cols-2">
         <Field label={kind === "transfer" ? "From account" : "Account"}>
           <Select value={accountId} onChange={(e) => changeFrom(e.target.value)}>
-            {accounts.map((a) => (
+            {/* What a loan owes changes by transfers, and its interest is added for the user. */}
+            {accounts.filter((a) => kind === "transfer" || a.type !== "loan" || a.id === accountId).map((a) => (
               <option key={a.id} value={a.id}>{accountLabel(a)}</option>
             ))}
           </Select>
@@ -375,6 +390,7 @@ function Inner({ accounts, categories, initial, onSaved, onOffer }: { accounts: 
                 <option key={a.id} value={a.id}>{accountLabel(a)}</option>
               ))}
             </Select>
+            {accounts.find((a) => a.id === toAccountId)?.belongs_to === "loan" && <span className="mt-1 block text-xs text-muted">This lowers what you owe on the loan. If the amount owed already includes this payment, edit the loan after you save and correct “You still owe”.</span>}
           </Field>
         ) : parts ? null : (
           <Field label="Category">
@@ -391,6 +407,11 @@ function Inner({ accounts, categories, initial, onSaved, onOffer }: { accounts: 
                     ))}
                   </optgroup>
                 ),
+              )}
+              {canUndo && (
+                <optgroup label="Money back on spending in">
+                  {categoryOptions(categories, "expense").flatMap(({ parent, children }) => [parent, ...children]).map((c) => <option key={c.id} value={c.id}>{c.name}</option>)}
+                </optgroup>
               )}
             </Select>
           </Field>
@@ -435,7 +456,7 @@ function Inner({ accounts, categories, initial, onSaved, onOffer }: { accounts: 
       <Field label="Tags" hint="Separate with commas">
         <Input value={tags} onChange={(e) => setTags(e.target.value)} placeholder="holiday, work" />
       </Field>
-      {!editing && kind !== "transfer" && !refund && (
+      {!editing && kind !== "transfer" && !refund && !undoes && (
         <label className="flex min-h-11 items-start gap-3 text-sm"><input type="checkbox" className="mt-0.5 size-5" checked={repeats} onChange={(e) => setRepeats(e.target.checked)} /><span>This repeats<span className="block text-xs text-muted">{kind === "income" ? "Such as a salary or rent you receive. You choose the details next." : "A subscription, bill, EMI or SIP. You choose the details next."}</span></span></label>
       )}
       {kind !== "transfer" && <ReceiptsField txnId={initial?.id} pending={files} setPending={setFiles} />}
