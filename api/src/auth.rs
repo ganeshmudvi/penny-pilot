@@ -351,12 +351,78 @@ pub struct Profile {
 const PROFILE_COLS: &str =
     "id, email, display_name, is_admin, base_currency, locale, timezone, date_format, first_day_of_week, must_change_password, (password_hash IS NOT NULL) AS has_password, email_verified, email_notifications, totp_enabled, (onboarded_at IS NOT NULL) AS onboarded";
 
+/// People already here get additions from a migration (0016 is the last one). Add a new one there and here.
 const DEFAULT_EXPENSE: &[(&str, &[&str])] = &[
-    ("Housing", &["Rent", "Utilities", "Maintenance"]),
-    ("Food", &["Groceries", "Dining out", "Coffee"]),
-    ("Transport", &["Fuel", "Public transit", "Taxi"]),
-    ("Health", &["Doctor", "Pharmacy", "Insurance"]),
-    ("Entertainment", &["Streaming", "Events"]),
+    (
+        "Housing",
+        &[
+            "Rent",
+            "Maintenance",
+            "Society charges",
+            "Repairs",
+            "Furniture",
+            "Appliances",
+            "Property tax",
+            "Rent deposit",
+            "Moving costs",
+        ],
+    ),
+    (
+        "Bills",
+        &[
+            "Electricity",
+            "Water",
+            "Cooking gas",
+            "Internet",
+            "Mobile",
+            "TV",
+        ],
+    ),
+    (
+        "Food",
+        &[
+            "Groceries",
+            "Dining out",
+            "Coffee",
+            "Food delivery",
+            "Snacks",
+            "Fruits & vegetables",
+            "Milk & dairy",
+            "Bars & drinks",
+        ],
+    ),
+    (
+        "Transport",
+        &[
+            "Fuel",
+            "Public transit",
+            "Taxi",
+            "Parking",
+            "Tolls",
+            "Vehicle service",
+            "Vehicle purchase",
+            "EV charging",
+            "Traffic fines",
+            "Vehicle rental",
+        ],
+    ),
+    (
+        "Health",
+        &[
+            "Doctor",
+            "Pharmacy",
+            "Hospital",
+            "Lab tests",
+            "Dentist",
+            "Eye care",
+            "Fitness",
+            "Mental health",
+        ],
+    ),
+    (
+        "Entertainment",
+        &["Streaming", "Events", "Movies", "Games", "Hobbies", "Books"],
+    ),
     (
         "Salaries",
         &[
@@ -371,13 +437,123 @@ const DEFAULT_EXPENSE: &[(&str, &[&str])] = &[
             "Tutor",
         ],
     ),
-    ("Shopping", &[]),
-    ("Education", &[]),
-    ("Travel", &[]),
-    ("Subscriptions", &[]),
+    (
+        "Shopping",
+        &["Clothing", "Electronics", "Home goods", "Jewellery"],
+    ),
+    (
+        "Personal care",
+        &["Salon", "Cosmetics", "Laundry", "Spa", "Tobacco"],
+    ),
+    (
+        "Education",
+        &[
+            "School fees",
+            "College fees",
+            "Courses",
+            "Books & supplies",
+            "Exam fees",
+            "Hostel fees",
+            "Coaching",
+        ],
+    ),
+    (
+        "Travel",
+        &[
+            "Flights",
+            "Trains & buses",
+            "Hotels",
+            "Visa & passport",
+            "Sightseeing",
+        ],
+    ),
+    (
+        "Subscriptions",
+        &[
+            "Software & apps",
+            "Cloud storage",
+            "News & magazines",
+            "Memberships",
+        ],
+    ),
+    (
+        "Family",
+        &[
+            "Childcare",
+            "Kids' activities",
+            "Baby supplies",
+            "Elder care",
+            "Pocket money",
+        ],
+    ),
+    ("Pets", &["Pet food", "Vet", "Pet grooming"]),
+    (
+        "Insurance",
+        &[
+            "Life insurance",
+            "Health insurance",
+            "Vehicle insurance",
+            "Home insurance",
+        ],
+    ),
+    (
+        "Loans",
+        &[
+            "Home loan",
+            "Car loan",
+            "Personal loan",
+            "Education loan",
+            "EMI",
+        ],
+    ),
+    (
+        "Taxes & fees",
+        &[
+            "Income tax",
+            "Bank charges",
+            "Card fees",
+            "Late fees",
+            "Interest paid",
+            "Professional fees",
+            "Government services",
+            "GST",
+            "Courier & postage",
+        ],
+    ),
+    (
+        "Gifts & donations",
+        &["Gifts given", "Donations", "Festivals", "Weddings"],
+    ),
+    (
+        "Work",
+        &["Office expenses", "Business travel", "Tools & equipment"],
+    ),
     ("Other", &[]),
 ];
-const DEFAULT_INCOME: &[&str] = &["Salary", "Business", "Interest", "Gifts", "Other income"];
+const DEFAULT_INCOME: &[&str] = &[
+    "Salary",
+    "Business",
+    "Interest",
+    "Gifts",
+    "Bonus",
+    "Freelance",
+    "Commission",
+    "Rental income",
+    "Dividends",
+    "Capital gains",
+    "Cashback & rewards",
+    "Refunds",
+    "Tax refund",
+    "Reimbursements",
+    "Pension",
+    "Allowance",
+    "Sale of items",
+    "Insurance claim",
+    "Scholarship",
+    "Government benefits",
+    "Prizes",
+    "Other income",
+];
 
 /// Default income/expense categories for a new user.
 pub(crate) async fn seed_categories(tx: &mut sqlx::PgConnection, user_id: Uuid) -> AppResult<()> {

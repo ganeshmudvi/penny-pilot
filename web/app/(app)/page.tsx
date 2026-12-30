@@ -124,9 +124,10 @@ export default function DashboardPage() {
         <div className="grid grid-cols-1 gap-4 lg:grid-cols-6">
           <div className="grid grid-cols-1 gap-4 sm:grid-cols-3 lg:col-span-6">
             <Card>
-              <p className="text-sm text-muted">Net balance</p>
-              <Figure><Money minor={data.net_balance_minor} /></Figure>
-              <p className="mt-1 text-xs text-muted">Across all your accounts, in {cur}</p>
+              <p className="text-sm text-muted">Available balance</p>
+              <Figure><Money minor={data.available_minor} /></Figure>
+              <p className="mt-1 text-xs text-muted">Bank, savings, cash and wallets, in {cur}</p>
+              {data.card_debt_minor > 0 && <p className="mt-1 text-xs text-muted">You owe <Money minor={data.card_debt_minor} /> on credit cards</p>}
             </Card>
             <Card>
               <p className="text-sm text-muted">Income</p>

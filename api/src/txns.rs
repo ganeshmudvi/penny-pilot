@@ -525,6 +525,9 @@ pub struct TxnRow {
     pub counterpart_account_id: Option<Uuid>,
     pub counterpart_account_name: Option<String>,
     pub recurring_rule_id: Option<Uuid>,
+    /// The repeating item it is a payment of: `subscription`, `investment` or `regular`, and its name.
+    pub recurring_type: Option<String>,
+    pub recurring_name: Option<String>,
     pub tags: Vec<String>,
     /// The parts of a split transaction (parallel lists; empty when it isn't split).
     pub split_category_ids: Vec<Uuid>,
@@ -545,6 +548,11 @@ pub static TXN_SELECT: std::sync::LazyLock<String> = std::sync::LazyLock::new(||
     format!("SELECT t.id, t.account_id, a.name AS account_name, t.category_id, c.name AS category_name,
         t.kind, t.amount_minor, t.currency, t.occurred_on, t.payee, t.note, t.transfer_pair_id, t.transfer_dir,
         cp.account_id AS counterpart_account_id, ca.name AS counterpart_account_name, t.recurring_rule_id,
+        CASE WHEN t.recurring_rule_id IS NULL THEN NULL WHEN EXISTS (SELECT 1 FROM subscriptions s WHERE s.rule_id = t.recurring_rule_id) THEN 'subscription'
+             WHEN EXISTS (SELECT 1 FROM investment_plans ip WHERE ip.rule_id = t.recurring_rule_id) THEN 'investment' ELSE 'regular' END AS recurring_type,
+        COALESCE((SELECT s.service_name FROM subscriptions s WHERE s.rule_id = t.recurring_rule_id LIMIT 1),
+                 (SELECT ip.name FROM investment_plans ip WHERE ip.rule_id = t.recurring_rule_id LIMIT 1),
+                 (SELECT r.payee FROM recurring_rules r WHERE r.id = t.recurring_rule_id)) AS recurring_name,
         COALESCE((SELECT array_agg(g.name ORDER BY g.name) FROM transaction_tags tt JOIN tags g ON g.id = tt.tag_id
                   WHERE tt.transaction_id = t.id), '{{}}') AS tags,
         COALESCE((SELECT array_agg(s.category_id ORDER BY s.amount_minor DESC, s.id) FROM transaction_splits s WHERE s.transaction_id = t.id), '{{}}') AS split_category_ids,

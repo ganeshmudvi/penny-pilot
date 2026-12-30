@@ -180,6 +180,8 @@ export interface Txn {
   transfer_pair_id: string | null; transfer_dir: string | null;
   counterpart_account_id: string | null; counterpart_account_name: string | null;
   recurring_rule_id: string | null; tags: string[];
+  /** The repeating item it is a payment of. */
+  recurring_type: "subscription" | "investment" | "regular" | null; recurring_name: string | null;
   split_category_ids: string[]; split_category_names: string[]; split_amounts: number[];
   /** Money credited to a credit card: a refund reduces spending; a payment isn't linked to the account it came from yet. */
   card_credit: "refund" | "payment" | null;
@@ -193,7 +195,10 @@ export interface Budget {
   recurring_spent_minor: number; upcoming_committed_minor: number;
 }
 export interface Dashboard {
-  net_balance_minor: number; income_minor: number; expense_minor: number; refunds_minor: number;
+  net_balance_minor: number;
+  /** Bank, savings, cash and wallet accounts only, and what is owed on credit cards. */
+  available_minor: number; card_debt_minor: number;
+  income_minor: number; expense_minor: number; refunds_minor: number;
   by_category: { category_id: string | null; name: string; total_minor: number }[];
   series: { bucket: string; income_minor: number; expense_minor: number }[];
   series_unit: "day" | "month";
@@ -205,7 +210,7 @@ export interface Rule {
   payee: string | null; note: string | null; frequency: string; interval_n: number;
   day_of_month: number | null; last_day_of_month: boolean; start_on: string;
   /** The first payment it covers: before start_on for a plan made from payments already recorded. */
-  first_on: string; end_on: string | null;
+  first_on: string; last_paid_on: string | null; end_on: string | null;
   max_occurrences: number | null; occurrences_generated: number; next_run_on: string;
   mode: "auto_post" | "confirm"; status: "active" | "paused" | "ended"; subscription_id: string | null;
   service_name: string | null; currency: string; variable: boolean;
@@ -228,6 +233,12 @@ export interface Subscription {
   trial_ends_on: string | null; cancel_url: string | null; notes: string | null; account_name: string; currency: string;
   category_name: string | null; status: string; remind_days_before: number; cancelled_at: string | null;
   last_change_old_minor: number | null; last_change_new_minor: number | null; last_change_on: string | null;
+  /** Its payments on record. */
+  first_paid_on: string | null; last_paid_on: string | null; payments: number;
+  /** The day it stopped, for one that has ended. */
+  ended_on: string | null;
+  /** Another one to the same service took over, so ending it saved nothing. */
+  replaced: boolean;
 }
 export interface SubsResp { items: Subscription[]; monthly_total_minor: number; yearly_total_minor: number; saved_yearly_total_minor: number }
 export interface InvestmentPlan {
@@ -238,7 +249,10 @@ export interface InvestmentPlan {
 }
 export interface InvestmentsResp { items: InvestmentPlan[]; invested_total_minor: number; monthly_total_minor: number }
 export interface Suggestion {
-  key: string; payee: string; frequency: "weekly" | "monthly" | "yearly"; interval_n: number; amount_minor: number; currency: string;
+  key: string; payee: string; frequency: "daily" | "weekly" | "monthly" | "yearly";
+  /** The latest of its payments. Sent when it is added, so its payments become the item’s history. */
+  transaction_id: string; kind: "expense" | "income"; dates: string[];
+  interval_n: number; amount_minor: number; currency: string;
   account_id: string; account_name: string; category_id: string | null; category_name: string | null;
   occurrences: number; first_on: string; last_on: string; next_on: string; yearly_cost_minor: number;
   /** A charge was due and never came: it may have ended, and next_on is only a possible restart date. */
@@ -247,6 +261,12 @@ export interface Suggestion {
   investment: "sip" | "rd" | null;
   /** Ignored before. Only listed when looking at everything again. */
   dismissed: boolean;
+}
+/** What one payment looks like as a repeating item, and the same service at the price before or after it. */
+export interface Repeats {
+  found: Suggestion; related: Suggestion[];
+  /** Running items for the same thing: at this amount (its payments belong there), or still at the price from before. */
+  existing: { rule_id: string; name: string; amount_minor: number; currency: string; same: boolean; close_on: string }[];
 }
 export interface Notification { id: string; kind: string; message: string; read_at: string | null; created_at: string }
 

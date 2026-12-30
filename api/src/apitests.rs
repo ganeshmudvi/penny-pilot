@@ -2145,3 +2145,577 @@ fn a_plain_card_file_is_previewed_as_spending() {
         assert_eq!(again["already_imported"]["account_id"], json!(card));
     });
 }
+
+/// Payments to a service on past months, oldest first.
+async fn paid(
+    p: &mut Person,
+    account: &str,
+    amount: i64,
+    payee: &str,
+    day: u32,
+    months: &[u32],
+) -> Vec<String> {
+    let mut ids = vec![];
+    for m in months {
+        ids.push(p.entry(json!({ "kind": "expense", "amount_minor": amount, "account_id": account, "occurred_on": months_back(day, *m), "payee": payee })).await);
+    }
+    ids
+}
+
+fn sub_from(s: &Value, name: &str, ended_on: Value) -> Value {
+    json!({ "kind": "expense", "amount_minor": s["amount_minor"], "account_id": s["account_id"], "category_id": s["category_id"],
+        "frequency": s["frequency"], "interval_n": s["interval_n"], "start_on": s["next_on"], "from_transaction": s["transaction_id"],
+        "ended_on": ended_on, "mode": "auto_post", "subscription": { "service_name": name } })
+}
+
+#[test]
+fn one_that_stopped_is_saved_as_ended_and_can_be_started_again() {
+    with_app(|app| async move {
+        let mut p = app.person().await;
+        let bank = p.account("bank", 1_000_000).await;
+        paid(&mut p, &bank, 19_900, "Gym club", 4, &[6, 5, 4, 3]).await;
+        let before = p.balance(&bank).await;
+        let s = p.get("/recurring/suggestions").await[0].clone();
+        assert_eq!(
+            (&s["lapsed"], s["dates"].as_array().unwrap().len()),
+            (&json!(true), 4)
+        );
+        p.ask(
+            "POST",
+            "/subscriptions",
+            sub_from(&s, "Gym", s["last_on"].clone()),
+        )
+        .await
+        .is(200);
+        let all = p.get("/subscriptions").await;
+        let sub = &all["items"][0];
+        assert_eq!(
+            (
+                &sub["status"],
+                &sub["ended_on"],
+                &sub["payments"],
+                &sub["first_paid_on"],
+                &all["monthly_total_minor"]
+            ),
+            (
+                &json!("ended"),
+                &json!(months_back(4, 3)),
+                &json!(4),
+                &json!(months_back(4, 6)),
+                &json!(0)
+            )
+        );
+        assert_eq!(all["saved_yearly_total_minor"], 19_900 * 12);
+        assert_eq!(p.balance(&bank).await, before);
+        assert_eq!(p.get("/recurring/suggestions?all=true").await, json!([]));
+        let t = p.get("/transactions").await["items"][0].clone();
+        assert_eq!(
+            (&t["recurring_type"], &t["recurring_name"]),
+            (&json!("subscription"), &json!("Gym"))
+        );
+
+        // Started again: from the next 4th, with nothing made up for the months in between.
+        let id = format!("/subscriptions/{}", sub["id"].as_str().unwrap());
+        p.ask("POST", &format!("{id}/resume"), json!({}))
+            .await
+            .is(200);
+        let sub = p.get("/subscriptions").await["items"][0].clone();
+        assert_eq!(
+            (
+                &sub["status"],
+                &sub["cancelled_at"],
+                &sub["ended_on"],
+                &sub["payments"]
+            ),
+            (&json!("active"), &Value::Null, &Value::Null, &json!(4))
+        );
+        assert!(
+            sub["next_renewal_on"].as_str().unwrap().ends_with("-04"),
+            "{sub}"
+        );
+        assert_eq!(p.balance(&bank).await, before);
+    });
+}
+
+#[test]
+fn any_subscription_can_be_closed_on_the_day_of_its_last_payment() {
+    with_app(|app| async move {
+        let mut p = app.person().await;
+        let bank = p.account("bank", 1_000_000).await;
+        let next = (months_back(4, 0) + Months::new(1)).to_string();
+        // Made the old way: from the next payment on, with no link to the four on record.
+        paid(&mut p, &bank, 19_900, "Gym club", 4, &[5, 4, 3, 2]).await;
+        let rule = |start: &str| {
+            json!({ "kind": "expense", "amount_minor": 19_900, "account_id": bank, "frequency": "monthly",
+            "start_on": start, "mode": "auto_post", "subscription": { "service_name": "Gym" } })
+        };
+        p.ask("POST", "/subscriptions", rule(&next)).await.is(200);
+        let before = p.balance(&bank).await;
+        let sub = p.get("/subscriptions").await["items"][0].clone();
+        assert_eq!(sub["payments"], 0);
+        let path = format!("/recurring/{}", sub["rule_id"].as_str().unwrap());
+        let ahead = p
+            .ask(
+                "PATCH",
+                &path,
+                json!({ "closed_on": months_back(4, 0) + Months::new(2) }),
+            )
+            .await;
+        assert_eq!(ahead.status, StatusCode::BAD_REQUEST);
+        // The third payment was the last; the fourth is an ordinary entry.
+        p.ask("PATCH", &path, json!({ "closed_on": months_back(4, 3) }))
+            .await
+            .is(200);
+        let sub = p.get("/subscriptions").await["items"][0].clone();
+        assert_eq!(
+            (&sub["status"], &sub["ended_on"], &sub["payments"]),
+            (&json!("ended"), &json!(months_back(4, 3)), &json!(3))
+        );
+        // One more, after all.
+        p.ask("PATCH", &path, json!({ "closed_on": months_back(4, 2) }))
+            .await
+            .is(200);
+        let sub = p.get("/subscriptions").await["items"][0].clone();
+        assert_eq!(
+            (&sub["ended_on"], &sub["payments"]),
+            (&json!(months_back(4, 2)), &json!(4))
+        );
+        assert_eq!(p.balance(&bank).await, before);
+        // It was a mistake: running, with a next payment.
+        p.ask(
+            "PATCH",
+            &path,
+            json!({ "status": "active", "end_on": null, "next_run_on": next }),
+        )
+        .await
+        .is(200);
+        let sub = p.get("/subscriptions").await["items"][0].clone();
+        assert_eq!(
+            (
+                &sub["status"],
+                &sub["next_renewal_on"],
+                &sub["cancelled_at"]
+            ),
+            (&json!("active"), &json!(next), &Value::Null)
+        );
+        p.ask("DELETE", &format!("{path}?forget=true"), json!({}))
+            .await
+            .is(200);
+
+        // No payments at all: it ended when the user says.
+        let mut other = rule(&next);
+        other["amount_minor"] = json!(5_000);
+        p.ask("POST", "/subscriptions", other).await.is(200);
+        let path = format!(
+            "/recurring/{}",
+            p.get("/subscriptions").await["items"][0]["rule_id"]
+                .as_str()
+                .unwrap()
+        );
+        p.ask("PATCH", &path, json!({ "closed_on": months_back(9, 7) }))
+            .await
+            .is(200);
+        let sub = p.get("/subscriptions").await["items"][0].clone();
+        assert_eq!(
+            (&sub["status"], &sub["ended_on"], &sub["payments"]),
+            (&json!("ended"), &json!(months_back(9, 7)), &json!(0))
+        );
+        assert_eq!(p.balance(&bank).await, before);
+
+        // One the app has been paying: what it added after the last payment is taken back.
+        let mut third = rule(&months_back(4, 5).to_string());
+        third["amount_minor"] = json!(1_000);
+        p.ask("POST", "/subscriptions", third).await.is(200);
+        assert_eq!(p.balance(&bank).await, before - 6_000);
+        let all = p.get("/subscriptions").await;
+        let path = format!(
+            "/recurring/{}",
+            all["items"][0]["rule_id"].as_str().unwrap()
+        );
+        p.ask("PATCH", &path, json!({ "closed_on": months_back(4, 2) }))
+            .await
+            .is(200);
+        assert_eq!(p.balance(&bank).await, before - 4_000);
+    });
+}
+
+#[test]
+fn a_new_plan_ends_the_old_subscription_and_starts_the_new_one() {
+    with_app(|app| async move {
+        let mut p = app.person().await;
+        let card = p.account("credit_card", 0).await;
+        let old = paid(&mut p, &card, 49_900, "NETFLIX.COM MUMBAI", 2, &[6, 5, 4]).await;
+        let new = p.entry(json!({ "kind": "expense", "amount_minor": 64_900, "account_id": card, "occurred_on": months_back(17, 3), "payee": "NETFLIX.COM MUMBAI" })).await;
+        let stray = p.entry(json!({ "kind": "expense", "amount_minor": 49_900, "account_id": card, "occurred_on": months_back(20, 5), "payee": "Shoes" })).await;
+        for m in [2, 1, 0] {
+            p.entry(json!({ "kind": "expense", "amount_minor": 64_900, "account_id": card, "occurred_on": months_back(17, m), "payee": "NETFLIX.COM MUMBAI" })).await;
+        }
+        // From any of its payments, the whole run is found, and so is the price before it.
+        let r = p.get(&format!("/transactions/{new}/repeats")).await;
+        assert_eq!(
+            (
+                &r["found"]["payee"],
+                r["found"]["dates"].as_array().unwrap().len(),
+                &r["found"]["lapsed"]
+            ),
+            (&json!("Netflix"), 4, &json!(false))
+        );
+        assert_eq!(r["related"].as_array().unwrap().len(), 1, "{r}");
+        let before = r["related"][0].clone();
+        assert_eq!(
+            (
+                &before["amount_minor"],
+                &before["last_on"],
+                &before["lapsed"]
+            ),
+            (&json!(49_900), &json!(months_back(2, 4)), &json!(true))
+        );
+        let r2 = p.get(&format!("/transactions/{}/repeats", old[0])).await;
+        assert_eq!(r2["related"][0]["amount_minor"], 64_900);
+
+        p.ask(
+            "POST",
+            "/subscriptions",
+            sub_from(&r["found"], "Netflix", Value::Null),
+        )
+        .await
+        .is(200);
+        p.ask(
+            "POST",
+            "/subscriptions",
+            sub_from(&before, "netflix", before["last_on"].clone()),
+        )
+        .await
+        .is(200);
+        let all = p.get("/subscriptions").await;
+        let (a, b) = (&all["items"][0], &all["items"][1]);
+        assert_eq!(
+            (
+                &a["status"],
+                &a["amount_minor"],
+                &a["payments"],
+                &a["next_renewal_on"]
+            ),
+            (
+                &json!("active"),
+                &json!(64_900),
+                &json!(4),
+                &r["found"]["next_on"]
+            )
+        );
+        assert_eq!(
+            (
+                &b["status"],
+                &b["amount_minor"],
+                &b["payments"],
+                &b["replaced"]
+            ),
+            (&json!("ended"), &json!(49_900), &json!(3), &json!(true))
+        );
+        // Changing plan is not a saving.
+        assert_eq!(all["saved_yearly_total_minor"], 0);
+        assert_eq!(p.balance(&card).await, -(3 * 49_900 + 4 * 64_900 + 49_900));
+        // The other purchase of the same amount stays what it was, and used ones can't be used twice.
+        let t = p.get("/transactions?limit=100").await;
+        let t = t["items"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|t| t["id"] == json!(stray))
+            .unwrap()
+            .clone();
+        assert_eq!(
+            (&t["recurring_name"], &t["recurring_type"]),
+            (&Value::Null, &Value::Null)
+        );
+        assert_eq!(
+            p.ask("GET", &format!("/transactions/{new}/repeats"), Value::Null)
+                .await
+                .status,
+            StatusCode::BAD_REQUEST
+        );
+        assert_eq!(
+            p.ask(
+                "POST",
+                "/subscriptions",
+                sub_from(&r["found"], "Netflix", Value::Null)
+            )
+            .await
+            .status,
+            StatusCode::BAD_REQUEST
+        );
+        assert_eq!(
+            p.get("/subscriptions").await["items"]
+                .as_array()
+                .unwrap()
+                .len(),
+            2
+        );
+    });
+}
+
+#[test]
+fn one_payment_or_an_income_can_start_a_repeating_item() {
+    with_app(|app| async move {
+        let mut p = app.person().await;
+        let bank = p.account("bank", 1_000_000).await;
+        let one = p.entry(json!({ "kind": "expense", "amount_minor": 9_900, "account_id": bank, "occurred_on": months_back(3, 0), "payee": "New app" })).await;
+        let r = p.get(&format!("/transactions/{one}/repeats")).await["found"].clone();
+        assert_eq!(
+            (&r["frequency"], &r["next_on"]),
+            (
+                &json!("monthly"),
+                &json!(months_back(3, 0) + Months::new(1))
+            )
+        );
+        let yearly = p
+            .get(&format!("/transactions/{one}/repeats?frequency=yearly"))
+            .await["found"]
+            .clone();
+        assert_eq!(
+            yearly["next_on"],
+            json!(months_back(3, 0) + Months::new(12))
+        );
+        p.ask(
+            "POST",
+            "/subscriptions",
+            sub_from(&yearly, "New app", Value::Null),
+        )
+        .await
+        .is(200);
+        let s = p.get("/subscriptions").await["items"][0].clone();
+        assert_eq!(
+            (&s["billing_cycle"], &s["payments"]),
+            (&json!("yearly"), &json!(1))
+        );
+
+        for m in [1, 0] {
+            p.entry(json!({ "kind": "income", "amount_minor": 500_000, "account_id": bank, "occurred_on": months_back(1, m), "payee": "Salary" })).await;
+        }
+        let before = p.balance(&bank).await;
+        let pay = p.get("/transactions?kind=income").await["items"][0].clone();
+        let r = p
+            .get(&format!(
+                "/transactions/{}/repeats",
+                pay["id"].as_str().unwrap()
+            ))
+            .await["found"]
+            .clone();
+        assert_eq!(
+            (&r["kind"], r["dates"].as_array().unwrap().len()),
+            (&json!("income"), 2)
+        );
+        p.ask("POST", "/recurring", json!({ "kind": "income", "amount_minor": 500_000, "account_id": bank, "frequency": "monthly",
+            "start_on": r["next_on"], "from_transaction": r["transaction_id"], "payee": "Salary", "mode": "confirm" })).await.is(200);
+        let t = p.get("/transactions?kind=income").await["items"][0].clone();
+        assert_eq!(t["recurring_type"], "regular");
+        assert_eq!(p.balance(&bank).await, before);
+
+        // It ended before the latest payment on record, which stays an ordinary one.
+        let gym = paid(&mut p, &bank, 4_400, "Gym", 8, &[4, 3, 2]).await;
+        let r = p.get(&format!("/transactions/{}/repeats", gym[0])).await["found"].clone();
+        let early = p
+            .ask(
+                "POST",
+                "/subscriptions",
+                sub_from(&r, "Gym", json!(months_back(8, 6))),
+            )
+            .await;
+        assert_eq!(early.status, StatusCode::BAD_REQUEST);
+        p.ask(
+            "POST",
+            "/subscriptions",
+            sub_from(&r, "Gym", json!(months_back(8, 3))),
+        )
+        .await
+        .is(200);
+        let all = p.get("/subscriptions").await;
+        let s = all["items"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|s| s["service_name"] == "Gym")
+            .unwrap();
+        assert_eq!(
+            (&s["status"], &s["payments"], &s["ended_on"]),
+            (&json!("ended"), &json!(2), &json!(months_back(8, 3)))
+        );
+
+        // Someone else's payment, or a transfer, can't be used.
+        let mut q = app.person().await;
+        assert_eq!(
+            q.ask("GET", &format!("/transactions/{one}/repeats"), Value::Null)
+                .await
+                .status,
+            StatusCode::BAD_REQUEST
+        );
+        // An investment takes only the payments on its rhythm, up to its last one.
+        let sip = paid(&mut p, &bank, 70_000, "FUND SIP", 6, &[5, 4, 3, 2]).await;
+        p.entry(json!({ "kind": "expense", "amount_minor": 70_000, "account_id": bank, "occurred_on": months_back(21, 4), "payee": "Shoes" })).await;
+        let plan = p.ask("POST", "/investments", json!({ "kind": "sip", "name": "Fund", "from_account_id": bank, "amount_minor": 70_000, "frequency": "monthly",
+            "start_on": months_back(6, 0) + Months::new(1), "from_past_payments": true, "from_transaction": sip[0], "ended": true, "ended_on": months_back(6, 3) })).await.is(200);
+        assert_eq!(
+            (&plan["status"], &plan["invested_minor"]),
+            (&json!("ended"), &json!(3 * 70_000))
+        );
+    });
+}
+
+#[test]
+fn the_home_total_is_money_that_can_be_used() {
+    with_app(|app| async move {
+        let mut p = app.person().await;
+        for (kind, opening) in [
+            ("bank", 100_000),
+            ("cash", 5_000),
+            ("investment", 900_000),
+            ("credit_card", -30_000),
+        ] {
+            p.account(kind, opening).await;
+        }
+        let today = Utc::now().date_naive();
+        let d = p
+            .get(&format!("/reports/dashboard?from={today}&to={today}"))
+            .await;
+        assert_eq!(
+            (
+                &d["available_minor"],
+                &d["card_debt_minor"],
+                &d["net_balance_minor"]
+            ),
+            (&json!(105_000), &json!(30_000), &json!(975_000))
+        );
+    });
+}
+
+#[test]
+fn people_already_here_get_the_new_categories_once() {
+    with_app(|app| async move {
+        let mut p = app.person().await;
+        let names = |all: &Value| {
+            let all = all.as_array().unwrap().clone();
+            let mut n: Vec<String> = all
+                .iter()
+                .map(|c| {
+                    let top = all.iter().find(|t| t["id"] == c["parent_id"]);
+                    format!(
+                        "{}/{}/{}",
+                        c["kind"].as_str().unwrap(),
+                        top.map_or("", |t| t["name"].as_str().unwrap()),
+                        c["name"].as_str().unwrap()
+                    )
+                })
+                .collect();
+            n.sort();
+            n
+        };
+        let new = names(&p.get("/categories").await);
+        let update = include_str!("../migrations/0016_more_categories.sql");
+        let mut db = app.state.db.acquire().await.unwrap();
+        db.execute(update).await.unwrap();
+        assert_eq!(
+            names(&p.get("/categories").await),
+            new,
+            "a new account has them all"
+        );
+
+        // Someone from before: some names are missing, one is their own under another parent, and Travel was deleted.
+        for q in [
+            "DELETE FROM categories WHERE name IN ('Bills', 'Pets', 'Movies', 'Clothing', 'Bonus', 'Travel')",
+            "UPDATE categories SET name = 'vet', parent_id = NULL WHERE name = 'Toll' OR name = 'Tolls'",
+        ] {
+            db.execute(q).await.unwrap();
+        }
+        for _ in 0..2 {
+            db.execute(update).await.unwrap();
+        }
+        let now = names(&p.get("/categories").await);
+        let want: Vec<String> = {
+            let mut w: Vec<String> = new
+                .iter()
+                .filter(|n| !n.contains("Travel") && *n != "expense/Pets/Vet")
+                .cloned()
+                .collect();
+            w.push("expense//vet".into());
+            w.sort();
+            w
+        };
+        assert_eq!(now, want);
+    });
+}
+
+#[test]
+fn an_item_that_is_already_there_is_ended_or_added_to_not_doubled() {
+    with_app(|app| async move {
+        let mut p = app.person().await;
+        let card = p.account("credit_card", 0).await;
+        paid(&mut p, &card, 49_900, "NETFLIX.COM MUMBAI", 2, &[5, 4, 3]).await;
+        let new = paid(&mut p, &card, 64_900, "NETFLIX.COM MUMBAI", 17, &[2, 1, 0]).await;
+        // The old price was added the old way and is still running.
+        let next = (months_back(2, 0) + Months::new(1)).to_string();
+        let sub = |amount: i64, next: &str| {
+            json!({ "kind": "expense", "amount_minor": amount, "account_id": card, "frequency": "monthly",
+            "start_on": next, "mode": "auto_post", "subscription": { "service_name": "Netflix" } })
+        };
+        p.ask("POST", "/subscriptions", sub(49_900, &next))
+            .await
+            .is(200);
+        let path = format!("/transactions/{}/repeats", new[0]);
+        let r = p.get(&path).await;
+        let e = r["existing"][0].clone();
+        assert_eq!(
+            (
+                &r["related"],
+                &e["same"],
+                &e["amount_minor"],
+                &e["close_on"]
+            ),
+            (
+                &json!([]),
+                &json!(false),
+                &json!(49_900),
+                &json!(months_back(2, 3))
+            )
+        );
+        p.ask(
+            "PATCH",
+            &format!("/recurring/{}", e["rule_id"].as_str().unwrap()),
+            json!({ "closed_on": e["close_on"] }),
+        )
+        .await
+        .is(200);
+        let s = p.get("/subscriptions").await["items"][0].clone();
+        assert_eq!(
+            (&s["status"], &s["payments"], &s["ended_on"]),
+            (&json!("ended"), &json!(3), &json!(months_back(2, 3)))
+        );
+
+        // The new price is there too, with no history: its payments go to it.
+        let next = (months_back(17, 0) + Months::new(1)).to_string();
+        p.ask("POST", "/subscriptions", sub(64_900, &next))
+            .await
+            .is(200);
+        let r = p.get(&path).await;
+        let e = r["existing"].as_array().unwrap().clone();
+        assert_eq!((e.len(), &e[0]["same"]), (1, &json!(true)));
+        let mut other = app.person().await;
+        assert_eq!(
+            other
+                .ask("POST", &path, json!({ "rule_id": e[0]["rule_id"] }))
+                .await
+                .status,
+            StatusCode::NOT_FOUND
+        );
+        p.ask("POST", &path, json!({ "rule_id": e[0]["rule_id"] }))
+            .await
+            .is(200);
+        let all = p.get("/subscriptions").await;
+        assert_eq!(all["items"].as_array().unwrap().len(), 2);
+        let s = &all["items"][0];
+        assert_eq!(
+            (&s["status"], &s["payments"], &s["next_renewal_on"]),
+            (&json!("active"), &json!(3), &json!(next))
+        );
+        assert_eq!(p.balance(&card).await, -(3 * 49_900 + 3 * 64_900));
+    });
+}

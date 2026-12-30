@@ -347,7 +347,7 @@ paths:
         - { name: from, in: query, schema: { type: string, format: date } }
         - { name: to, in: query, schema: { type: string, format: date } }
       responses:
-        '200': { description: 'Dashboard data. unconverted_count is how many accounts and transactions were left out of the totals because no exchange rate is stored for their currency.' }
+        '200': { description: 'Dashboard data. available_minor is the money in bank, savings, cash and wallet accounts, card_debt_minor what is owed on credit cards, and net_balance_minor everything, investments included. unconverted_count is how many accounts and transactions were left out of the totals because no exchange rate is stored for their currency.' }
   /recurring:
     get:
       tags: [Recurring]
@@ -356,7 +356,7 @@ paths:
         '200': { description: Rules }
     post:
       tags: [Recurring]
-      summary: Create a recurring rule (income, expense or transfer)
+      summary: Create a recurring rule (income, expense or transfer). With from_transaction, that payment and the earlier ones on its rhythm become its history. With ended_on (the day of the last payment, not in the future), it is saved as ended and schedules nothing. Also for subscriptions
       requestBody: { required: true, content: { application/json: { schema: { type: object } } } }
       responses:
         '200': { description: Created }
@@ -365,7 +365,7 @@ paths:
       tags: [Recurring]
       summary: 'Edit anything about a rule, or pause, resume or end it. scope=future (default) applies to the payments still to come (next_run_on moves the next one). scope=all corrects it as if it had been entered this way from the start (start_on moves the first one): payments the app made from the schedule move, change or go, and payments that are on a statement or were entered by hand keep their date and amount, or become ordinary entries again if they no longer belong. Also accepts kind, account_id, to_account_id, category_id, frequency, interval_n, last_day_of_month and max_occurrences.'
       parameters: [{ $ref: '#/components/parameters/Id' }]
-      requestBody: { required: true, content: { application/json: { schema: { type: object, properties: { scope: { type: string, enum: [future, all] }, status: { type: string, enum: [active, paused, ended] }, amount_minor: { type: integer, format: int64 }, mode: { type: string, enum: [auto_post, confirm] }, payee: { type: string, nullable: true, description: 'Omit to keep, null or empty to clear' }, note: { type: string, nullable: true, description: 'Omit to keep, null or empty to clear' }, end_on: { type: string, format: date, nullable: true, description: 'Omit to keep, null to clear' }, variable: { type: boolean, description: The amount is an estimate; always confirmed before posting } } } } } }
+      requestBody: { required: true, content: { application/json: { schema: { type: object, properties: { scope: { type: string, enum: [future, all] }, status: { type: string, enum: [active, paused, ended] }, closed_on: { type: string, format: date, description: 'It has ended and this was the day of its last payment (not in the future). Later payments the app made are removed, and real ones become ordinary entries' }, amount_minor: { type: integer, format: int64 }, mode: { type: string, enum: [auto_post, confirm] }, payee: { type: string, nullable: true, description: 'Omit to keep, null or empty to clear' }, note: { type: string, nullable: true, description: 'Omit to keep, null or empty to clear' }, end_on: { type: string, format: date, nullable: true, description: 'Omit to keep, null to clear' }, variable: { type: boolean, description: The amount is an estimate; always confirmed before posting } } } } } }
       responses:
         '200': { description: Updated }
         '400': { $ref: '#/components/responses/Error' }
@@ -422,7 +422,7 @@ paths:
         '200': { description: Plans and totals }
     post:
       tags: [Investments]
-      summary: Create a plan. This also creates its investment account and, for a repeating plan, the recurring transfer from from_account_id. An FD is a single deposit. Instalments already due post now and match entries you imported. With from_past_payments (made from a suggestion), start_on is the next instalment and only payments already recorded move into the plan; ended=true schedules nothing more
+      summary: Create a plan. This also creates its investment account and, for a repeating plan, the recurring transfer from from_account_id. An FD is a single deposit. Instalments already due post now and match entries you imported. With from_past_payments (made from a suggestion), start_on is the next instalment and only payments already recorded move into the plan; ended=true schedules nothing more, and ended_on is the day of the last payment. from_transaction limits it to the payments on the rhythm of that one
       requestBody: { required: true, content: { application/json: { schema: { type: object } } } }
       responses:
         '200': { description: The plan }
@@ -430,7 +430,7 @@ paths:
   /investments/{id}:
     patch:
       tags: [Investments]
-      summary: 'Edit anything about a plan, running or stopped: name, notes, maturity_on, kind, already_invested_minor, and its instalments (amount_minor, from_account_id, frequency, interval_n, start_on or next_run_on, end_on). scope works as for a recurring rule; changing to or from an FD always corrects it from the start'
+      summary: 'Edit anything about a plan, running or stopped: name, notes, maturity_on, kind, already_invested_minor, and its instalments (amount_minor, from_account_id, frequency, interval_n, start_on or next_run_on, end_on, status, closed_on). scope and closed_on work as for a recurring rule; changing to or from an FD always corrects it from the start'
       parameters: [{ $ref: '#/components/parameters/Id' }]
       requestBody: { required: true, content: { application/json: { schema: { type: object } } } }
       responses:
@@ -1067,6 +1067,23 @@ paths:
       parameters: [{ name: all, in: query, schema: { type: boolean, default: false } }]
       responses:
         '200': { description: Suggestions }
+  /transactions/{id}/repeats:
+    get:
+      tags: [Recurring]
+      summary: 'What an expense or income looks like as a repeating item: found is the payment with the ones that belong with it (dates, next_on), and related is the same service at another price right before or after. Send found.transaction_id as from_transaction when creating the item, to give it those payments'
+      parameters: [{ $ref: '#/components/parameters/Id' }, { name: frequency, in: query, description: Omit to have it worked out, schema: { type: string, enum: [daily, weekly, monthly, yearly] } }, { name: interval_n, in: query, schema: { type: integer, minimum: 1, maximum: 365 } }]
+      responses:
+        '200': { description: 'What was found. existing lists running items for the same thing: with same=true the payments belong in it, otherwise it is the earlier price, to be ended with closed_on=close_on' }
+        '400': { $ref: '#/components/responses/Error' }
+    post:
+      tags: [Recurring]
+      summary: Give this payment, and the ones that belong with it, to a repeating item that already exists
+      parameters: [{ $ref: '#/components/parameters/Id' }]
+      requestBody: { required: true, content: { application/json: { schema: { type: object, required: [rule_id], properties: { rule_id: { type: string, format: uuid } } } } } }
+      responses:
+        '200': { description: Added }
+        '400': { $ref: '#/components/responses/Error' }
+        '404': { description: Not found }
   /recurring/suggestions/dismiss:
     post:
       tags: [Recurring]

@@ -10,6 +10,8 @@ import { SubscriptionEditForm } from "@/components/subscription-edit-form";
 import { FindSubscriptions, SubscriptionSuggestions, useSuggestions } from "@/components/subscription-suggestions";
 import { StatsSkeleton } from "@/components/skeletons";
 
+const long = (d: string) => fmtDate(d, { month: "short", day: "numeric", year: "numeric" });
+
 export default function SubscriptionsPage() {
   const { bump, notify } = useSession();
   const subs = useApi<SubsResp>("/subscriptions");
@@ -45,7 +47,13 @@ export default function SubscriptionsPage() {
   return (
     <>
       <PageHeader title="Subscriptions" action={<Button onClick={() => setAdding(true)}>+ Subscription</Button>} />
-      <Button variant="soft" className="mb-4 w-full border border-border !bg-surface sm:w-auto" onClick={() => setFinding(true)}>Find subscriptions in my transactions</Button>
+      <Card className="mb-4 flex flex-wrap items-center gap-3">
+        <div className="min-w-0 grow basis-56">
+          <p className="font-medium">Find subscriptions you don’t track yet</p>
+          <p className="text-sm text-muted">Checks all your transactions. SIPs, FDs and anything you already track are left out.</p>
+        </div>
+        <Button className="w-full sm:w-auto" onClick={() => setFinding(true)}>Find subscriptions</Button>
+      </Card>
       <ErrorNote message={error} />
       {!ready && <StatsSkeleton n={2} rows={4} />}
       {ready && <SubscriptionSuggestions source={suggestions} />}
@@ -103,7 +111,16 @@ export default function SubscriptionsPage() {
               <ul className="divide-y divide-border text-sm">
                 {inactive.map((s) => (
                   <li key={s.id} className="flex flex-wrap items-center gap-x-3 gap-y-1 py-2 text-muted">
-                    <div className="flex min-w-0 grow basis-full justify-between gap-3 sm:basis-0"><span className="truncate">{s.service_name}</span><span className="shrink-0">Saves <Money minor={s.yearly_equivalent_minor} currency={s.currency} />/yr</span></div>
+                    <div className="flex min-w-0 grow basis-full justify-between gap-3 sm:basis-0">
+                      <div className="min-w-0">
+                        <p className="truncate font-medium text-fg">{s.service_name}</p>
+                        <p className="text-xs">{s.ended_on ? `Ended ${long(s.ended_on)}` : "Ended"}{s.payments > 0 && s.first_paid_on && ` · ${s.payments === 1 ? "1 payment" : `${s.payments} payments`} since ${long(s.first_paid_on)}`}</p>
+                      </div>
+                      <div className="shrink-0 text-right">
+                        <p><Money minor={s.amount_minor} currency={s.currency} /> {s.billing_cycle}</p>
+                        <p className="text-xs">{s.replaced ? "Replaced by a newer plan" : <>Saves <Money minor={s.yearly_equivalent_minor} currency={s.currency} />/yr</>}</p>
+                      </div>
+                    </div>
                     <div className="-ml-4 flex gap-1 sm:ml-0">
                       <Button variant="ghost" onClick={() => setEditing(s)} aria-label={`Edit ${s.service_name}`}>Edit</Button>
                       <Button variant="ghost" onClick={() => resume(s)} aria-label={`Start ${s.service_name} again`}>Start again</Button>

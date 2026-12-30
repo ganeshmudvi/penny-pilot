@@ -5,7 +5,7 @@ import { useApi, useFresh } from "@/lib/hooks";
 import { fmtDate, minorDigits, minorToInput, parseAmount } from "@/lib/format";
 import { checkForm } from "@/lib/validate";
 import { FormSkeleton } from "./skeletons";
-import { ScheduleFields, ScopeNote, scheduleBody, useSchedule, type Scope } from "./schedule-fields";
+import { LifeFields, ScheduleFields, ScopeNote, scheduleBody, useSchedule, type Scope } from "./schedule-fields";
 import { AmountInput, Button, ErrorNote, Field, Input, Segmented, Select } from "./ui";
 
 /** Changes a recurring item: one upcoming date, everything still to come, or all of it from the start. */
@@ -66,16 +66,17 @@ function Loaded({ rule, accounts, categories, onSaved }: { rule: Rule; accounts:
   }
 
   const only = scope === "one";
-  const ended = rule.status === "ended";
+  const running = s.v.life === "running";
   return (
     <form onSubmit={submit} noValidate className="grid grid-cols-1 gap-4">
-      <Segmented
+      {!only && rule.max_occurrences !== 1 && <LifeFields s={s} question={s.v.kind === "income" ? "Do you still receive it?" : "Do you still pay it?"} />}
+      {running && rule.status !== "ended" && <Segmented
         label="What to change"
         value={scope}
         onChange={setScope}
-        options={[{ value: "future", label: "From now on" }, ...(ended ? [] : [{ value: "one" as const, label: "One date" }]), { value: "all", label: "Everything" }]}
-      />
-      {scope === "one" ? <p className="text-xs text-muted">Changes or skips a single upcoming date. Every other date keeps the current amount.</p> : <ScopeNote scope={scope} />}
+        options={[{ value: "future", label: "From now on" }, { value: "one", label: "One date" }, { value: "all", label: "Everything" }]}
+      />}
+      {!running || rule.status === "ended" ? null : scope === "one" ? <p className="text-xs text-muted">Changes or skips a single upcoming date. Every other date keeps the current amount.</p> : <ScopeNote scope={scope} />}
       {scope === "one" ? (
         <>
           {dates.length === 0
@@ -87,10 +88,10 @@ function Loaded({ rule, accounts, categories, onSaved }: { rule: Rule; accounts:
         <>
           <Field label="Payee / name"><Input value={payee} onChange={(e) => setPayee(e.target.value)} maxLength={200} placeholder="Optional" /></Field>
           <ScheduleFields rule={rule} s={s} scope={scope} accounts={accounts} categories={categories} currency={currency} />
-          {!rule.subscription_id && s.v.kind === "expense" && (
+          {running && !rule.subscription_id && s.v.kind === "expense" && (
             <label className="flex min-h-11 items-start gap-3 text-sm"><input type="checkbox" className="mt-0.5 size-5" checked={variable} onChange={(e) => setVariable(e.target.checked)} /><span>The amount changes each time<span className="block text-xs text-muted">You’ll be asked for the real figure when it’s due.</span></span></label>
           )}
-          {!(variable && s.v.kind === "expense") && (
+          {running && !(variable && s.v.kind === "expense") && (
             <Field group label="When it comes due"><Segmented label="When due" value={mode} onChange={setMode} options={[{ value: "confirm", label: "Ask me first" }, { value: "auto_post", label: "Post automatically" }]} /></Field>
           )}
           <Field label="Note"><Input value={note} onChange={(e) => setNote(e.target.value)} maxLength={1000} placeholder="Optional" /></Field>

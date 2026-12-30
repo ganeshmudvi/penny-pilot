@@ -20,7 +20,7 @@ use crate::{
     AppState,
 };
 
-const SPENDABLE: &str = "('bank','cash','wallet','savings')";
+pub(crate) const SPENDABLE: &str = "('bank','cash','wallet','savings')";
 
 pub(crate) async fn today_for(state: &AppState, uid: Uuid) -> AppResult<(NaiveDate, String)> {
     Ok(sqlx::query_as(

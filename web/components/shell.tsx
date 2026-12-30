@@ -207,6 +207,20 @@ export function Shell({ children }: { children: React.ReactNode }) {
     const t = setTimeout(() => setToast(null), 8000);
     return () => clearTimeout(t);
   }, [toast]);
+  // An app kept open on a phone goes on running the version it was opened with, so look for a newer one on coming back.
+  useEffect(() => {
+    if (process.env.NODE_ENV !== "production") return;
+    const look = () => {
+      if (document.visibilityState !== "visible") return;
+      fetch("/version", { cache: "no-store" })
+        .then((r) => (r.ok ? r.text() : ""))
+        .then((v) => { if (v && v !== process.env.NEXT_PUBLIC_BUILD) notify("A new version of Penny Pilot is ready.", { label: "Reload", run: () => location.reload() }); })
+        .catch(() => {});
+    };
+    look();
+    document.addEventListener("visibilitychange", look);
+    return () => document.removeEventListener("visibilitychange", look);
+  }, [notify]);
   const [loadError, setLoadError] = useState<string | null>(null);
   const [attempt, setAttempt] = useState(0);
 

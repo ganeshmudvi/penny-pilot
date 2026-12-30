@@ -1,9 +1,39 @@
 "use client";
+import Link from "next/link";
 import { useState } from "react";
 import { api, errMsg, type Txn } from "@/lib/api";
 import { useSession } from "./session";
+import { RepeatForm } from "./repeat-form";
 import { TxnForm } from "./txn-form";
 import { Button, Modal } from "./ui";
+
+const WHERE = {
+  subscription: { href: "/subscriptions", what: "subscription" },
+  investment: { href: "/investments", what: "investment" },
+  regular: { href: "/recurring", what: "recurring item" },
+};
+
+/** The repeating item a payment belongs to, or the way to make it into one. */
+function Belongs({ txn, onMake, onLeave }: { txn: Txn; onMake: () => void; onLeave: () => void }) {
+  const box = "mb-4 flex min-h-11 w-full items-center justify-between gap-3 rounded-xl border border-border px-3 py-2 text-left text-sm";
+  if (txn.recurring_rule_id && txn.recurring_type) {
+    const w = WHERE[txn.recurring_type];
+    return (
+      <Link href={w.href} onClick={onLeave} className={`${box} hover:bg-surface-2`}>
+        <span className="min-w-0"><span aria-hidden>↻ </span>Part of the {w.what} <span className="font-semibold">{txn.recurring_name || "without a name"}</span></span>
+        <span className="shrink-0 font-medium text-brand">View</span>
+      </Link>
+    );
+  }
+  // Transfers have their own form, and money back on a card isn’t income.
+  if (txn.kind === "transfer" || txn.card_credit) return null;
+  return (
+    <button type="button" onClick={onMake} className={`${box} hover:bg-surface-2`}>
+      <span className="min-w-0"><span aria-hidden>↻ </span>{txn.kind === "income" ? "Does this income repeat?" : "Is this a subscription, bill or SIP?"}</span>
+      <span className="shrink-0 font-medium text-brand">{txn.kind === "income" ? "Make it recurring" : "Make it a subscription"}</span>
+    </button>
+  );
+}
 
 /**
  * The dialog for changing or deleting a transaction, wherever it was opened from. `onGone` is called with true as soon as
@@ -13,7 +43,8 @@ export function TxnEditModal({ txn, onClose, onGone }: { txn: Txn | null; onClos
   const { bump, notify } = useSession();
   const [confirming, setConfirming] = useState(false);
   const [offering, setOffering] = useState(false);
-  const close = () => { setConfirming(false); setOffering(false); onClose(); };
+  const [repeating, setRepeating] = useState(false);
+  const close = () => { setRepeating(false); setConfirming(false); setOffering(false); onClose(); };
 
   async function undo(t: Txn) {
     try {
@@ -39,9 +70,18 @@ export function TxnEditModal({ txn, onClose, onGone }: { txn: Txn | null; onClos
   }
 
   return (
-    <Modal open={!!txn} onClose={close} title="Edit transaction">
+    <Modal open={!!txn} onClose={close} title={repeating ? (txn?.kind === "income" ? "Make it recurring" : "Make it a subscription") : "Edit transaction"}>
       {txn && (
         <>
+          {repeating && (
+            <>
+              <Button variant="ghost" className="-ml-4 -mt-2 mb-2" onClick={() => setRepeating(false)}><span aria-hidden>‹</span> Back to the transaction</Button>
+              <RepeatForm txnId={txn.id} onDone={() => { close(); bump(); }} />
+            </>
+          )}
+          {/* Kept while the other form is open, so nothing typed here is lost. */}
+          <div hidden={repeating}>
+          {!offering && <Belongs txn={txn} onMake={() => setRepeating(true)} onLeave={close} />}
           <TxnForm initial={txn} onSaved={() => { close(); bump(); }} onOffer={setOffering} />
           {!offering && <div className="mt-3 border-t border-border pt-3">
             {confirming ? (
@@ -54,6 +94,7 @@ export function TxnEditModal({ txn, onClose, onGone }: { txn: Txn | null; onClos
               <Button variant="danger" className="w-full" onClick={() => setConfirming(true)}>Delete transaction</Button>
             )}
           </div>}
+          </div>
         </>
       )}
     </Modal>

@@ -1,6 +1,10 @@
 import type { NextConfig } from "next";
 
+// Names this build. The worker processes of a build inherit it, so the pages and /version carry the same one.
+process.env.NEXT_PUBLIC_BUILD ??= Date.now().toString(36);
+
 const nextConfig: NextConfig = {
+  env: { NEXT_PUBLIC_BUILD: process.env.NEXT_PUBLIC_BUILD },
   // Self-contained server output for the Docker image.
   output: "standalone",
   // Nothing here resizes images, so leave out the library for it (27 MB).
